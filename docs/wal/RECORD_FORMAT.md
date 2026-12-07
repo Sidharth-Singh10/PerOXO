@@ -17,6 +17,11 @@ canonical payload and exact identity binding recoverable until every mirror, dat
 and sync publication obligation is complete. Physical positions and the global admission position
 are never public ids.
 
+**Freeze status.** v1 is the format used by the isolated first slice. Its byte layout and constants
+are reconciled in this package and must be frozen only after the independent review passes. The
+identity per-device sequence (E) requires a **v2** ADMIT layout with auxiliary `device_id`/
+`client_seq` fields; it is not part of v1 and must not be added in place.
+
 ## 2. Sequences, stream key, and locators
 
 | Name | Width | Assigned | Stable across checkpoint | Public | Purpose |
@@ -69,8 +74,8 @@ are never public ids.
 <data-dir>/MANIFEST                              committed manifest; fixed path
 <data-dir>/MANIFEST.tmp-<nonce>                   uncommitted; never selected
 <data-dir>/POISON                                 durable latch marker; startup interlock
-<data-dir>/snap-<gen>-<nonce>.wal                 immutable snapshot
-<data-dir>/seg-<gen>-<nonce>-<ord>.wal            append/sealed segment
+<data-dir>/snap-<gen16>-<nonce22>.wal              immutable snapshot
+<data-dir>/seg-<gen16>-<nonce22>-<ord16>.wal      append/sealed segment
 ```
 
 `MANIFEST` is the only selector name; no secondary selector file exists. `generation_nonce` is 128 random
@@ -206,12 +211,13 @@ is **not** a mask bit). The 2-byte payload `flags` field is reserved in both `AD
 it is never a second mask. `ADMIT` frame-header flags are zero. This is the **single** PENDING mask
 semantics. The mask is cumulative and closed: PUBLISHED implies PROJECTION_READY
 implies PERSISTED implies MIRRORED. `PERSISTED` covers the canonical row **and all**
-conversation/room/membership side effects being durable; `PROJECTION_READY` means the sync projection write was **acknowledged at the required write
-quorum plus local proof** (it is not a local read-back); `PUBLISHED` is logged only after the per-stream
-head covers the sequence and is locally confirmed. The record's own bits are logged in that order;
-bits for different records may arrive in any order. A `Persisted` ack means bits 0-1, **not**
-published; discovery may lag. This four-bit mask is the final choice; the earlier three-bit
-`EFFECTS`/READY alternative was considered and **not** chosen. The projected row is idempotent and
+conversation/room/membership side effects being durable. Under the selected **P2 ordered
+publisher**, bits 0-1 are the per-record durable facts; bits 2-3 are optional legacy/observability
+flags and are not written per record. The publication proof is the stream's `ready_prefix_seq`
+(all projection rows in the batch acknowledged at the required write quorum) and
+`last_published_seq` (the contiguous head after CAS or resolved commit), not a per-record bit.
+Payload reclamation requires bits 0-1 **and** `stream_seq <= last_published_seq`. A `Persisted`
+ack means bits 0-1, **not** published; discovery may lag. The projected row is idempotent and
 immutable.
 
 ### 6.2 `COMPLETE` payload (60 bytes; 96-byte frame)
@@ -225,11 +231,14 @@ immutable.
 | `payload_fingerprint` | 32 | must equal the retained binding's fingerprint |
 
 The cumulative mask is in the **1-byte frame-header `flags`** bits 0..3 (same field/width as
-`PENDING`); bit 4 is zero for `COMPLETE`. Recovery **always** looks up the retained binding by
+`PENDING`); bit 4 is zero for `COMPLETE`. Under P2, bits 0-1 are the per-record durable facts and
+bits 2-3 are optional legacy/observability; publication is proven by the stream's
+`last_published_seq`, not by a per-record bit. Recovery **always** looks up the retained binding by
 `admission_seq` and verifies
 `server_message_id` + fingerprint; a mismatch or an unknown target fails closed at any position,
 including below the snapshot base. A duplicate below the base is a no-op only when the exact binding
-is retained and already fully settled. A known **pending** binding below the base is still updated;
+is retained and already fully settled: bits 0-1 set **and** `stream_seq <= last_published_seq`. A
+known **pending** binding below the base is still updated;
 it is never blindly ignored. A quarantined sequence never loses quarantine. Completion writes are
 coalesced; redundant duplicate bits are suppressed.
 
@@ -249,7 +258,7 @@ coalesced; redundant duplicate bits are suppressed.
 | `created_at_ms` | 8 | exact |
 | `payload_fingerprint` | 32 | exact; the only payload representation after sealing |
 
-`Sealed`, `BindingOnly`, `HistoricalComplete`, and `IdentityOnly` records keep the full scope indefinitely. `HistoricalComplete` is a fully imported historical binding with no local admission slot; `IdentityOnly` is a retained dedup binding with no payload/stream position. Both are distinct from an imported orphan `BindingOnly` and their state byte is preserved across the snapshot, never collapsed into `BindingOnly`. A hash is a lookup index, never
+`Sealed`, `BindingOnly`, `HistoricalComplete`, and `IdentityOnly` records keep the full exact scope in the durable authority indefinitely; a local hot record may be dropped only after the authority is confirmed answerable. `HistoricalComplete` is a fully imported historical binding with no local admission slot; `IdentityOnly` is a retained dedup binding with no payload/stream position. Both are distinct from an imported orphan `BindingOnly` and their state byte is preserved across the snapshot, never collapsed into `BindingOnly`. A hash is a lookup index, never
 the stored identity. A duplicate scope with different bytes fails closed; it is never overwritten.
 `IDENTITY`/`PENDING`/`QUARANTINE` for one key may coexist in a snapshot; they merge only when they
 validate the same binding (same id, fingerprint, tick). `ADMIT`/`PENDING` payload uniqueness is per
@@ -263,8 +272,10 @@ fingerprint/invariant mismatch), `prior_settle_bits` 1 (the durable mask at quar
 assumed later), `reserved` 1, `admission_seq` 8, `detail_len` 2, `detail` bytes.
 The payload and identity are retained; the **own stream's** publication prefix is blocked. Other
 streams continue: their `Persisted` acks and effects are not blocked merely because another stream is
-quarantined, unless a genuinely shared database dependency fails. Global disk/index caps can still
-stop all admission.
+quarantined, unless a genuinely shared database dependency fails. `QUARANTINE` is illegal for a
+position already at or below `last_published_seq`; a post-publication failure is retried and alerted,
+never quarantined, and the batch rule never regresses a published head. Global disk/index caps can
+still stop all admission.
 
 ### 6.5 `SNAPSHOT_HEADER` (160 bytes) and 6.6 `SNAPSHOT_TRAILER` (72 bytes)
 
@@ -298,7 +309,7 @@ when counts are zero.
 | `backend_uuid_kind` | 1 | `0` none/room, `1` legacy random v4, `2` deterministic V5 |
 | `reserved` | 1 | zero |
 | `next_stream_seq` | 8 | i64, `>= 1`; next slot to assign |
-| `ready_prefix_seq` | 8 | i64, `0..next-1`; contiguous PERSISTED+PROJECTION_READY prefix |
+| `ready_prefix_seq` | 8 | i64, `0..next-1`; contiguous quorum-acknowledged projection prefix |
 | `last_published_seq` | 8 | i64, `0..ready`; contiguous PUBLISHED prefix |
 | `dataset_epoch` | 8 | u64; publisher CAS guard |
 | `backend_conversation_uuid` | 16 | audited DM `conversation_id`; zero for ROOM/empty |
@@ -439,7 +450,7 @@ bounded decoding before allocation.
 | Protobuf non-canonical | `protobuf.dev/programming-guides/serialization-not-canonical/` |
 | fsync/fdatasync/rename/write | Linux man-pages `fsync(2)`, `fdatasync(2)`, `rename(2)`, `write(2)` |
 
-**Approval gate / integration notes.** `SYNC_DESIGN.md` §4 says "fsynced"; under the approved Mode R
+**Approval gate / integration notes.** `SYNC_DESIGN.md` §4 uses the kernel-write boundary; under Mode R
 baseline that means a complete `write_all` reached the kernel, not `fdatasync`. Only D/D+ may claim
 stable storage. The benchmark specialist must recompute the exact constants after the 4-bit mask
 change (the byte sizes above are normative, but this document does **not** claim a frozen digest).

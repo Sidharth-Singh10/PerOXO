@@ -5,21 +5,21 @@ not files to create during this design assignment. The current production lifecy
 
 ## Dependency order
 
-The supplied stage order needs one change: design and prove synchronization, identity retention,
-and migration **before** enabling local acceptance in production. They determine what completion
-means and which bytes may be reclaimed; they cannot be bolted on after deletion is implemented.
+The order now puts the storage decision and a minimal isolated core **before** any broad WAL
+implementation. Identity retention, the conversation-ID defect and migration remain independent
+gates; they must not be discovered after deletion or publication is implemented.
 
 ```text
-0 decisions / reproducible comparison
-     ├─ 1 codec and recovery scanner
-     └─ 2 sync publication proof and disposable-schema tests
-            │
-1 → 3 append owner and failure boundary
-         → 4 identity retention, completion, rotation and reclamation
-              → 5 bounded actor integration (not enabled)
-                   → 6 historical import, writer protocol, rollback
-                        → 7 crash campaign and fair benchmark
-                             → 8 explicit deployment approval
+0 decisions: identity retention, conversation-ID guard, performance gates, decision rule
+   → 0.5 isolated A/B prototypes (custom vs SQLite WAL/NORMAL) and pre-registered decision
+        → 1 isolated journal core: codec, strict scan, one append owner (FIRST_SLICE.md)
+             ├─ 2 per-stream publication proof and replicated-consistency tests
+             └─ 3 manifest, rotation, tail seal, poison interlock (still isolated)
+                  → 4 identity/completion/reclamation for the selected retention policy
+                       → 5 bounded actor integration (not enabled)
+                            → 6 historical migration, writer protocol, rollback (BLOCKED on pair guard)
+                                 → 7 full fault campaign and fair benchmark
+                                      → 8 explicit deployment approval
 ```
 
 No stage authorizes the next one automatically. Each slice must have an independent review,
@@ -27,43 +27,77 @@ reproducible tests, and a rollback that preserves any locally accepted messages.
 
 ## Stage 0 — approve the contract and evaluation gates
 
-**Objective:** decide whether evaluating a custom journal is justified.
+**Objective:** decide whether evaluating a custom journal is justified and which identity contract
+the design is allowed to assume.
 
 - **Dependencies:** this package and the frozen reliability reference.
 - **Likely files:** `docs/wal/*`; future benchmark harness manifests outside product crates.
-- **Invariant:** no silent weakening from indefinite scoped identity to a finite retry window;
-  no conflation of process recovery with physical persistence.
-- **Tests/evidence:** baseline tests; benchmark snapshot/source hashes; compare planned SQLite
-  WAL/NORMAL and custom page-cache-boundary guarantees. No implementation timing invented.
+- **Invariant:** no silent weakening of identity guarantees; any finite deduplication window must
+  recognize expiry explicitly and reject an expired retry rather than mint a new message. No
+  conflation of process recovery with physical persistence.
+- **Tests/evidence:** baseline tests; benchmark snapshot/source hashes; the proposed decision rule in
+  `BENCHMARK_AND_FAULT_TEST_PLAN.md` §3.7. No implementation timing invented.
 - **Acceptance:** explicit approval of single authority, retained filesystem, client capability
-  migration, identity capacity, chosen sync publication tradeoff, and storage-failure handling.
-  Pick workload/latency/error budgets from the evaluation document.
-- **Risks:** the existing benchmark used a snapshot, not necessarily the exact final reliability
-  commit; rate-limited 64/s observations are not saturation results.
+  migration, **identity-retention decision**, **conversation-ID defect remediation plan**, performance
+  gates, sync publication tradeoff, and storage-failure handling. Record the **required rate** and
+  the pre-registered decision-rule digest (§3.7) before Stage 0.5. The storage choice itself is made
+  in Stage 0.5, not here.
+- **Risks:** the existing benchmark used a snapshot, not the exact final reliability commit;
+  rate-limited 64/s observations are not saturation results.
 - **Rollback:** retain the current LWT architecture; no production change exists.
 
-## Stage 1 — standalone format and strict recovery scanner
+## Stage 0.5 — early custom-versus-SQLite evaluation
 
-**Objective:** prove an unambiguous versioned representation before writing live traffic.
+**Objective:** decide whether custom storage is justified before building the complete WAL.
 
-- **Dependencies:** approved `RECORD_FORMAT.md` and `FAILURE_MODEL.md`.
-- **Likely files:** a small isolated journal module/crate; codec/scanner tests and fuzz targets.
-  Do not expose a generic database/backend API.
-- **Invariants:** bounded allocations before decoding; exact scope and immutable payload preserved;
-  checksummed complete prefix; unknown formats or interior corruption fail closed.
-- **Tests:** byte-level round-trips, golden fixtures, every truncation offset, invalid lengths,
-  invalid UTF-8/IDs, checksum flips, unknown versions, sequence overflow and malformed controls.
-- **Acceptance:** scanner returns the same logical state from all valid equivalent histories;
-  only a proven incomplete active tail is repairable, never a complete bad-checksum frame.
-- **Risks:** checksum detection is not correction; fuzzing is evidence, not proof of storage safety.
-- **Rollback:** remove the unused module; no listener, database, or real accepted message is involved.
+- **Dependencies:** Stage 0 decisions; the decision rule in `BENCHMARK_AND_FAULT_TEST_PLAN.md` §3.7.
+- **Likely files:** two isolated prototype crates or a prototype directory outside production
+  crates; shared workload/fixture definitions; report artifacts. No production wiring.
+- **Invariants:** both prototypes provide equivalent process-crash recovery; identical workload and
+  failure model; no raw-append-only comparison.
+- **Workload:** admission, scoped identity check, duplicate detection, canonical assignment,
+  completion tracking, simulated persistence/ack milestones, SIGKILL recovery and scan.
+- **Metrics:** live/Accepted p50/p95/p99, throughput at 100/1k/10k offered, RSS, disk bytes/message,
+  write amplification, time to first admission and full replay, fsync/commit counts, complexity.
+- **Acceptance:** the pre-registered rule in §3.7 is evaluated exactly once. Custom proceeds only if
+  it meets all live/Accepted targets while SQLite fails one by the stated margin, and beats SQLite
+  on throughput/RSS/recovery with zero oracle violations. Otherwise SQLite WAL/NORMAL is selected.
+- **Risks:** a prototype is not the full WAL; passing authorizes implementation, not a production
+  performance claim. Missing or ambiguous measurements resolve to SQLite.
+- **Rollback:** delete the prototypes; no production change exists. A `SQLite-selected` outcome ends
+  the custom-engine path: Stages 1–4 are not started and the SQLite-backed design is specified
+  separately.
+
+## Stage 1 — isolated journal core
+
+**Objective:** implement only the smallest artefact that can prove the format and crash boundary.
+
+- **Dependencies:** Stage 0.5 `custom-proceed`, approved `RECORD_FORMAT.md`, `FAILURE_MODEL.md`,
+  `RECOVERY_AND_RECLAMATION.md` §1–§4, and `FIRST_SLICE.md`.
+- **Likely files:** a separate non-published crate (proposal: `wal-core/`); codec, scanner, append,
+  lock, tests. No production actor, database, sync, identity-retention or migration code.
+- **Invariants:** bounded allocations before decoding; exact canonical bytes; complete unbuffered
+  append before `Appended`; strict scan; only a provably incomplete active tail is repairable;
+  unknown versions/opcodes/interior corruption fail closed; one exclusive writer.
+- **Tests:** the `FIRST_SLICE.md` T1–T16 matrix, including every truncation offset, short writes,
+  full-length bad checksums, interior corruption, unknown versions/opcodes, SIGKILL campaign, and
+  `strace` proof of no `fsync` on the append path.
+- **Acceptance:** `FIRST_SLICE.md` E1–E8 and review packet P1–P7. Compilation and green unit tests
+  are not sufficient.
+- **Risks:** checksum detection is not correction; fuzzing is evidence, not proof; a torn tail is
+  terminal in this slice by design.
+- **Rollback:** remove the unused crate; no listener, database, or real accepted message is involved.
 
 ## Stage 2 — completeness-safe sync protocol in isolation
 
 **Objective:** prove the publication rule against the existing late-arrival counterexample.
-- **Dependencies:** approved `SYNC_DESIGN.md`; canonical identities remain unchanged.
-- **Likely files:** later disposable test schema/fixtures; both `chat_service.proto` copies,
-  `chat-service/src/{queries,chat_services}.rs`; new isolated publication tests.
+- **Dependencies:** Stage 1 and approved `SYNC_DESIGN.md`; canonical identities remain unchanged.
+  Includes a **minimal durable per-stream head store** (`STREAM.ready_prefix_seq`/
+  `last_published_seq` + startup reconciliation) so the protocol can be tested; it does not include
+  compaction or generation replacement (Stage 4).
+- **Likely files:** disposable test schema/fixtures and test-only read paths; a minimal isolated
+  stream-head persistence for the test harness. Do **not** edit `chat_service.proto` or production
+  query modules in this stage; the production cutover belongs to Stage 6.
 - **Invariants:** cursor positions refer to a stable logical stream, not file offsets;
   global admission order and dense per-stream positions are committed together; advertised
   publication never exceeds that stream's proven readable completed prefix. A sequence number
@@ -71,8 +105,8 @@ reproducible tests, and a rollback that preserves any locally accepted messages.
 - **Tests:** store 2 before 1, crash between row/projection/publication writes, stale and ahead
   watermarks, identical replay, permanent blocker, concurrent readers, cross-tenant cursors,
   sparse conversations under heavy unrelated traffic, deterministic historical-bootstrap resume,
-  legacy typed cursor reset, and client crash before saving a page. Check local READY before
-  conditional head mutation and local PUBLISHED confirmation afterward.
+  legacy typed cursor reset, and client crash before saving a page. Check the ordered batch writes
+  all rows before the conditional head mutation, and that the head only advances after quorum acks.
   Include bootstrap crash points: partial projections, partial head installs, and a crash before the
   local stream counter is selected; the remote-ahead case must fail closed rather than overwrite.
   Include a repaired quarantine returning to the same position, and per-stream/per-project
@@ -87,44 +121,57 @@ reproducible tests, and a rollback that preserves any locally accepted messages.
   stability. Global-prefix/sparse-global-bucket scanning is a rejected initial draft.
 - **Rollback:** do not activate a new cursor; retain old endpoints alongside tests until cutover.
 
-## Stage 3 — single append owner and process-crash boundary
+## Stage 3 — manifest, rotation, tail seal and poison interlock
 
-**Objective:** implement the minimal writer only after the format and oracle exist.
+**Objective:** make the isolated journal survive multiple segments and a torn tail without
+truncating acknowledged data. Append ownership is already exercised in Stage 1.
 
-- **Dependencies:** Stage 1; a retained local directory with provisioned ownership.
-- **Likely files:** proposed `peroxo/src/journal/{writer,recovery}.rs`, focused subprocess tests;
-  dependencies only after explicit review.
-- **Invariants:** exclusive directory owner; no accepted/live result before complete record
-  write to the kernel; no interleaving a later frame after a partial append; errors latch closed.
-- **Tests:** short writes, EINTR, ENOSPC/EDQUOT/EIO, kill before/during/after the final write,
-  append success with acknowledgement lost, lock contention and wrong permissions.
-- **Acceptance:** an external acceptance/live oracle never names a message absent from recovery
-  after SIGKILL on the same healthy filesystem/kernel. No panic or cancellation can bypass ownership.
-- **Risks:** page-cache pressure can stall ordinary writes; stronger system-crash guarantees require
-  a different sync/namespace protocol and are not inferred from these tests.
-- **Rollback:** keep production sessions on the existing claim path; only test directories exist.
+- **Dependencies:** Stage 1 review packet P1–P7; approved RECORD_FORMAT manifest and
+  RECOVERY §1–§6.
+- **Likely files:** the same isolated crate; manifest/selector, immutable sealed descriptors,
+  active-segment floor, rotation, seal, poison marker, and repeated-kill tests.
+- **Invariants:** exactly one selected generation; manifest is a floor, never an exact active EOF;
+  rotation lists the new empty active segment before the first append; only a provably incomplete
+  final-active suffix is sealed; a complete bad-checksum frame or interior damage fails closed;
+  poison is checked before any seal or listen; segment deletion requires a verified complete
+  replacement preserving every binding and counter.
+- **Tests:** crash at every create/list/append/rotate/seal/install/unlink step; repeated kills;
+  manifest missing/corrupt/target-digest mismatch; active descriptor floor; sealed descriptor exact
+  length and tail digest; poison across restart; no acknowledged frame lost.
+- **Acceptance:** the crash matrix leaves exactly one valid selectable generation or fails closed
+  with evidence; no accepted frame is removed by sealing; no unlisted data-bearing segment is
+  deleted.
+- **Risks:** manifest/namespace crash behaviour is more complex than single-file append; `EXDEV`,
+  rename ordering and directory-entry durability deserve independent review.
+- **Rollback:** discard test generations only; no production wiring exists.
 
 ## Stage 4 — identities, completion and bounded reclamation
 
 **Objective:** make recovery repeatable and storage consumption controlled.
 
-- **Dependencies:** Stages 1–3 and the required persistence/publication completion contract.
-- **Likely files:** proposed journal identity index, completion handling, segment/checkpoint code;
-  no general B-tree/LSM/query layer.
+- **Dependencies:** Stages 1–3, the persistence/publication completion contract, and the approved
+  identity-retention decision (`IDENTITY_AND_DEDUPLICATION.md` §9), plus a written restatement of
+  `ARENA`/`N_MAX` as `N_hot` and the cold-lookup path. Stage 4 cannot pick a capacity
+  model before that decision.
+- **Likely files:** journal hot-identity index, completion handling, segment/checkpoint code, and
+  the exact read-only authority lookup; no general B-tree/LSM/query layer.
 - **Invariants:** a duplicate resolves to the same canonical pair after restart and compaction;
-  same key/different content fails before visibility; per-record completion does not skip holes;
-  identity-only records outlive payloads; old bytes disappear only after an authoritative replacement
-  exists. Global/stream counters and clock high-water survive reclamation of the last payload.
+  same key/different content fails before visibility; a RAM miss is resolved against the durable
+  authority, never guessed as novelty; per-record completion does not skip holes; identity-only
+  records outlive payloads; old bytes disappear only after an authoritative replacement exists.
+  Global/stream counters and clock high-water survive reclamation of the last payload.
   Reserve the complete replacement arena before admission can consume that space; quiesce readers
   and rebuild generation-qualified locators before deleting old bytes.
 - **Tests:** completion pattern `Y Y N Y Y`; crash at every generation-install/delete step;
-  client duplicate after payload reclamation; duplicate after import; identity capacity full;
-  compaction out of space; malformed manifest; references to reclaimed segments.
+  client duplicate after payload reclamation; duplicate after eviction, cold retry with authority
+  present/absent/unreachable; duplicate after import; hot-capacity full; compaction out of space;
+  malformed manifest; references to reclaimed segments.
 - **Acceptance:** the recovered logical state before and after successful compaction is equivalent;
   failed compaction leaves one complete selectable generation. Capacity rejection never evicts
   an accepted unfinished message or a required identity.
-- **Risks:** indefinite retention grows disk and index memory forever; compaction needs spare space
-  and introduces a maintenance pause. Stop admissions when provisioning limits are reached.
+- **Risks:** the durable identity authority grows with message history; the RAM hot index is
+  bounded. Compaction needs spare space and introduces a maintenance pause. Stop admissions when
+  provisioning limits are reached.
 - **Rollback:** before production enablement, discard only test generations; after enablement,
   use migration/rollback inventory checks rather than reverting the writer binary blindly.
 
@@ -168,19 +215,22 @@ procedure.** This stage cannot be approved by checklist alone; the block is reco
   orphan claims retain their canonical binding; asynchronous server verification never mints a
   second ID; `LocallyAccepted`, `Persisted`, and sync publication are distinguishable.
 - **Required approvals before coding:** validated reconciled-replica full-scan procedure for the
-  target cluster (never `CL=One`); a defined procedure for resolving any ambiguous legacy DM
-  pair/UUID mapping (no silent rekey or merge); room-sync typed request plus current-membership
-  assertion/revocation protocol; audited repair operator gate and attempt-budget extension; privacy,
-  export-retention and erasure decision for the retained exact-scope journal.
+  target cluster (never `CL=One`); **Phase 0 collision inventory and Phase 1 creation-time ambiguity
+  guard** from `CONVERSATION_IDENTITY_DEFECT.md` §10, with a written disposition for every aliased
+  conversation; room-sync typed request plus current-membership assertion/revocation protocol;
+  audited repair operator gate and attempt-budget extension; privacy, export-retention and erasure
+  decision for the retained exact-scope journal.
 - **Tests:** missing/truncated import, an under-read replica source, unknown key while database
   offline, historical conflicting retry, orphan claim with retry-supplied payload, wrong authority,
   partial identity mirror, import restart, ambiguous legacy DM pair/UUID mappings (including `|`
   in valid IDs), downgrade with pending work and disk-capacity failure. Old-client capability cannot
   be verified from this repository because no production client source is present; that remains an
   external integration gate, not a passing local test.
-- **Acceptance:** a new local send succeeds without a synchronous Scylla call; old retries preserve
-  identity; database outage does not stop admission while bounded resources remain. No rollback
-  path loses accepted payloads or identity bindings.
+- **Acceptance:** under the per-device-sequence option (E), a new local send succeeds without a
+  synchronous Scylla call; under the cold-lookup fallback (D), a new key requires one exact read and
+  the Scylla-independent latency gate is explicitly **not** met. Old retries preserve identity;
+  database outage does not mint, and admission continues only while the required authority path is
+  available. No rollback path loses accepted payloads or identity bindings.
   Legacy minting endpoints are disabled before the final snapshot and probed on every instance;
   only the separately enrolled authority may call the supplied-identity method. Do not claim room
   discoverability until its assertion protocol is approved and tested.
@@ -192,9 +242,10 @@ procedure.** This stage cannot be approved by checklist alone; the block is reco
 
 ## Stage 7 — independent fault campaign and fair A/B/C evaluation
 
-**Objective:** establish correctness and measured value before selecting custom storage.
+**Objective:** establish correctness and measured value of the selected engine under the full WAL,
+not only the Stage 0.5 prototype.
 
-- **Dependencies:** all prior stages.
+- **Dependencies:** all prior stages and the Stage 0.5 decision.
 - **Likely files:** isolated fault harness, workload runner, fixtures, benchmark manifests and reports;
   production instrumentation only where required to place deterministic crash points.
 - **Invariants:** externally observed acceptance/live events are covered by recovered payload or
@@ -203,8 +254,8 @@ procedure.** This stage cannot be approved by checklist alone; the block is reco
   schedules, sustained 100/1,000/10,000 messages/s targets and load ramp, compaction/recovery while
   admitting traffic, disk pressure and duplicate-after-reclamation.
 - **Acceptance:** zero oracle violations; qualified latency/error/resource budgets over repeated
-  trials; explain every rejection and every missing observation. SQLite WAL/NORMAL must run the
-  same identity, retention, recovery and completion workload before claiming a custom advantage.
+  trials; explain every rejection and every missing observation. If SQLite was selected in Stage 0.5,
+  it runs the same identity, retention, recovery and completion workload before any custom claim.
 - **Risks:** low-rate averages hide tails; checkpoint/deletion pauses and permanent head-of-line
   blockers can dominate long runs. A filesystem cache benchmark alone is insufficient.
 - **Rollback:** keep reliability as the deployable reference; reject custom if it lacks a material,
@@ -222,8 +273,8 @@ procedure.** This stage cannot be approved by checklist alone; the block is reco
   extension drill, mirror-conflict tabletop, room membership assertion/revocation drill, and
   external client acceptance/sync capability checks. Client capability remains external to this
   repository; it cannot be marked passed from local tests.
-- **Acceptance:** owner sign-off on process-only recovery, capacity policy, indefinite identity
-  growth, stream-local head-of-line behaviour, retained encrypted storage and export/privacy
+- **Acceptance:** owner sign-off on process-only recovery, capacity policy, the identity-retention
+  decision and cold-lookup availability, stream-local head-of-line behaviour, retained encrypted storage and export/privacy
   retention, room-read authorization, collision-remediation decision for any legacy ambiguous pair,
   operational repair and physical-loss risk.
 - **Rollback:** the verified migration runbook; never "restore yesterday's journal and resume".

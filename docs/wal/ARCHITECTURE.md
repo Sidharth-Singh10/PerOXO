@@ -16,7 +16,43 @@ There is no journal implementation, new dependency, schema change, LWT removal, 
 | [Migration](MIGRATION.md) | Historical claims, server trust boundary, rollback |
 | [Evaluation](BENCHMARK_AND_FAULT_TEST_PLAN.md) | Alternatives, performance targets, fault oracles |
 | [Roadmap](IMPLEMENTATION_ROADMAP.md) | Reviewable stages and go/no-go criteria |
+| [First slice](FIRST_SLICE.md) | Isolated journal core: codec, scan, single append owner |
+| [Conversation ID defect](CONVERSATION_IDENTITY_DEFECT.md) | Delimiter ambiguity, isolation impact, remediation |
 | [Adversarial review](ADVERSARIAL_REVIEW.md) | Counterexamples, resolutions, residual decisions |
+
+## Refinement decisions (2026-12)
+
+The following are accepted for the design; they do not authorize production integration:
+
+1. Single local admission authority; process-crash recovery on the same healthy kernel and retained
+   filesystem.
+2. Complete kernel-visible append before acceptance or live visibility; no mandatory per-message
+   fsync in the initial mode.
+3. Dedicated writer outside critical async actor loops; bounded asynchronous persistence.
+4. Separate `LocallyAccepted` and `Persisted` milestones; canonical identity stable.
+5. Strict recovery validation and fail-closed corruption handling.
+6. Per-stream synchronization publication, not a global watermark; no physical offsets as public
+   cursors.
+7. Asynchronous ScyllaDB create-or-verify LWT retained initially.
+8. The custom-versus-SQLite decision happens **before** broad WAL implementation; the isolated
+   first slice contains only codec, strict scan, append and lock.
+9. Existing identity retention is not operationally viable at scale; see
+   [identity retention](IDENTITY_AND_DEDUPLICATION.md) §9 for the comparison and the recommended
+   per-device sequence / Scylla-authority hybrid. **Option E is the only one that keeps new-message
+   admission independent of Scylla; D is a transitional fallback that reintroduces the lookup and
+   may miss the live latency gate.** It requires an explicit guarantee/client-contract approval; the
+   recommended sequence also needs a v2 ADMIT layout, so v1 remains frozen for the first slice.
+10. The conversation-ID delimiter ambiguity is a separate reliability defect; see
+    [the assessment](CONVERSATION_IDENTITY_DEFECT.md). Migration stays blocked on an approved guard.
+
+**Performance gates:** live p50 < 1 ms, p95 < 2 ms, p99 < 5 ms; `LocallyAccepted` p50 < 1 ms; live
+routing independent of ScyllaDB stalls within admission capacity and authorization constraints.
+This gate is only satisfiable for new messages under the per-device-sequence retention option (E);
+the no-client-change cold-lookup fallback (D) reintroduces a Scylla read on the new-message path.
+`Persisted` sub-5 ms is an optimization objective, not an initial hard gate.
+
+No item above is a measurement. The benchmark evidence remains a pre-freeze snapshot, and no WAL
+prototype has been run.
 
 ## 1. Reproducible baselines and verification
 
@@ -111,6 +147,18 @@ Local append removes the identity network round trip from live acceptance. It do
 asynchronous claim verification from `Persisted`; the aspirational sub-5-ms Persisted target
 therefore remains a specific unresolved evaluation/approval question, not a promised benefit.
 
+**Revised performance gates (proposed engineering targets, not measured guarantees):**
+
+| Milestone | Target |
+| --- | --- |
+| Live delivery | p50 < 1 ms, p95 < 2 ms, p99 < 5 ms |
+| `LocallyAccepted` | p50 < 1 ms |
+| Live routing | independent of ScyllaDB stalls within available admission capacity and authorization constraints |
+| `Persisted` | sub-5 ms is an optimization objective, **not** an initial hard gate |
+
+Asynchronous identity verification is retained for database-side correctness. A target is not a
+measurement: the existing benchmark is a pre-freeze snapshot, and no WAL prototype has been run.
+
 ### Required invariants
 
 1. No `LocallyAccepted` event **and no live notification** before the entire canonical message
@@ -118,7 +166,8 @@ therefore remains a specific unresolved evaluation/approval question, not a prom
 2. The full payload remains recoverable until all required database/projection side effects
    have succeeded. Retry exhaustion is scheduling state, not permission to discard a record.
 3. The scoped identity mapping and payload binding survive restart and payload reclamation.
-   Existing indefinite deduplication is not silently replaced by a retention window.
+   Existing indefinite deduplication is not silently replaced by a retention window; RAM
+   residency may be bounded, but a cold lookup resolves against the durable exact authority.
 4. Out-of-order completions never reclaim an unfinished earlier message.
 5. A sync cursor advances only over server-proven, read-visible published work, not arbitrary
    TimeUUIDs or assigned-but-unpersisted sequence numbers.
@@ -141,9 +190,13 @@ Stating an invariant unconditionally would overclaim. These conditions are part 
 - **Process-only recovery:** `LocallyAccepted` is conditional on the same kernel and an intact,
   retained filesystem. A best-effort poison marker plus an operator interlock covers observed I/O
   incidents; recovery does not claim to repair an unhealthy filesystem or a lost local journal.
-- **Indefinite identity retention:** indefinite means no TTL or time window. It is still bounded by
-  the provisioned RAM/disk capacity; reaching that capacity rejects new identities rather than
-  evicting or silently weakening deduplication.
+- **Indefinite identity retention:** indefinite means no TTL or time window and no loss of exact
+  deduplication. The durable authority (existing Scylla `message_identity`, or the local identity
+  generation in `local_only` mode) retains every binding. Only RAM residency is bounded: a cold
+  retry performs an exact lookup and is never guessed. This preserves the guarantee but adds an
+  availability/latency dependency on the authority for cold retries; a per-device sequence is the
+  recommended way to keep the new-message path free of that lookup. The retention decision and its
+  client-protocol gate are in [identity](IDENTITY_AND_DEDUPLICATION.md) §9.
 - **Room sync:** not part of the guaranteed contract until its typed request and current-membership
   assertion protocol are approved and tested.
 
@@ -194,17 +247,18 @@ are specified by the linked documents. They are review gates, not implementation
 | `LocallyAccepted` | Complete payload recoverable after same-kernel process termination under the selected filesystem assumptions |
 | Live notification | Best-effort routing attempt after local acceptance; not synchronization publication or recipient receipt |
 | `Persisted` | Existing database message write and required conversation/room/membership effects confirmed, with matching claim verified; sync projection may still be pending |
-| ProjectionReady / READY | That message's sync projection row is acknowledged at the required write quorum and locally evidenced; the stream prefix may still not cover it |
-| Sync published | Projection readable under the chosen consistency contract, within that stream's proven contiguous completed prefix, confirmed back to the local journal |
+| Stream projection ready | That stream's contiguous projection rows are acknowledged at the required write quorum; not a per-record proof under P2 |
+| Sync published | Projection readable under the chosen consistency contract, within that stream's proven contiguous published prefix, confirmed back to the local journal |
 | Reclaimable payload | All required persistence, mirror and publication obligations completed; exact identity binding still retained |
 
 An already-known duplicate does not consume another ingestion/stream position merely because the client
 retries. An imported orphan that receives its first recoverable payload does need a new ingestion
 position, while keeping its old canonical ID and timestamp.
 
-“Known identities still resolve at identity capacity” means they are never evicted or reassigned.
-It does not bypass channel/waiter bounds or a poisoned writer: transient overload may still return
-a retryable response. Healing a binding-only orphan also needs a payload slot.
+“Known identities still resolve” means they are never evicted or reassigned. A cold identity
+resolves through the durable exact authority; if that authority is unreachable, the result is a
+typed retryable failure, not a new identity. Neither path bypasses channel/waiter bounds or a
+poisoned writer. Healing a binding-only orphan also needs a payload slot.
 
 `Persisted` need not wait behind a publication blocker. Reclamation waits for the same stream's
 publication: separating those states keeps acknowledgements honest without deleting evidence
@@ -221,9 +275,9 @@ Prepared (no accepted payload)
    → Appended/Pending
    → Mirrored
    → Persisted
-   → ProjectionReady / READY (local recoverable completion proof)
-   → Published (within the stream's database prefix, then local confirmation)
-   → Sealed (completion proof held; payload eligible for removal)
+   → Stream projection ready (contiguous batch quorum-acknowledged; stream-level)
+   → Stream published (last_published_seq covers the record; stream-level)
+   → Sealed (bits 0-1 + published prefix; payload eligible for removal)
    → IdentityOnly (selected replacement has dropped payload, never the binding)
 ```
 
@@ -246,8 +300,10 @@ but an imported binding needing healing must pass the payload/control capacity c
   kernel, power, disk, or host-loss recovery. A later fsync mode is a different promise and benchmark.
 - **Single authority:** enforce one process per directory with an OS lock, and operationally forbid
   another authority using a different directory. Filesystem locking is not a distributed fence.
-- **Identity history:** preserve existing indefinite mappings through complete offline import and
-  compact retained identities. Finite RAM/disk means finite admissions without provisioning growth.
+- **Identity history:** preserve existing exact mappings through the complete offline import. The
+  durable authority retains them indefinitely; RAM residency is a bounded hot window, and a cold
+  miss is resolved exactly, never guessed. Approve the retention/client-novelty decision before
+  Stage 4.
 - **DM mapping:** audit the complete legacy pair/conversation inventory and reject ambiguous
   mappings. Approve a collision-prevention/migration contract before admitting new pairs; reusing
   delimiter-derived UUIDs without a local exact-pair collision guard is not safe.

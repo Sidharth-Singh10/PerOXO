@@ -12,9 +12,11 @@ not required and Durable modes are not selected.
 
 - **All historical claims or none.** The import covers every `message_identity` row at a stopped
   world. A partial import is not a smaller migration; it is a duplicate-message bug.
-- **No unknown-key remote fallback by default.** Once import is proven complete, a new key is new
-  and is allocated locally. A database lookup for unknown keys is an explicit, documented
-  dependency, never an automatic fallback.
+- **No unknown-key remote mint fallback by default.** Once import is proven complete, an unknown
+  key may be an old retry whose binding is no longer RAM-resident. The approved retention decision
+  (`IDENTITY_AND_DEDUPLICATION.md` §9) permits an exact read-only authority lookup on a cold miss,
+  but **never** a remote mint or a guess. Until that decision is approved, `local_only` with the
+  complete local identity generation remains the default.
 - **The WriteRPC claim gate stays mandatory.** `WriteDM`/`WriteRoomMessage` still require the exact
   claim; migration never disables that check to make the cutover easier.
 - **Imported ids, times, and fingerprints are immutable.** Existing v1 TimeUUIDs remain the public
@@ -92,7 +94,9 @@ generation is selected only after §5's complete import, and projections/heads f
 
 **Local-first order.** Build and verify the local WAL/import manifest including every `STREAM`
 next/published counter, and select the complete generation, **before any Scylla head install**.
-Only then write projections and conditionally install heads at `B_stream`, at the defined same-DC
+Only then write projections and conditionally install heads at `B_stream`, set both
+`ready_prefix_seq` and `last_published_seq` to `B_stream`, and write the durable
+`HEADS_INSTALLED` marker binding the manifest digest/epoch, at the defined same-DC
 quorum, never `CL=One`. Startup fails closed if any remote `published_seq` exceeds local
 `next_stream_seq - 1`. No admission until the complete bootstrap and claims import are selected
 together.
@@ -121,11 +125,12 @@ verification window and explicit reset policy.
 
 ### 2c. Conversation identity audit and local pair guard (Stage 6 gate)
 
-**Existing baseline vulnerability, not fixed here.** `deterministic_conversation_id` joins
-`project|sorted_users` with `|` (`chat-service/src/queries.rs:960-962`), and ID validation permits
-`|` (`peroxo/src/validate.rs:67-78`). For project `p`, pair `(a, b|c)` and pair `(a|b, c)` both
-produce `p|a|b|c` and therefore the same legacy UUID. `dm_lookup` keeps distinct primary keys, but
-their message partitions and `conversation_members` collide. This is a pre-existing security and
+**Existing baseline vulnerability, not fixed here.** The independent assessment is
+[CONVERSATION_IDENTITY_DEFECT.md](CONVERSATION_IDENTITY_DEFECT.md). `deterministic_conversation_id`
+joins `project|sorted_users` with `|` (`chat-service/src/queries.rs:960-962`), and ID validation
+permits `|` (`peroxo/src/validate.rs:67-78`). For project `p`, pair `(a, b|c)` and pair `(a|b, c)`
+both produce `p|a|b|c` and therefore the same legacy UUID. `dm_lookup` keeps distinct primary keys,
+but their message partitions and `conversation_members` collide. This is a pre-existing security and
 data-integrity defect discovered during this design; this migration is not authorization to fix it
 in production.
 
@@ -174,12 +179,17 @@ required = N * fixed_record_bytes + total_exact_scope_bytes
 with provisioned bytes and the filesystem's reserved space.
 
 Budget future lifetime bindings separately from the current imported N and charge them before
-admission. Also verify index and pair↔UUID guard RAM/allocator bounds independently of disk: both
-are finite phase-1 tables, not unbounded caches. Quarantine metadata is sized for the whole admitted
-population; attempt-cap or metadata exhaustion stops admission/repair and requires an approved budget
-extension, never discard. Pair-map exhaustion rejects new pairs and never evicts. Use the precise capacity accounting in `RECOVERY_AND_RECLAMATION.md`; do not double-count
-pending bytes already included in a selected generation, or substitute a percentage for its required
-replacement arena.
+admission. Under the proposed tiered retention (`IDENTITY_AND_DEDUPLICATION.md` §9), the local
+journal need not hold every historical binding: imported claims live in the exact authority and
+only the hot window is resident. The gate is then `N_hot` plus the authority's own provisioning,
+not `N` for all history; this restatement is an approval gate, not an editorial change.
+
+Also verify index and pair↔UUID guard RAM/allocator bounds independently of disk: both are finite
+phase-1 tables, not unbounded caches. Quarantine metadata is sized for the whole admitted population;
+attempt-cap or metadata exhaustion stops admission/repair and requires an approved budget extension,
+never discard. Pair-map exhaustion rejects new pairs and never evicts. Use the precise capacity
+accounting in `RECOVERY_AND_RECLAMATION.md`; do not double-count pending bytes already included in a
+selected generation, or substitute a percentage for its required replacement arena.
 
 **If `required > provisioned`, migration does not proceed.** There is no partial cutover and no
 "import what fits". An unimported claim plus a client retry would mint a second canonical id and
@@ -230,14 +240,15 @@ The journal itself retains exact scope indefinitely, so it inherits the same acc
    This is distinct from the new sync dataset epoch established by historical bootstrap.
    Never reuse an abandoned directory/enrolment. Ordinary process restart is recovery of the same
    journal and epoch, not this migration procedure; post-WAL dataset replacement is forbidden.
-2. Import every record with its verified state: `HistoricalComplete` where §2a proved the row,
-   otherwise `ImportedBindingOnly`. Store exact scope, canonical id, `created_at`, fingerprint, LSN;
-   no payload is invented and DB completion is not assumed. Compute the exact tick from each full
-   id; set `max_tick` from the import and checkpoint. Native rows are minted after cutover, never
-   imported.
-3. Build the lookup index keyed by the SHA-256 of the exact scope. The record still stores exact
-   scope, so a key collision is detected by exact comparison and aborts the import; it never aliases
-   two identities.
+2. Verify every record into the durable exact authority with its state: `HistoricalComplete` where
+   §2a proved the row, otherwise `ImportedBindingOnly`. Store exact scope, canonical id,
+   `created_at`, fingerprint; no payload is invented and DB completion is not assumed. A local hot
+   index is optional and bounded; it need not hold all history. Compute the exact tick from each
+   full id; set `max_tick` from the import and checkpoint. Native rows are minted after cutover,
+   never imported.
+3. Build the authority mapping keyed by the SHA-256 of the exact scope. The record still stores
+   exact scope, so a key collision is detected by exact comparison and aborts the import; it never
+   aliases two identities. A local hot index, if built, is a bounded cache over that mapping.
 4. Verify coverage before serving: imported count equals manifest `N`; every scope appears exactly
    once; the recomputed digest matches; imported max tick equals the manifest; every record decodes
    and checksums. Install `import_complete` plus the manifest digest and the selected sync bootstrap
@@ -251,11 +262,11 @@ The journal itself retains exact scope indefinitely, so it inherits the same acc
 
 **Do not execute while Stage 6 is blocked (§2c); this sequence is not an approval.** Keep all
 producers stopped through export and import.
-2. Start the compatible chat-service artifact implementing the new supplied-canonical mirror RPC,
+1. Start the compatible chat-service artifact implementing the new supplied-canonical mirror RPC,
    explicit authority enrolment, sync projections and consistency contract. "Unchanged
    chat-service" is not compatible with this design. Then start exactly **one** new gateway.
    It must refuse to start if `import_complete` is absent or the authority epoch is stale.
-3. Verify before opening traffic:
+2. Verify before opening traffic:
    - a known imported key resolves to its original id, timestamp, and fingerprint;
    - an `ImportedBindingOnly` resend is not accepted/persisted until it appends a real payload under
      the **same canonical id**, with **both** a new global `admission_seq` and a new dense
@@ -266,14 +277,15 @@ producers stopped through export and import.
      instance and cannot be re-enabled while the journal owns admission; probe that it rejects;
    - the supplied-identity mirror requires an authority-specific credential and refuses insecure
      mode; the generic shared bearer secret alone cannot invoke it;
-   - a previously unknown key is allocated locally without any Scylla lookup (counter zero);
+   - a previously unknown key is allocated locally without a remote **mint**; under E the new
+     path has zero authority lookups, under D it performs one exact read-only PK lookup;
    - a WriteRPC without a claim still returns `FailedPrecondition`;
    - a legacy UUID cursor returns typed `SyncResetRequired` plus a zero new-dataset cursor; a
      restart reports the same dataset epoch and does not reset again;
    - no old gateway is running, and the journal lock is held by the new process alone.
-4. Admit traffic. The single-writer rule and the epoch fence are operational, not distributed: a
+3. Admit traffic. The single-writer rule and the epoch fence are operational, not distributed: a
    second journal directory does not enforce global authority.
-5. Rollback before this point is "restart the old deployment"; after traffic, use §8.
+4. Rollback before this point is "restart the old deployment"; after traffic, use §8.
 
 The minting-method disablement and removal of every legacy producer must precede the final claims
 snapshot. A newly created remote claim after that snapshot invalidates local authority, even if
@@ -328,15 +340,19 @@ Admission and publication enforce per-stream and per-project quotas in addition 
 caps; a noisy stream or project cannot consume another's share, while global exhaustion still stops
 admission.
 
-Unknown-key policy is explicit. Default: `local_only`, valid only with `import_complete`. Optional:
-`db_fallback` queries Scylla before minting, is a documented DB dependency, and is slower; it is
-never enabled implicitly. With an incomplete import, the authority must not mint new ids at all.
+Unknown-key policy is explicit. Default until the retention decision is approved: `local_only`,
+valid only with `import_complete` and a complete local identity generation. Under the recommended
+tiered retention, a local-cache miss performs an exact read-only authority lookup (no LWT, no mint);
+present → compare fingerprint, proven absent → mint, unanswerable → typed retryable and no mint.
+A remote mint is never permitted. With an incomplete import, the authority must not mint new ids at
+all. See `IDENTITY_AND_DEDUPLICATION.md` §9.8.
 
 A pending payload is retained until the claim is mirrored; the message batch and metadata are
-committed at the required quorum; a local `ProjectionReady` (READY) proof exists; the per-stream
-conditional CAS advanced the published head; and local `Published` confirmation was recorded. Then
-the payload may be sealed, never the binding. A DB head alone is not publication. `LocallyAccepted`
-is emitted only after the complete kernel-visible append, never before.
+committed at the required quorum; the stream's ordered projection batch is acknowledged at the
+required quorum; and the conditional head CAS (or resolved commit) makes
+`stream_seq <= last_published_seq`. Then the payload may be sealed, never the binding. A DB head
+alone is not publication. `LocallyAccepted` is emitted only after the complete kernel-visible
+append, never before.
 
 ## 8. Rollback: drain before reverting
 
@@ -346,8 +362,9 @@ publication proof, not a DB row or an ack.
 
 1. **Freeze admissions.** Stop accepting frames/reservations; keep the process alive for drain.
 2. **Drain every pending record.** Mirror the claim with identical id/time/fingerprint, run the
-   message write and required metadata, advance that stream through READY -> conditional CAS head ->
-   local `Published`, then seal. Do not skip, sample, or drop a record.
+   message write and required metadata, write the stream's projection rows in order, wait for
+   quorum acknowledgements, advance the head, and confirm `last_published_seq`; then seal. Do not
+   skip, sample, or drop a record.
 3. **Prove inventory, not a pending counter.** Check that the global admitted range is accounted
    for and that every record accepted in this epoch is terminal: newly minted bindings are mirrored
    and reach `Published`; imported bindings which received a new local payload must also reach `Published` and
@@ -404,7 +421,7 @@ before use. Do not infer approval from a capacity shortfall.
 | M3 | Record fails canonical validation | Halt import for operator decision |
 | M4 | Hash collision, different exact scopes | Abort import; never alias |
 | M5 | Interrupted import | Incomplete; no serving; redo |
-| M6 | Unknown key after complete import | Local allocation; zero Scylla lookups |
+| M6 | Unknown key after complete import | Local allocation on the E fast path; under D one exact PK read on a cold miss; never a remote mint |
 | M7 | Unknown key without completeness proof | Refuse to mint (or explicit `db_fallback`) |
 | M8 | Write RPC without claim | `FailedPrecondition`; no row mutation |
 | M9 | DB down during drain | Rollback blocked; keep new gateway or halt |
@@ -415,7 +432,7 @@ before use. Do not infer approval from a capacity shortfall.
 | M14 | Claims import without bootstrap proof | No claim is promoted to `HistoricalComplete` |
 | M15 | Sync bootstrap manifest | Full-TimeUUID sort, dense `1..B`, per-row digest; local generation selected before heads |
 | M16 | Legacy UUID cursor | Typed `SyncResetRequired` + zero cursor after complete bootstrap; restart same epoch |
-| M17 | Publication order | READY -> per-stream CAS head -> local PUBLISHED before any reclaim |
+| M17 | Publication order | ordered projection batch quorum-acked, then per-stream head CAS; `last_published_seq` before any reclaim |
 | M18 | Quarantine | Blocks only its stream prefix; global caps/quotas still apply |
 | M19 | dm_lookup/history pair↔UUID audit | Any ambiguity blocks bootstrap/cutover; no silent rekey |
 | M20 | Derived legacy UUID already bound to another pair | Typed `ConversationIdentityCollision` before append/live |

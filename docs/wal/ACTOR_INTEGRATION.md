@@ -20,9 +20,10 @@ durable artefact before delivery, and it stores a payload hash, not the payload.
 between claim and persistence leaves a canonical identity with no message and no replay path.
 
 This design puts one **local admission writer** in front of that path. It owns a write-ahead journal
-on a dedicated blocking thread, resolves the canonical identity from a complete local binding index,
-assigns the v1 TimeUUID and timestamp once, assigns the global internal `admission_seq` and the
-dense per-stream `stream_seq` atomically with the full payload in one ADMIT frame, and only then
+on a dedicated blocking thread, resolves the canonical identity from a bounded hot index plus the
+durable exact authority, assigns the v1 TimeUUID and timestamp once, assigns the global internal
+`admission_seq` and the dense per-stream `stream_seq` atomically with the full payload in one ADMIT
+frame, and only then
 emits `LocallyAccepted` and allows live publication. Neither sequence is a file offset; only
 `stream_seq` is a sync coordinate. The existing identity LWT is retained as an
 **asynchronous create-or-verify mirror** in a DB worker; it never generates ids. chat-service remains
@@ -58,20 +59,20 @@ shutdown.
 | `Appended` | full frame written to the kernel (`write(2)` returned for every byte) | `LocallyAccepted` |
 | `Mirrored` | async create-or-verify matched the locally assigned id/time/fingerprint | none |
 | `Persisted` | Settle bits 0-1 (`MIRRORED`, `PERSISTED`): matching claim verified, canonical message write plus every required conversation/room/membership side effect durable; discovery may still lag and this state must not wait on per-stream publication or quarantine | `pendingPersisted` |
-| `ProjectionReady / READY` | Settle bits 0-2 (`+ PROJECTION_READY`): the message's sync projection row is acknowledged at the required write quorum and locally evidenced; the stream prefix may still not cover it | none |
-| `Published` | Settle bit 3 (`+ PUBLISHED`): the per-stream head covers the record and the publisher recorded local PUBLISHED confirmation | none |
+| Stream projection ready | Stream-level `ready_prefix_seq` covers this record: its projection row is acknowledged at the required write quorum. Not a per-record bit under P2 and not a publication proof | none |
+| Stream published | Stream-level `last_published_seq` covers this record after the head CAS or resolved commit; the ordered publisher recorded it | none |
 | `LiveNotified` | live fanout attempted; best-effort, never a completion condition | live frame, if it fit |
-| `Sealed` / `IdentityOnly` | `Sealed` after all four cumulative settle bits; a later verified replacement may drop payload and retain only the exact binding (`IdentityOnly`) | completed identity |
+| `Sealed` / `IdentityOnly` | `Sealed` when bits 0-1 hold and the stream's `last_published_seq` covers the record; a later verified replacement may drop payload and retain only the exact binding (`IdentityOnly`) | completed identity |
 | `Rejected` | refused before append; no record exists | `explicitRejected` |
 | `Deferred` | scheduler rejection or retry budget exhausted; record stays on disk | still locally accepted |
 | `Quarantined` | retained work blocked on a defined failure; an operational write/publication failure blocks only its own typed stream; an identity/mirror conflict is a global integrity event (§7), not routine stream-local quarantine | conflict/blocked event |
 
 Invariants:
 
-1. **Canonical before live.** One exclusive local authority, a complete offline historical import,
-   and indefinite local binding retention mean the canonical id is resolved from the local index
-   before append. A same-scope different-payload conflict is rejected **before** append and live, not
-   repaired later.
+1. **Canonical before live.** One exclusive authority, a complete offline historical import, and a
+   durable exact identity authority mean the canonical id is resolved (hot index or exact cold
+   lookup) before append. A same-scope different-payload conflict is rejected **before** append and
+   live, not repaired later.
 2. **Accepted implies appended.** `LocallyAccepted` and live publication happen only after the
    complete frame is written and process state is updated. No frame, no acceptance, no live frame.
 3. **No fsync is required for process-crash recovery.** "Written" means flushed through `write(2)`
@@ -80,11 +81,13 @@ Invariants:
    mode is a different promise and benchmark.
 4. **Envelopes are immutable.** State transitions live in the in-memory index and append-only
    completion records. An appended frame is never rewritten in place.
-5. **Completion is four distinct cumulative settle bits.** Reclamation requires `MIRRORED`,
-   `PERSISTED`, `PROJECTION_READY`, and `PUBLISHED`: matching claim, canonical message plus every
-   required conversation/room/membership side effect, sync projection row plus local READY proof,
-   per-stream head CAS, and local PUBLISHED confirmation. `Persisted` (bits 0-1) evidence is not
-   publication, and neither a database row write nor `LiveNotified` permits reclaim.
+5. **Completion is per-record PERSISTED plus a stream-level published prefix.** Reclamation requires
+   `MIRRORED` and `PERSISTED` (matching claim; canonical message plus every required
+   conversation/room/membership side effect) **and** `stream_seq <= last_published_seq`. The ordered
+   publisher proves the published prefix with quorum-acknowledged projection rows and a CAS head;
+   per-record `PROJECTION_READY`/`PUBLISHED` bits are optional legacy/observability and are not
+   required. `Persisted` (bits 0-1) is not publication, and neither a database row write nor
+   `LiveNotified` permits reclaim.
 6. **Quarantine is retained until repair; its reach depends on the reason.** A routine permanent
    canonical/publication failure blocks only its own typed stream's prefix; other streams publish and
    reclaim independently. An identity or invariant breach (for example a mirror disagreement that
@@ -137,8 +140,8 @@ Invariants:
   all eight session slots indefinitely.
 - After append the writer stores only a bounded descriptor `{generation_id, admission_seq,
   server_message_id, payload_fingerprint, kind, durable_settle_bits}` where `durable_settle_bits`
-  is the four-bit cumulative mask (`MIRRORED`, `PERSISTED`, `PROJECTION_READY`, `PUBLISHED`). It
-  carries no offset.
+  carries the per-record `MIRRORED`/`PERSISTED` facts; publication is tracked by the stream's
+  `last_published_seq`, not a per-record bit. It carries no offset.
   Payload bytes are not copied into queues; a reader resolves a locator at read time and validates
   generation, header, `frame_lsn`, `admission_seq`, `server_message_id`, fingerprint, and payload
   CRC. If `generation_id` no longer matches `CURRENT`, the descriptor is stale: re-resolve by
@@ -218,18 +221,20 @@ granted by this proof.
 
 ## 7. Identity: local authority and async create-or-verify mirror
 
-The writer does **not** ask the database for an identity on the send path, and the worker does
-**not** generate one.
+The writer does **not** ask the database for an identity on the hot path; a cold hot-index miss
+consults the durable exact authority, and the worker does **not** generate an identity.
 
-- **Complete local authority.** One exclusive process owns the journal, a complete offline import of
-  every historical claim, and an indefinite local binding index. The index is not a cache: it must
-  hold the complete set, is never evicted, and its capacity is a migration and admission gate. On
-  reserve it looks up the exact scope before appending:
+- **Durable exact authority, bounded hot index.** One exclusive process owns the journal and a
+  complete offline import of every historical claim. Exact bindings are retained indefinitely in
+  Scylla (or the local identity generation in `local_only` mode); the RAM index is a bounded hot
+  window. On reserve it checks the hot index, then the exact authority on a cold miss, before
+  appending:
   - binding exists and the payload fingerprint matches → return the existing canonical id/time,
     coalesce pending work, or journal the first supplied payload for an imported binding-only claim;
   - binding exists with a different payload → `Conflict` **before append and before live**;
-  - absent → allocate a 100 ns tick and v1 TimeUUID, derive `created_at`, append, then emit
-    `LocallyAccepted` and publish live.
+  - proven absent → allocate a 100 ns tick and v1 TimeUUID, derive `created_at`, append, then emit
+    `LocallyAccepted` and publish live;
+  - authority unreachable on a cold miss → typed retryable, **never mint**.
 - **Worker mirrors asynchronously.** After append the DB worker calls a **new**
   `MirrorClaimIdentity` create-or-verify RPC carrying the supplied canonical id/time. The existing
   `ClaimMessageIdentity` RPC mints its own id and cannot accept a supplied one, so this is a
@@ -281,16 +286,17 @@ records, not the durability boundary.
   budget is exhausted, the record remains retained; recovery requires an approved budget extension
   with a capacity recheck, never discard or skip. The concrete repair control-frame encoding belongs
   to RECORD_FORMAT, not this document. An irreparable record stays blocked.
-- **Completion is per-stream and four-staged.** After the mirror and the canonical message write
-  plus all required conversation/room/membership side effects are confirmed, the record has bits 0-1
-  (`MIRRORED`, `PERSISTED`) and may acknowledge `pendingPersisted`; discovery may still lag, and this
-  milestone must not wait on per-stream publication or quarantine. After the sync projection row is
-  acknowledged at the required write quorum, the writer appends a local `READY` proof, giving `PROJECTION_READY` (bit 2). The sole
-  bounded publisher tracks contiguous READY positions separately per stream, conditionally advances
-  that stream's database head (CAS from the verified previous value), and only then records local
-  `PUBLISHED` confirmation (bit 3). Payload reclamation requires all four cumulative settle bits. A
-  later READY cannot skip an earlier unresolved entry in the same stream. `Persisted` (bits 0-1),
-  `PROJECTION_READY` without `PUBLISHED`, and `LiveNotified` never permit reclaim.
+- **Completion is two-staged per record and prefix-based per stream.** After the mirror and the
+  canonical message write plus all required conversation/room/membership side effects are confirmed,
+  the record has bits 0-1 (`MIRRORED`, `PERSISTED`) and may acknowledge `pendingPersisted`; discovery
+  may still lag, and this milestone must not wait on per-stream publication or quarantine. The sole
+  fair publisher then writes the stream's projection rows in dense `stream_seq` order, waits for all
+  rows in the contiguous batch to be acknowledged at the required write quorum, and CASes
+  `ready_prefix`/`last_published` from the verified previous head. No per-record READY or PUBLISHED
+  bit is required or written. Payload reclamation requires bits 0-1 **and**
+  `stream_seq <= last_published_seq`. A later-ready record cannot skip an earlier unresolved entry
+  in the same stream. `Persisted` (bits 0-1) and `LiveNotified` without the stream prefix never
+  permit reclaim.
 - **Acks stay honest.** `pendingPersisted` means the claim mirror and required database effects are
   durable; the sync projection is not yet published. Do not couple the ack to any stream watermark.
   A stuck entry delays discovery only for its own stream; other streams continue.
@@ -301,11 +307,11 @@ records, not the durability boundary.
 
 1. Take an exclusive lock on the journal directory. A second writer fails fast rather than
    corrupting the log.
-2. A startup scanner (not the admission writer) validates segments. It truncates **only** a
+2. A startup scanner (not the admission writer) validates segments. It seals **only** a
    provably incomplete EOF tail in the final segment (a length prefix that runs past EOF, or a
    partial frame ending exactly at EOF). A complete frame with a bad CRC, any invalid frame in a
    non-final segment, an interior gap, or an unknown format fails closed: refuse to serve and alert,
-   rather than guessing or truncating.
+   rather than guessing or sealing.
 3. Rebuild the complete local identity-binding index, both sequence counters (global
    `next_admission_seq` and the bounded per-stream `next_seq` map), per-stream publication state,
    and per-stream quarantine state from the verified snapshot/checkpoint and complete frames. A
@@ -380,7 +386,7 @@ documents. Enforcement is before `stream_seq` allocation and before `LocallyAcce
 | Per-stream pending | unretired records/bytes above that stream's `published_seq`; cap `>= MAX_FRAME + one-message headroom` | progress guarantee; checked first |
 | Per-project aggregate | sum of its streams' pending caps; below global | prevents many blocked streams |
 | Global pending | `MAX_PENDING_COUNT` / `MAX_PENDING_BYTES`; checked last | final bound |
-| Identity bindings | complete exact-scope local set; `N_MAX` by the recovery formula | RAM budget and journal quota; never evicted |
+| Identity bindings | durable exact authority + bounded RAM hot window `N_hot` | IDENTITY §9; cold miss resolved exactly, never guessed |
 | Journal quota | deployment `Q`; `ARENA` / `RESERVE` / `FULL_ARENA` and peak are authoritative in RECOVERY §8, not duplicated here | RECOVERY §8 |
 | Waiters | 1 per record per session; finite absolute deadline (15 s proposed) | adversarial review; ack slot released on expiry, record unchanged |
 | Completion batch | 256 records / 1 MiB; 1,024 descriptors | proposal to keep completions off live loops |
@@ -394,7 +400,7 @@ Concrete checks:
 
 - `floor(MAX_PENDING_BYTES / FRAME_ADMIT_MAX)` maximum-size pending frames; for smaller frames
   `MAX_PENDING_COUNT` binds first. Admission requires `free >= RESERVE + FRAME_ADMIT_MAX`,
-  `identity_count < N_MAX`, and all three pending caps; no admission may consume `RESERVE`.
+  `identity_count < N_hot`, and all three pending caps; no admission may consume `RESERVE`.
 - `SEGMENT_TARGET / FRAME_ADMIT_MAX` is the maximum frames per segment; both constants are owned by
   RECORD_FORMAT. The journal quota `Q` is a deployment input; `ARENA`, `RESERVE`, `FULL_ARENA`, the
   compaction policy, and their peak are authoritative in RECOVERY §8, not restated here. These are
@@ -406,11 +412,11 @@ Concrete checks:
   queued-byte quotas are required, and the enforcement order is per-stream, then per-project, then
   global, always before `stream_seq` allocation. Quotas limit one tenant's consumption; they do not
   replicate or fence.
-- Identity memory includes every exact scoped key: three 128-B scope fields alone are 384 B per
-  binding, before UUIDs and index overhead. RECOVERY §8's current worked example is authoritative
-  for `N_MAX`; this document does not duplicate its capacity inputs or result. At the cap, **new
-  identities are rejected** and nothing is evicted; existing bindings still resolve. There is no
-  remote fallback for deduplication.
+- Identity memory includes every exact scoped hot key: three 128-B scope fields alone are 384 B per
+  binding, before UUIDs and index overhead. RECOVERY §8's worked example is the conservative full
+  index bound; the retention decision (IDENTITY §9) makes the hot cap `N_hot` and the durable exact
+  authority the cold path. At the hot cap, new work is deferred or new keys are rejected; nothing is
+  evicted while young/pending. A cold duplicate resolves via the authority, never by minting.
 - Required size is computed from the actual imported inventory (IDENTITY_AND_DEDUPLICATION.md §8);
   migration does not proceed if the identity memory, stream-counter map, or journal cannot hold it.
 - Quarantine and capacity are separate: quarantine blocks its own stream's publication, while a
@@ -437,8 +443,8 @@ capacity recheck; an old room proof after restart cannot admit a new live send;
 replay uses the stored auth snapshot without re-authorizing; an anonymous/invalid scope is rejected
 with no identity allocated; scheduler overload produces `Deferred` and later persistence; permanent
 invalid is quarantined forever and blocks only its own stream while another stream publishes and
-reclaims; `PERSISTED` (bits 0-1) without `PROJECTION_READY` and `PUBLISHED` (all four bits)
-blocks reclamation and survives restart; a lost completion does not reclaim and is re-emitted by a durable-index rescan;
+reclaims; `PERSISTED` (bits 0-1) without the stream published prefix blocks reclamation and
+survives restart; a lost completion does not reclaim and is re-emitted by a durable-index rescan;
 a generation-stale descriptor is not dereferenced and is re-resolved by stable keys after compaction
 quiescence; a bad-CRC complete frame fails closed instead of truncating; full identity/pending/
 quarantine capacity rejects new keys while existing keys resolve; shutdown follows stop-reads →
@@ -455,7 +461,7 @@ recovery backlog and new tenant traffic. No benchmark or latency target—includ
 | Existing claim contract | `identity.rs`: `ClaimKey`, `IdentityClaimer`; chat-service `claim_message_identity` |
 | Existing trust guard | `identity.rs`: `validate_claimed_identity`; `chat_services.rs`: `enforce_claimed_identity` |
 | Async mirror (new protocol) | `MirrorClaimIdentity` supplied-canonical create-or-verify; coordinate identity worker |
-| Sequence/publication contract | `SYNC_DESIGN.md` §4/§6: `admission_seq` + `stream_seq`, per-stream `READY` → head CAS → `PUBLISHED` |
+| Sequence/publication contract | `SYNC_DESIGN.md` §4/§6: `admission_seq` + `stream_seq`; dense ordered projection batch all quorum-acknowledged, then one per-stream head CAS; no per-record READY/PUBLISHED |
 | Frame bounds | `RECORD_FORMAT.md`: `FRAME_ADMIT_MAX`, `MAX_FRAME`, and related constants; values owned there |
 | Descriptor/compaction | `RECOVERY_AND_RECLAMATION.md` §4: generation-qualified descriptor, stable-key re-resolution |
 | Current live-before-persist | `message_router/handlers.rs`: `handle_direct_message`, `handle_room_message` |

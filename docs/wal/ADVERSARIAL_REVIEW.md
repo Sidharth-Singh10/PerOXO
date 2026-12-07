@@ -18,14 +18,14 @@ An author's own confidence is not evidence that a counterexample has been exclud
 | Replace process-only boundary with mandatory per-message fsync | Do not silently change the selected failure model or comparator; stronger mode is separately approved and measured |
 | Remove live LWT but introduce a remote sequence allocator before admission | Logical sequence belongs to the complete local admission frame; remote projection/publication runs asynchronously |
 | Let local provisional ID reach recipients, discover old claim later | Full historical import plus exclusive local authority; exact conflict check before live. Unexpected mirror mismatch is an invariant failure, not normal ID remapping |
-| Drop completed local bindings and consult Scylla on a later duplicate | Retain all bindings locally indefinitely; stop admitting new identities at capacity |
+| Drop completed local bindings and consult Scylla on a later duplicate | Retain the durable exact authority indefinitely; local hot bindings may be evicted only to exact cold lookup |
 | Keep only a hash of the scope after compaction | Preserve the exact scoped key; payload fingerprints retain the existing cryptographic assumption, not a new cross-scope aliasing contract |
 | Call the existing minting claim RPC with a preassigned local ID | Specify a new authenticated create-or-verify supplied-canonical-identity protocol; existing write enforcement stays |
 | Assign message 2, persist 2, advance cursor while 1 remains pending | Advance only over a proven completed contiguous prefix; publication and chronological order are distinct |
 | Page contains 200 rows below ceiling H, return cursor H | Return last delivered sequence while more rows remain; move to H only after proving that scope's interval exhausted |
 | Orphan old claim has no payload; migration drops it | Preserve its binding. Matching retry can supply payload under the old ID with a new ingestion sequence |
 | Quarantine accepted message, operator silently skips it to unblock all tenants | Retain and block until repair. Any terminal skip/tombstone contract requires separate explicit approval |
-| Complete checksum mismatch in the last segment is called a torn tail | Fail closed. Only a provably incomplete EOF suffix in the final active segment may be truncated |
+| Complete checksum mismatch in the last segment is called a torn tail | Fail closed. Only a provably incomplete EOF suffix in the final active segment may be sealed |
 | One write fails partially, later writes are appended behind it | Latch admission closed; no later append until explicit safe recovery |
 | Payload is reclaimed after one message-row write | Completion includes every required side effect, identity mirror and safe sync publication |
 | Per-message retry deadline expires and the scheduler discards it | Attempt budget is not retention; retain and reschedule bounded work |
@@ -68,7 +68,7 @@ non-duplicated findings below govern integration and require follow-up review of
 | Old cursor after initial bootstrap is stranded | Typed capability-negotiated reset to scoped zero cursor after complete bootstrap; no reset as a substitute for recovering lost accepted data |
 | Physical LSN, byte offset and logical admission sequence are conflated | Separate coordinates; stable logical completion targets, generation-qualified physical locators |
 | Stale descriptor aliases bytes after replacement | Quiescence/invalidation and identity/digest-checked re-resolution required in reclamation protocol |
-| Seal deletes the only local exact binding | Seal authorizes payload removal only; deletion requires selected replacement preserving every binding |
+| Seal deletes the only local exact binding | Seal authorizes payload removal only; deletion requires selected replacement preserving every locally retained binding |
 | Replacement generation cannot fit beside old data | Reserve full replacement arena and control/recovery headroom before admission; scheduler in-flight count is not the pending-byte budget |
 | Quarantine holds every per-session waiter forever | One session waiter per record plus finite absolute deadline; release waiter slot without cancelling accepted work |
 | Active segment must equal the manifest's initial empty-file size | Distinguish active minimum/protected extent from immutable sealed exact extent; scan valid active EOF rather than rejecting every post-append restart |
@@ -77,12 +77,12 @@ non-duplicated findings below govern integration and require follow-up review of
 | Lowering the configured stream cap truncates retained counters | Refuse startup or migration when retained streams exceed capacity; never truncate a counter and reuse a sequence |
 | Quarantine has no repair operation, so "retained until repair" is prose | Add an approved versioned repair that re-drives the same identity/position after the fault is fixed; never discard, skip or renumber |
 | A blocked stream consumes the global pending budget and stops all admission | Enforce per-stream and per-project pending caps before append; reject only that stream's new work, never evict |
-| Publication head advances past a record whose projection row is missing | One settle chain with distinct MIRRORED, PERSISTED, PROJECTION_READY and PUBLISHED bits; head CAS requires contiguous quorum-acknowledged READY |
+| Publication head advances past a record whose projection row is missing | Ordered batch writes all rows, waits for quorum acknowledgements, then CASes the contiguous head; per-record READY is optional |
 | Indeterminate create-vs-advance on a zero head is resolved by an absent read | Absent and zero are different conditionals; retry the same idempotent conditional and use serial reads only to interpret an explicit failure |
 | Rotation acknowledges in a new file before listing it | Create and verify empty segment, atomically select it in the manifest, then allow the first append; unlisted data-bearing files are never silently deleted |
 | Dense stream counters disappear during payload compaction | Persist stream sequence in payload/binding state plus bounded stream checkpoint records; include stream state in memory/arena budgets |
 | A stale completion below the snapshot base is ignored | Apply by exact retained admission/canonical/fingerprint binding; pending work below a snapshot base can still advance |
-| Projection READY is set from a local read-back, so the head can outrun quorum visibility | Define bit 2 as the projection write acknowledged at the supported write quorum plus local proof; a local read-back alone is insufficient |
+| Projection READY is set from a local read-back, so the head can outrun quorum visibility | Superseded by P2: the ordered batch requires quorum acknowledgements before the head CAS; per-record bit 2 is optional |
 | Repair attempt budget exhaustion becomes a permanent silent block | Exhaustion stops the standard path but is client-visible and recoverable by an explicitly approved, capacity-checked budget extension; never discard |
 | Snapshot folds repair records and loses the attempt bound | Retain the bounded repair state per quarantined binding across checkpoints, or carry its fields explicitly; folding without them is not allowed |
 | Quarantine metadata has an independent cap smaller than the admitted population | Capacity for quarantine/repair must cover every record that can fail; exceeding an alert threshold must not refuse to record a required quarantine |
@@ -101,8 +101,9 @@ record format and replacement selector remain pending until their final document
 - **Accepted:** per-stream publication heads remove unnecessary cross-tenant prefix HOL. Counters,
   proof joins and heads must be bounded and survive compaction; this is not free state.
 - **Accepted:** intra-record order is mirror → canonical side effects/membership → projection.
-  Only different records execute out of order. Retained local READY evidence precedes conditional
-  head advance; local PUBLISHED confirmation follows it before payload removal.
+  The selected P2 ordered publisher writes dense projection batches in `stream_seq` order, waits for
+  all quorum acknowledgements, then CASes the head; per-record READY/PUBLISHED are optional and not
+  reclamation proofs.
 - **Accepted:** deterministic bootstrap manifests, dense-range verification, legacy cursor reset,
   persistent signing keys, authorization-read consistency, finite waiter lifetime and reader
   quiescence are explicit gates.
@@ -117,7 +118,7 @@ record format and replacement selector remain pending until their final document
   Keep a compatible journal owner until repaired and drained, or seek a separately approved contract.
 - **Third independent audit:** found the projection-READY/quorum ambiguity, repair-attempt and
   quarantine-cap liveness gaps, mirror-conflict remediation gap, head-loss read path, and roadmap
-  gate gaps. The package now requires a quorum-acknowledged projection before READY, retains bounded
+  gate gaps. The package now requires the ordered projection batch to be quorum-acknowledged before the head CAS, retains bounded
   repair state, sizes quarantine metadata to the admitted population, defines mirror-conflict as a
   global integrity gate with no silent id preference, consults local stream state on an absent head,
   and records the missing replicated/room/repair/privacy/client gates in the roadmap.
@@ -133,17 +134,30 @@ record format and replacement selector remain pending until their final document
   `6,086,097,105 B`, exact `Qmin = 4.874 GiB`. Benchmark numbers cite `RECOVERY` §8 and remain
   provisioning inputs, not measured results.
 
+## Refinement pass (2026-12)
+
+| Finding | Disposition |
+| --- | --- |
+| Indefinite in-memory identity index is operationally unusable: `N_MAX` fills in 40.97 min at 1k/s | Replaced by a bounded hot index over a durable exact authority; cold misses resolve exactly, never by guessing. Recommended per-device sequence removes the new-message lookup. See IDENTITY §9. |
+| Bounded retention alone silently duplicates old retries | Rejected. Absence is ambiguous without a complete store or a client novelty proof. The design distinguishes present / proven absent / unanswerable. |
+| Bloom filter as a capacity substitute | Rejected: O(n), false negatives if evicted levels are dropped; may only optimize a complete authority. |
+| Conversation identity delimiter collision | Proven code defect with cross-pair read impact. Independent assessment and phased remediation in `CONVERSATION_IDENTITY_DEFECT.md`; migration blocked until Phase 0/1. |
+| Custom-vs-SQLite evaluation was too late | Moved to Stage 0.5 with a pre-registered decision rule before broad implementation. |
+| First slice too broad | Reduced to an isolated crate: codec, strict scan, one append owner, lock; no actors, identity, sync, migration or compaction. |
+| Per-record READY/PUBLISHED joins were more complex than necessary | Replaced by P2 ordered per-stream publisher and stream-level prefix; bits 2-3 remain optional in the v1 bytes. Subject to fresh review. |
+
 ## Residual approval gates
 
 - Accept the process-only recovery boundary and retained-storage operational assumptions.
-- Approve indefinite identity retention with finite capacity and rejection of new keys when full.
-- Approve dense stream-local publication, its bounded per-stream state and same-stream blocking.
-- Approve per-stream/per-project retention caps and the approved quarantine-repair procedure. Without
-  both, a single blocked stream can exhaust shared capacity and no valid quarantined work can ever
-  resume, which contradicts the required eventual-persistence contract.
+- Approve the identity-retention decision: bounded hot index + durable exact authority, and either
+  the per-device sequence client change (recommended) or the no-client-change cold-lookup fallback.
+- Approve dense stream-local publication, the P2 ordered-publisher semantic amendment, and
+  same-stream blocking.
+- Approve per-stream/per-project retention caps and the approved quarantine-repair procedure.
 - Resolve the aspirational Persisted latency target versus asynchronous backend LWT verification.
 - Approve the client cursor/acceptance protocol migration and complete historical import.
-- Select custom storage only after equivalent-guarantee measurements justify it against SQLite.
+- Approve the conversation-ID Phase 0 inventory and Phase 1 guard before any WAL cutover.
+- Select custom storage only after the Stage 0.5 equivalent-guarantee evaluation; otherwise use SQLite.
 
 No passing test or benchmark in the frozen baseline validates the proposed WAL. Future crash,
 corruption, migration, concurrency and replicated-read tests are implementation gates.

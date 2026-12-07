@@ -51,8 +51,11 @@ no power-loss claim. Modes D/D+ are opt-in and change the directory/namespace pr
    header CRC, or an unknown opcode/version fails closed. Any actual I/O error latches `POISON`.
 9. Recompute `next_frame_lsn` (u64), `next_admission_seq` (i64), and each stream's counters as
    `next_stream_seq = max(STREAM.next, max scanned ADMIT.stream_seq + 1)`,
-   `ready_prefix_seq = max(STREAM.ready, scanned contiguous ready)`, and
-   `last_published_seq = max(STREAM.published, scanned contiguous published)`. Require
+   `ready_prefix_seq = max(STREAM.ready, adopted_published)`, and
+   `last_published_seq = max(STREAM.published, scanned contiguous published)`. Under P2 there is no
+   per-record projection-ready evidence to scan, so "scanned contiguous ready" is empty; the
+   adopted published head raises ready. Bootstrap sets both `ready = B_stream` and
+   `published = B_stream`; DB-ahead adoption raises both. Require
    `next_stream_seq > last_published_seq`, `last_published_seq <= ready_prefix_seq`, and
    `ready_prefix_seq < next_stream_seq`; otherwise fail closed. Recompute `next_tick_100ns` (60-bit) and `max_observed_clock_ms` as
    `max(manifest, scanned) + 1` where applicable. Checked overflow fails closed. The manifest is a
@@ -194,7 +197,7 @@ idempotent). No completion is acknowledged from RAM. The snapshot uses the **dur
 Every checkpoint writes a complete replacement, not a delta:
 
 ```
-ARENA = all exact identity records                   (N * FRAME_IDENTITY_MAX)
+ARENA = all locally retained exact identity records (N_hot * FRAME_IDENTITY_MAX)
       + all pending payloads, incl. quarantined       (<= MAX_PENDING_BYTES)
       + all per-stream records                        (MAX_STREAMS * FRAME_STREAM_MAX)
       + exact-pair/backend-UUID mapping/index          (MAX_STREAMS * 464 B)
@@ -204,9 +207,9 @@ ARENA = all exact identity records                   (N * FRAME_IDENTITY_MAX)
 ```
 
 The snapshot contains, deterministically ordered: `STREAM` for every known stream (sorted by
-`(kind, project, party_a, party_b)`); `IDENTITY` for every binding (exact scope, id, tick,
-created_at, fingerprint, state); `PENDING` for every message whose durable mask is not `0b1111` or is
-quarantined (full payload, auth attestation, mask); `QUARANTINE` records; up to 3
+`(kind, project, party_a, party_b)`); `IDENTITY` for every locally retained binding (exact scope, id, tick,
+created_at, fingerprint, state); `PENDING` for every message whose durable bits 0-1 are not both set, **or** whose
+`stream_seq > last_published_seq`, **or** that is quarantined (full payload, auth attestation, mask); `QUARANTINE` records; up to 3
 `QUARANTINE_CLEAR` records per quarantined binding, ordered by `repair_attempt`/`frame_lsn`; the attempt count and prior state are reconstructible from those records;
 `SNAPSHOT_HEADER`; `SNAPSHOT_TRAILER`. `Sealed` removes **payload bytes only**; exact identity and stream/clock/sequence
 high-water remain. The header/trailer carry `stream_count`, `next_admission_seq`, `max_tick_100ns`,
@@ -228,15 +231,16 @@ Bootstrap is explicit and offline: import **all** `dm_lookup` mappings, includin
 streams with no identity; verify `exact pair <-> legacy UUID` is injective per project; assign
 deterministic `stream_seq` per stream and deterministic global `admission_seq`s; write the complete
 local `STREAM`/`IDENTITY`/`PENDING` snapshot and a selected `MANIFEST` **before** installing any
-Scylla `stream_head`. The local selected generation is the bootstrap source of truth. A crash after
+Scylla `sync_state`. The local selected generation is the bootstrap source of truth. A crash after
 the local commit and before/while installing heads is recoverable: the retained READY state is
 replayed and the head install is idempotent, with no loss. No partial import; a missing manifest is
 never auto-initialized; the import-complete gate is the only path to a first manifest.
 
 Startup gates: a Scylla head **greater than** the locally justified `next_stream_seq - 1` fails
 closed. An absent head is **not** automatically new: consult retained local `STREAM` state. If
-`last_published_seq > 0` or `next_stream_seq > 1`, fail closed; only a genuinely new stream
-(`next_stream_seq=1`, `last_published_seq=0`) may use `H=0`. A nonzero cursor with an absent head
+`last_published_seq > 0`, fail closed; only a stream with `last_published_seq == 0` may use `H=0`.
+Do not predicate this on `next_stream_seq`, which is already >= 2 once the first ADMIT exists. A
+nonzero cursor with an absent head
 fails closed (SYNC lead). Membership backfill/quorum is out of scope for
 this document; only the local bootstrap ordering and these head gates are specified here.
 
@@ -288,28 +292,42 @@ deleted automatically. There is no "pick the newest" recovery path and no cross-
 fallback. After `rename`, a verification failure is an incident, not a reason to select the old
 manifest.
 
-## 7. Reclamation: per-stream prefix, not global sparse progress
+## 7. Reclamation: per-stream published prefix
 
-A payload may be removed only when its durable settle mask is `0b1111` (mask bits live in the 1-byte frame-header `flags`; `PENDING` bit 4 marks the payload, `COMPLETE` bit 4 is zero; payload `flags` is reserved):
+A payload may be removed only when both conditions hold:
 
-1. **MIRRORED** (bit 0) — the async create-or-verify mirror matched the exact id/time/fingerprint.
-2. **PERSISTED** (bit 1) — the canonical row **and all** conversation/room/membership side effects
-   are durable. This is the `Persisted` ack boundary; it is **not** publication.
-3. **PROJECTION_READY** (bit 2) — the sync projection write was **acknowledged at the required write quorum plus local proof** (not a local read-back), and the
-   READY proof is logged **before** the stream-head CAS. The projected row is idempotent and
-   immutable.
-4. **PUBLISHED** (bit 3) — logged **after** the sole publisher's stream-head CAS confirms the
-   contiguous per-stream prefix includes this `stream_seq`, and is locally confirmed.
+1. Its durable settle mask has **MIRRORED** (bit 0) and **PERSISTED** (bit 1): the async
+   create-or-verify mirror matched the exact id/time/fingerprint, and the canonical row plus all
+   conversation/room/membership side effects are durable. This is the `Persisted` ack boundary; it is
+   **not** publication.
+2. Its `stream_seq` is at or below that stream's durable **`last_published_seq`**.
 
-The publisher updates `stream_head` in batches, off the live path, with a CAS expected
-`(dataset_epoch, previous_stream_seq)`. A CAS failure re-reads and retries; it never skips a
-`stream_seq`. Reclaim waits for the local PUBLISHED confirmation after the CAS; a database row write
-or a live notification is not publication. The **identity binding is never reclaimed**, even when
-the payload is. `Sealed` permits payload removal only.
+The publication proof is stream-level under the selected P2 ordered publisher:
+
+- `ready_prefix_seq` is the stream's contiguous projection cursor: every position in the batch has
+  its immutable `conversation_sync` row **acknowledged at the required write quorum**. It is not a
+  publication proof on its own.
+- `last_published_seq` is advanced by a CAS from the verified previous head after the batch's rows
+  are all acknowledged. It is the authoritative published prefix and the reclamation gate.
+- Per-record **PROJECTION_READY** (bit 2) and **PUBLISHED** (bit 3) are optional legacy/observability
+  bits; the ordered publisher does not write them and reclamation does not require them. If present,
+  they must remain cumulative and closed.
+
+The publisher is the sole writer of `conversation_sync` and `sync_state`, is fair across streams,
+and batches a contiguous `[H+1, H']` under a bounded interval. A later-ready record cannot skip an
+earlier unresolved one. A CAS failure re-reads and retries; it never skips a
+`stream_seq`. Reclaim waits for the durable `last_published_seq` after the CAS (or its resolved
+commit); a database row write or a live notification is not publication. The **identity binding is
+never reclaimed**, even when the payload is. `Sealed` permits payload removal only.
 
 Each stream has a contiguous projection-ready prefix. A quarantine blocks **only its own stream's**
-prefix; other streams continue. Global disk/index caps and `MAX_STREAMS` can still stop all
-admission. No TTL, time window, size-based identity eviction, or arbitrary retention window exists.
+prefix; other streams continue. `QUARANTINE` is illegal for any position with
+`stream_seq <= last_published_seq`: a post-publication failure is a retry plus an alert, never a
+quarantine, and the batch rule may not regress an already-published head. Global disk/index caps and
+`MAX_STREAMS` can still stop all
+admission. No TTL or time-based dedup expiry exists. Under the proposed tiering, RAM residency of an
+already-mirrored sealed binding may be dropped, but the exact authority still answers a cold retry;
+un-mirrored, pending, quarantined and imported bindings are never evicted.
 A completion fact lost from RAM is replayed; a duplicate database write is idempotent. A completion
 is never considered durable from RAM alone. A quarantined record retains its payload and identity
 and cannot be skipped by an operator in Phase 1; any repair is an explicit approved procedure that
@@ -344,7 +362,7 @@ ARENA   = N_MAX*FRAME_IDENTITY_MAX + MAX_PENDING_BYTES
         + MAX_QUARANTINE_COUNT*MAX_REPAIR_ATTEMPTS*FRAME_REPAIR_MAX   # all bounded repair attempts
         + SNAPSHOT_META (368) + 2*MANIFEST_MAX
         + DIRECTORY_ALLOWANCE (16 MiB) + EVIDENCE_ALLOWANCE (1 MiB)
-RESERVE = 4*MAX_PENDING_COUNT*FRAME_COMPLETE (96)   # MIRRORED/PERSISTED/PROJECTION_READY/PUBLISHED
+RESERVE = 4*MAX_PENDING_COUNT*FRAME_COMPLETE (96)   # upper bound; P2 writes MIRRORED+PERSISTED only
         + MAX_FRAME_RESERVE (32 KiB) + FRAME_QUARANTINE_MAX + FRAME_REPAIR_MAX
         + EMERGENCY (64 MiB) + SAFETY (1% of quota)
 FULL_ARENA = ARENA + RESERVE
@@ -366,23 +384,32 @@ blocked project returns a typed project rejection. Existing accepted records sti
 repair; no eviction. Global caps remain and can stop all admission.
 
 Admission also requires `free >= RESERVE + MAX_FRAME` after a clean preflight check, `identity_count
-< N_MAX`, `stream_count < S_MAX`, and `pending_bytes + frame <= MAX_PENDING_BYTES`/count. No
+< N_hot` (with `N_MAX` the full-index upper bound), `stream_count < S_MAX`, and `pending_bytes + frame <= MAX_PENDING_BYTES`/count. No
 admission may consume `RESERVE`; it exists so completion frames and manifest updates still fit when
 message admission is stopped. Compaction is triggered at `used >= 0.40 * quota`; require
 `FULL_ARENA <= 0.50 * quota`, so the peak `0.40Q + FULL_ARENA <= 0.90Q`.
 
 ```
-S_MAX = min(MAX_STREAMS_CONFIG,
-            floor(RAM_STREAM_BUDGET / (FRAME_STREAM_MAX + 464)),
-            floor((0.50Q - RESERVE - MAX_PENDING_BYTES - QUARANTINE_BYTES - REPAIR_BYTES
-                   - SNAPSHOT_META - 2*MANIFEST_MAX - DIRECTORY_ALLOWANCE - EVIDENCE_ALLOWANCE)
-                  / (FRAME_STREAM_MAX + 464)))
-M_stream = S_MAX * (FRAME_STREAM_MAX + 464)          # actual state, 247,726,080 B
 M_stream_reserved = RAM_STREAM_BUDGET              # conservative reservation, 512 MiB
 RAM_SCAN_BUDGET = MAX_FRAME + 64 KiB               # 82,246 B
 N_MAX = floor((RAM_TOTAL - M_stream_reserved - RAM_PENDING_BUDGET - RAM_SCAN_BUDGET)
               / (IDENTITY_MAX + 64))
+FULL_IDENTITY = N_MAX * FRAME_IDENTITY_MAX        # identity term in ARENA
+S_MAX = min(MAX_STREAMS_CONFIG,
+            floor(RAM_STREAM_BUDGET / (FRAME_STREAM_MAX + 464)),
+            floor((0.50Q - RESERVE - MAX_PENDING_BYTES - QUARANTINE_BYTES - REPAIR_BYTES
+                   - FULL_IDENTITY - SNAPSHOT_META - 2*MANIFEST_MAX
+                   - DIRECTORY_ALLOWANCE - EVIDENCE_ALLOWANCE)
+                  / (FRAME_STREAM_MAX + 464)))
+M_stream = S_MAX * (FRAME_STREAM_MAX + 464)          # actual state, 247,726,080 B
 ```
+
+`N_MAX` is the **full local identity index** bound and the conservative upper bound. Under the
+proposed tiered retention (`IDENTITY_AND_DEDUPLICATION.md` §9), the arena identity term becomes a
+bounded hot window `N_hot`, with exact historical bindings in Scylla (or a local generation in
+`local_only` mode). `N_hot` remains capped by `(RAM_TOTAL - stream - pending - scan)/546`, so the
+worked example below is still valid; the retention decision must restate the formula and the cold
+lookup path before Stage 4.
 
 `QUARANTINE_BYTES = MAX_QUARANTINE_COUNT*FRAME_QUARANTINE_MAX`; `REPAIR_BYTES =
 MAX_QUARANTINE_COUNT*MAX_REPAIR_ATTEMPTS*FRAME_REPAIR_MAX` (all three bounded attempts retained).
@@ -395,7 +422,8 @@ overcommit. The `ARENA` formula above uses the configured
 bootstrap import whose stream count exceeds `S_MAX` fails closed before the first manifest; it never
 truncates. `stream_count` is cross-checked against the actual `STREAM` frames/manifest descriptors;
 raising the cap re-runs the `FULL_ARENA` proof first. When the identity or stream cap is reached,
-reject **new** identities/streams before claim/append; known keys still resolve; never evict.
+reject **new** identities/streams before claim/append; known keys still resolve through the hot
+index or exact cold authority; never evict un-mirrored/pending/quarantined/imported bindings.
 
 Worked example: `Q=8 GiB`; `RAM_TOTAL=2,147,483,648 B` (2 GiB); `RAM_STREAM_BUDGET=536,870,912 B`
 (512 MiB); `RAM_PENDING_BUDGET=268,435,456 B` (256 MiB); `RAM_SCAN_BUDGET=82,246 B`. The identity
@@ -438,9 +466,9 @@ Global `ADMIT` 1..5 with completions for 1,2,4,5 and 3 pending is **not** global
 
 - **Different streams:** 1,2,4,5 may each publish on their own contiguous stream prefixes and be
   reclaimed; 3 blocks only its own stream. This is the safe case.
-- **Same stream:** 4 and 5 are PERSISTED+PROJECTION_READY at most; they cannot be PUBLISHED or reclaimed while 3
-  is pending, because the stream prefix is contiguous. Their payloads remain until 3 completes and
-  the stream head advances. Treating 4/5 as published would create a prefix gap.
+- **Same stream:** 4 and 5 are at most PERSISTED (bits 0-1); the ordered publisher cannot publish
+  or reclaim them while 3 is pending, because the stream prefix is contiguous. Their payloads remain
+  until 3 completes and the head advances. Treating 4/5 as published would create a prefix gap.
 
 A `COMPLETE` is always matched to the retained binding by `admission_seq` and must match
 `server_message_id` + fingerprint. A duplicate below the snapshot base is a no-op only when the exact

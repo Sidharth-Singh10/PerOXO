@@ -53,7 +53,7 @@ dedicated blocking thread. It replaces the Scylla `message_identity` LWT as the 
 `sync_claim` is on the admission path.
 
 ```
-ADMIT frame: magic | version | dataset_epoch | admission_seq | stream_seq | scope(project, sender, kind, destination,
+ADMIT frame: magic | version | authority_epoch | admission_seq | stream_seq | scope(project, sender, kind, destination,
 client_id) | message_id | created_at | fingerprint | payload_len | payload | crc32c
 ```
 
@@ -86,10 +86,13 @@ scope (§13).
 
 ## 5. Identity: canonical locally, complete import
 
-- Cutover imports **every** `message_identity` row into the local identity index offline, without TTL,
-  sampling or truncation to fit a cap. Insufficient provisioned capacity aborts migration. Ordinary
-  startup rebuilds that complete retained local state without repeating the remote import and
-  without requiring Scylla to resolve an identity before serving. The bootstrap ordering (§10) makes
+- Cutover verifies **every** `message_identity` row into the durable exact authority offline, without
+  TTL, sampling or truncation to fit a cap; the local hot index need not hold all history.
+  Insufficient provisioned capacity aborts migration. Ordinary startup rebuilds the bounded hot
+  window from retained local state and does not repeat the remote import. A cold retry consults the
+  exact authority; under the no-client-change fallback (D) this can add a Scylla dependency before
+  serving a new key, while the recommended per-device sequence (E) keeps new-message admission
+  independent. The bootstrap ordering (§10) makes
   the remote head invariant hold by construction on an intact local journal. Head reconciliation is a
   bounded, asynchronous integrity check for streams with retained publication state, not a mandatory
   scan of every stream before listening; a remote head that exceeds the locally justified
@@ -144,46 +147,122 @@ CREATE TABLE sync_state (
   the **dataset identity**, not tunable runtime configuration. Changing any of them is a dataset
   replacement, which is forbidden after cutover; a mismatch fails closed at startup.
 - Inter-record workers may finish out of order. **Within one record** the order is fixed:
-  mirror → canonical write and all required metadata/membership side effects → sync projection.
-  Missing evidence means not done, never implicit success.
-- The writer appends a bound local `READY` proof after those obligations are confirmed. A sole
-  bounded publisher tracks contiguous READY positions **separately for each stream**, advances
-  its database prefix, then records local `PUBLISHED` confirmation before permitting payload
-  reclamation. These semantic names map to the concrete control frames in the record format.
-  A later-ready entry cannot skip an earlier unresolved entry in that stream.
-- Projection retries write identical values to the same immutable key. Advance the mutable
-  watermark using a conditional update on that exact stream/dataset key from the verified previous
-  H to the chosen contiguous H'. Batching is **mandatory and time-bounded**, not opportunistic:
-  advance at least every configured `PUBLISH_BATCH_INTERVAL`, so client discovery latency includes
-  that interval. Without a bound, a workload of single-message streams degenerates to one
-  conditional mutation per message. This is off the admission/live path.
-  Sole application ownership does not by itself make delayed/retried timestamp-ordered database
-  mutations monotone; an unconditional last-write-wins counter is not the publication protocol.
-  On an indeterminate conditional outcome, resolve the same partition using the supported serial
-  `LOCAL_SERIAL` read-back procedure before advancing again. Never infer failure from timeout alone.
+  mirror → canonical write and all required metadata/membership side effects → projection.
+  Missing evidence means not done, never implicit success. A position enters a publication batch
+  only when its durable MIRRORED and PERSISTED bits are set (the same evidence the `Persisted` ack
+  and reclamation already require). No per-record publication proof is added.
+- **Chosen protocol (P2): one fair ordered publisher per stream.** A single publisher owns all
+  stream publication and is the sole writer of `conversation_sync` and `sync_state`. Per stream it
+  keeps a cursor at the durable `last_published_seq`; it visits streams with work in a fair ring,
+  under a bounded batch (row and byte caps) and the mandatory `PUBLISH_BATCH_INTERVAL`. A bounded
+  worker per active stream is the throughput variant, but each stream has exactly one owner and
+  follows the same batch/CAS order. For a stream at head `H` the publisher:
+  1. selects the maximal contiguous `[H+1, H']` with every position MIRRORED+PERSISTED, no
+     `QUARANTINED` member, and `H' <= next_stream_seq-1`;
+  2. writes every projection row in the range to its immutable key (concurrently or sequentially;
+     positional contiguity is what the CAS proves) and waits until **every** write is acknowledged
+     at the required quorum;
+  3. only then, after re-checking that no member of the batch became quarantined, conditionally
+     advances that stream's head from `H` to `H'`.
+  Contiguity is a publisher code invariant: dense iteration from `H+1`, stopping at the first
+  incomplete/quarantined position, with all rows acknowledged before the CAS. The CAS prevents
+  regression and skip-over; it does not itself prove that the loop had no gap. The reader's
+  consecutive-position rule and startup verification are the independent gap detectors. There is no
+  per-record `PROJECTION_READY` proof and no cross-worker readiness join: the publisher scans the
+  durable effects bits forward from `H` and stops at the first incomplete position. A later
+  position cannot be published before an earlier unresolved position in its stream; other streams
+  proceed.
+- **State:** `STREAM.ready_prefix_seq` remains the publisher's contiguous acknowledged-projection
+  cursor; it may lead the remote head by at most the in-flight batch and may lag it by at most the
+  checkpoint interval. It is **not** a publication proof. `STREAM.last_published_seq` is the
+  contiguous published prefix after the CAS (or its resolved commit) and is the reclamation gate.
+  A stream with no work costs one `STREAM` entry and one head row; the publisher holds O(1) state per active
+  stream and a bounded active set. A blocked stream leaves that set and consumes only its retained
+  records, identity and pending caps, so it cannot consume another stream's publication or capacity
+  slot.
+- Projection retries write identical values to the same immutable key. Advance the mutable head
+  using a conditional update on that exact stream/dataset key from the verified previous `H` to the
+  chosen contiguous `H'`:
+  `UPDATE sync_state SET published_seq = H' WHERE ... IF published_seq = H`, at the supported
+  write quorum with `LOCAL_SERIAL` for the conditional phase. Batching is **mandatory and
+  time-bounded**: advance at least every `PUBLISH_BATCH_INTERVAL`, so discovery latency includes
+  that interval and a single-message workload does not become one conditional mutation per message.
+  This is off the admission/live path.
+  Sole application ownership does not by itself make delayed/retried database mutations monotone.
+  The CAS is still required: a timed-out or retried mutation from a crashed run can arrive late, and
+  an unconditional write could regress the head or jump over unresolved work. A successful CAS is
+  linearized and monotone; an old retry with a stale expected value fails and re-reads.
   **Absent and zero are different conditional statements.** Creating a new stream's head and
   advancing a bootstrapped zero head are not interchangeable. After an indeterminate create, an
   absent read is not proof the insert did not commit: retry the same idempotent conditional and use
   the serial read only to interpret an explicit failure result.
-  Initial head creation is also conditional; absent means zero only for a proven new stream, not
-  a known completed stream whose head unexpectedly disappeared. No `USING TIMESTAMP` is combined
-  with this conditional mode. Benchmark its cost; do not promise a per-message LWT throughput.
-  The resolved runtime head must satisfy the same bound as startup reconciliation: a returned
-  `H''` greater than the local contiguous READY extent fails closed; `H''` at or below it may be
-  adopted. The serial read interprets an outcome; it does not authorize publication proof.
-- Crash between projection and watermark → watermark lags and republish is harmless; between
-  watermark and local publication confirmation → resolve/retry idempotently. Local READY may lead
-  the database head; local PUBLISHED confirmation may not.
+  Initial head creation is `INSERT IF NOT EXISTS` with `published_seq = 0` (and
+  `ready_prefix_seq = 0`); an existing row is adopted only if it matches the locally justified
+  head. `last_published_seq == 0` is the only condition under which absence may be read as zero.
+  No `USING TIMESTAMP` is combined
+  with this conditional mode. On an indeterminate conditional outcome, resolve the same partition
+  with the supported serial `LOCAL_SERIAL` read before advancing again; never infer failure from a
+  timeout alone. The serial read interprets an outcome; it does not by itself authorize a head the
+  local evidence cannot justify. Benchmark the conditional cost; do not promise a per-message LWT
+  throughput.
+- **Crash points.**
+  - Rows written, head not advanced: rows above `H` are invisible; restart resumes from the durable
+    local `last_published_seq`, rewrites the range idempotently and CASes. No skip, no loss.
+  - Head advanced, local confirmation not recorded: the remote head can lead the durable local
+    head by the checkpoint policy's bounded interval. Rewrite the range from the durable local
+    head; if the CAS then fails against the already-advanced head, adopt it only after every
+    position in `(local published, remote H]` is verified or rewritten at the quorum, and raise
+    `ready_prefix_seq` to the same adopted value. A head beyond the recomputed contiguous
+    effects-complete extent or `next_stream_seq-1` fails that stream closed.
+  - Duplicate client retry: same fingerprint, no new ADMIT or stream position; idempotent.
+  - Quarantine at `S`: a batch ending at or above `S` is refused and the head advances at most to
+    `S-1`; the rule is a ceiling, never an assignment that regresses an already-published head.
+    `QUARANTINE` is illegal for any position with `stream_seq <= last_published_seq`; a
+    post-publication failure is a retry plus an alert, never a quarantine. After MIRRORED+PERSISTED
+    the only remaining quarantine source is the publisher's own projection attempt on that stream,
+    so it aborts the batch before the CAS. A repair clears the same `S`, restores the prior effects
+    bits, and publication resumes; other streams are unaffected.
+- **Reclamation** follows the durable stream head: a payload may be removed once
+  `stream_seq <= last_published_seq` and MIRRORED+PERSISTED are set. The identity binding is never
+  reclaimed. `last_published_seq` advances only after the CAS succeeds or an indeterminate CAS is
+  resolved as committed, so it never leads the remote head.
 - Visibility is not proven by a read-back: the projection write is acknowledged at an explicit
-  quorum and the watermark is written only after that acknowledgement; §8 gives the intersection.
-- **Startup reconciliation:** compare the local published checkpoint with `sync_state`.
-  A DB-ahead result relative to PUBLISHED is legitimate after conditional commit but before its
-  local confirmation, provided the retained READY prefix justifies it. DB ahead of the complete
-  local READY/bootstrap inventory fails closed.
-  DB behind is repairable only from retained payloads or verified complete projections and binding
-  proofs; do not blindly republish a counter after payload reclamation. Missing required data,
-  unknown epoch, unexplained regression or an unverifiable prefix fails closed and alerts.
-  Neither value is adopted merely because it is numerically larger.
+  quorum and the head is written only after that acknowledgement; §8 gives the intersection.
+- **Startup reconciliation:** compare the local `last_published_seq` with `sync_state`, using a
+  durable `HEADS_INSTALLED` marker (or equivalent dataset flag) whose content binds the
+  selected manifest digest and dataset epoch; it is written only after every head is verified.
+  **Before the flag is set**, DB behind is bootstrap resume: verify or rewrite every position in
+  `(remote H, local B]` at the quorum, then reinstall idempotently and raise
+  `ready_prefix_seq` with the adopted head. **After the flag is set**, DB behind is an unexplained
+  regression: fail the stream closed and alert; do not "repair" a range that is empty.
+  DB ahead is legitimate only as a justified batch: verify or rewrite every position in
+  `(local published, remote H]` at the quorum, require `remote H <= next_stream_seq-1`, require no
+  quarantine in the range, and raise `ready_prefix_seq` to the adopted head. Missing required data,
+  unknown epoch, an unverifiable prefix, or a flag/epoch mismatch fails the stream closed. Neither
+  value is adopted merely because it is numerically larger.
+
+### 6.1 Record-format alignment and approval gate
+
+P2 retires the per-record `PROJECTION_READY` and `PUBLISHED` settle bits as *publication proofs*.
+The stream's conditional head plus the publisher's contiguous batch and local
+`ready_prefix_seq`/`last_published_seq` are the proof; `conversation_sync` rows stay immutable and
+idempotent.
+
+| Settle bit | P2 treatment |
+| --- | --- |
+| MIRRORED | Still required before a position may enter a batch. |
+| PERSISTED | Still required; it remains the `Persisted` ack boundary. |
+| PROJECTION_READY | No per-record bit; the stream-level `ready_prefix_seq` is set after the batch's rows are all acknowledged. |
+| PUBLISHED | No per-record bit; `last_published_seq` is set after the CAS or its resolved commit. |
+
+This **semantic** amendment is applied in this package without changing the v1 byte layout:
+`RECORD_FORMAT.md` §6.1/§6.2 now define bits 2-3 as optional legacy/observability, and
+`RECOVERY_AND_RECLAMATION.md` §7/§9, `ACTOR_INTEGRATION.md`, `ADVERSARIAL_REVIEW.md`,
+`MIGRATION.md` and `IMPLEMENTATION_ROADMAP.md` use the stream-level proof. A fresh reviewer must
+confirm the amendment; if it is rejected, P1's per-record proof is the fallback, not a half-P2.
+The P2 amendment adds no table beyond the `conversation_sync`/`sync_state` projection and head
+tables already specified in §6; creating those is a Stage 2/6 production migration and is not done
+in this docs branch. This semantic amendment is the residual approval gate.
 
 ## 7. Sync read and cursor
 
@@ -196,25 +275,32 @@ CREATE TABLE sync_state (
    Validate the cursor after authorization, so a forged or cross-scope cursor is rejected without
    revealing whether rows exist.
 2. Read this stream's `sync_state` for `H = published_seq` and the current dataset epoch;
-   H is captured once per call. Absent-head rules consult retained local `STREAM` state, using the
-   same predicate as recovery: `H=0` and an empty page are valid **only** when
-   `next_stream_seq == 1`, `last_published_seq == 0`, and `cursor.seq == 0`. If
-   `last_published_seq > 0`, or `next_stream_seq > 1`, or `cursor.seq > 0`, an absent remote head
-   fails closed. Bootstrap installs a zero head for every stream it knows, including streams with no
-   messages, so absence after bootstrap is never normal.
+   H is captured once per call. Absent-head rules consult durable `last_published_seq`:
+   `H=0` and an empty page are valid **only** when `last_published_seq == 0` (nothing has ever been
+   published, so no cursor can skip) and `cursor.seq == 0`. If `last_published_seq > 0`, or
+   `cursor.seq > 0`, an absent remote head fails closed. Do **not** predicate this on
+   `next_stream_seq`: it is already >= 2 once the first ADMIT is accepted, which is exactly when the
+   first head must be created. First head creation is `INSERT IF NOT EXISTS` with `published_seq = 0`
+   (or `ready_prefix_seq = 0`); an existing row is adopted only if it matches the locally justified
+   head, never overwritten. Bootstrap installs a zero head for every stream it knows, including
+   streams with no messages; a new post-bootstrap stream creates its zero head on first use.
 3. Query deterministic buckets in increasing order, starting with the bucket containing
    `cursor.seq + 1`, with `seq > cursor.seq AND seq <= H`, under bounded row and bucket budgets.
    A bucket is exhausted only after a successful query proves there are no remaining qualifying
    rows in it; a timeout or partial page does not prove absence. Under this dense no-deletion
    contract, returned positions must be consecutive. A missing expected position at or below H
-   is an invariant failure: do not turn corruption/under-read into a "caught up" cursor.
-   Keep backend/network `Unavailable`/timeout distinct from a successful quorum query whose
-   expected position is absent. Only the latter is an invariant failure; the former is retryable
-   and never advances a cursor or authorizes a head mutation.
+   is an invariant failure: do not turn corruption/under-read into a "caught up" cursor. The
+   publisher's chosen protocol does not change the reader: H remains the only publication proof
+   and no record-level READY bit is consulted. Keep backend/network `Unavailable`/timeout distinct
+   from a successful quorum query whose expected position is absent. Only the latter is an
+   invariant failure; the former is retryable and never advances a cursor or authorizes a head
+   mutation.
 4. If the row budget is hit mid-bucket, return the last delivered row's sequence and `has_more`.
-   After fully exhausting a bucket, the safe scanned position may advance to its numeric upper
-   boundary, capped at H, even if that bucket contained no rows. If the bucket budget then expires,
-   return that proven scan position and `has_more`, including on an empty page.
+   After fully exhausting a bucket that intersects `[1, H]`, the safe scanned position may advance
+   to its numeric upper boundary, capped at H. Because positions are dense and no deletion is
+   allowed, an empty in-range bucket is already an invariant failure, not scan progress; an empty
+   bucket is valid only when its entire range is above H. If the bucket budget expires, return the
+   proven scan position and `has_more`, including on an empty page.
    Return H with `has_more = false` only after exhausting the entire remaining interval through H.
    A short page alone does not prove that later buckets are empty. A page containing exactly the
    row limit may conservatively return `has_more` even if the following call proves exhaustion.
@@ -280,32 +366,74 @@ dataset epoch may be used to evade exhausted capacity.
   supported read quorum. Retry partial membership writes idempotently; do not publish a message
   that one legitimate participant is permanently unable to read.
 
-## 9. Options
+### 8.1 Replicated guarantees, timeout resolution, and required tests
 
-**A. Ordered per-conversation persistence.** A single writer per conversation gives an admission
-order, but canonical order is event time and retries replay old ids: a late retry must be inserted
-before published rows, or publication waits for every possible older id (unbounded, §2). Correct
-only with a rescan or a sequenced log underneath.
+- Projection row writes, the head CAS, head reads and projection reads use the same explicit
+  same-DC `LOCAL_QUORUM` (RF=3 or 5), with `W + R > RF` (2+2>3, 3+3>5); the CAS conditional phase
+  uses `LOCAL_SERIAL`. A sync read that returns `H` must therefore see every projection row <= `H`.
+- The head read (`sync_state`) and the page read (`conversation_sync`) are **two separate quorum
+  reads**, not a snapshot. That is safe because rows are immutable and `H` is monotone: an older
+  `H` with newer rows only under-reports, and a newer `H` always intersects the rows it claims.
+- "Authorization reads at the supported read quorum" refers to history/`conversation_members` and
+  the room assertion path; DM sync derives its stream from the verified token and the peer and does
+  not perform a separate membership read.
+- A CAS timeout is not a failure. Resolve the same partition with a serial read: committed -> adopt
+  the returned `H`; not committed -> retry the same conditional; a value the prepared batch cannot
+  justify -> fail that stream closed. Never fall back to an unconditional or timestamp-ordered
+  write.
+- A projection-write timeout does not advance the head. Retry the idempotent write; only a quorum
+  acknowledgement admits a position to the batch CAS.
+- Required replicated tests at RF=3 and RF=5 in one DC, recorded as a Stage 2 exit checklist with
+  runs/seeds: kill a non-coordinator **and** the coordinator during a batch and during the CAS;
+  kill a replica during a head read and assert the head never regresses across coordinators;
+  inject a CAS timeout before and after its commit point; inject a projection-write timeout;
+  exercise create (absent→0) and advance (0→H) as distinct conditionals; verify (a) no sync read
+  sees `H` without its rows, (b) no delayed retry regresses or skips `H`, (c) recovery from a
+  DB-ahead `H` is bounded by the recomputed contiguous effects extent (not an in-memory prepared
+  batch) and fails closed beyond it, and (d) the reader reports a missing dense position as an
+  invariant failure.
+- The RF=1, `CL=One` dev result exercises one node only. It is not evidence for intersection,
+  timeout resolution, or multi-node recovery, and must not be cited as approval.
 
-**B. Persistence-order public cursor (sequence before write).** The highest *assigned* sequence is
-not a completion proof: serving cursor 7 while row 6 is unpersisted skips 6 forever, and a crash
-after assignment either blocks the prefix or skips an accepted message. Only a contiguous
-*completed* prefix is safe.
+## 9. Publication-protocol options
 
-**C. Local WAL + dense per-stream sequence/publication prefix (recommended after review).**
-ADMIT commits both logical coordinates with the payload. Stream-local publication avoids unrelated
-tenant HOL and sparse global-bucket scanning, at the cost of bounded per-stream counters/heads.
+The structural choice is unchanged and not reopened: local WAL, dense per-stream sequence,
+per-stream head, no global prefix, no physical offsets. The persisting-order public cursor remains
+unsafe (assigned is not completed) and the global-prefix variant remains rejected for cross-tenant
+coupling and sparse idle scanning; the post-persistence sequence with replay-safe mapping remains a
+viable comparator. This section compares only how a stream's contiguous prefix is proven.
 
-**Rejected C0:** one global prefix is safety-correct but couples all tenants' discovery and retention.
-Global-sequence buckets additionally make idle conversations scan unrelated traffic. A bounded
-per-call query budget does not cure that lifetime cost. This was an initial draft, not the final
-proposal; no global `sync_state(scope='global')` is selected.
+**P1 (baseline): per-record READY + CAS + PUBLISHED.** Each record logs `PROJECTION_READY` after its
+projection write; the publisher joins READY positions across out-of-order workers to find the
+contiguous prefix, CASes the head, then logs `PUBLISHED`. Correct, but two extra per-record control
+appends, a cross-worker join, and more recovery states.
 
-**D. Post-persistence sequence with replay-safe mapping (viable comparator).** Persist the canonical
-row first, then assign a sequence and write the mapping; recovery finds unmapped rows by a durable
-marker/scan, so nothing is skipped. Correct if the mapping is replay-safe, but it needs the scan
-path and a second write before publish. C is preferred because the slot is allocated inside the same
-durable append and recovery stays local and cheap.
+**P2 (chosen): ordered per-stream publisher.** The publisher writes dense contiguous batches itself,
+waits for all acknowledgements, then CASes the head; contiguity is the batch boundary, not a join.
+Recovery rewrites from the durable head. Fewer appends, fewer states, same safety; per-stream
+serialization is the cost.
+
+**P3 (rejected): hybrid batched CAS with READY retained.** Batching the CAS removes mutation churn
+but keeps the per-record READY join and its recovery states, so it is not a coherent simplification.
+If P2's record-format amendment is not approved, P1 remains the correct fallback; do not ship a
+half-P2.
+
+P2's safety is the batch invariant: the publisher enumerates every position in `[H+1, H']` densely
+and stops at the first incomplete/quarantined position; a successful CAS records that enumeration
+and prevents regression. It does not, by itself, prove the loop had no gap; the reader's
+consecutive-position check and startup verification detect one. Every position in `[H+1, H']`
+was MIRRORED+PERSISTED before the batch, every projection row was written and quorum-acknowledged
+before the CAS, and `H'` is contiguous from the previous head. A reader never sees `H` without the
+rows, a hole is detectable, and no path advances past an unresolved position. Liveness is the same
+conditional contract as §3; per-stream serialization is a throughput cost, not a safety one.
+
+**Trade-offs.** P2 removes two per-record appends and the readiness join, and recovery reduces to
+rewriting a bounded batch. It serializes publication within a stream: a hot stream's discovery rate
+is batch size per `PUBLISH_BATCH_INTERVAL`, and one publisher's I/O concurrency bounds aggregate
+throughput; bounded per-stream workers restore parallelism at the cost of more workers. State stays
+O(1) per stream (the existing `STREAM` entry plus head), with a bounded active set; a blocked
+stream cannot consume another stream's slot. It is safe because the head can only advance over a
+batch whose rows were all acknowledged and whose positions are contiguous and effects-complete.
 
 ## 10. Failure, quarantine, bootstrap
 
@@ -314,6 +442,9 @@ durable append and recovery stays local and cheap.
   A routine canonical/publication failure is isolated to its stream. An identity/invariant breach
   (mirror disagreement proving an incomplete authority) is not routine: §5 fails new admission
   closed globally until investigated.
+  Under P2 the publisher keeps that stream out of its active set while the block exists and refuses
+  any batch at or past the quarantined position, so the head stays at `S-1` and other streams
+  publish normally.
   Other streams can publish and reclaim independently for **discovery**. Retention is what must be
   bounded: per-stream, then per-project, then global unretired-pending byte/count caps are enforced
   in the writer **before** allocating a stream position, so a blocked stream rejects its own new
@@ -341,8 +472,12 @@ durable append and recovery stays local and cheap.
   Manifest entries bind stream, sequence, canonical ID, fingerprint and source digest.
   Count the **distinct typed streams** including streams with no messages, and refuse migration if
   it exceeds the retained-stream capacity. Write projections idempotently from that manifest, verify
-  every expected row/count/digest and dense range, then conditionally install each head at B_stream.
-  Count/max alone are insufficient.
+  every expected row/count/digest and dense range at the supported quorum, then conditionally
+  install each head at B_stream and set the local `last_published_seq = B_stream` **and**
+  `ready_prefix_seq = B_stream`, and then write the durable `HEADS_INSTALLED` marker binding the
+  manifest digest/epoch, before the listener opens; the verified
+  manifest and dense range are the proof, not per-record READY bits. Count/max alone are
+  insufficient.
   **Ordering is load-bearing:** the final local dataset manifest, import-complete state and all
   `STREAM` counters must be selected and process-recoverable **before** any remote head is
   installed. Otherwise a crash can leave a remote head at `B` while the local counter still says
@@ -390,25 +525,30 @@ durable append and recovery stays local and cheap.
 | Retry of a days-old orphan claim | Older id, invisible | Keeps binding: old id, **new admission seq**; delivered at tail |
 | Clock rollback mints an older id | Sorts below cursor | Sync order is admission seq, not clock |
 | Client uses an ack or receipt as cursor | Skips peer/unpublished rows | Neither is a cursor; only the server issues one |
-| One message fails permanently | Lost | Quarantine blocks the prefix; retained; no liveness promise |
+| One message fails permanently | Lost | Quarantine blocks only that stream; retained; no liveness promise |
 | Full page but cursor set to H | Rows between are skipped | Last delivered/proven-scanned position until the full interval is exhausted |
+| Crash after rows written, before head CAS | Rows visible without a head? | Invisible above `H`; resume from durable head and rewrite idempotently |
+| Head CAS committed, local confirmation lost | Local/remote disagree | Bounded verify/rewrite of the gap; adopt only if justified, else fail closed |
+| Missing dense position at or below `H` | Reader reports "caught up" | Invariant failure; fail that stream closed, never advance |
 | Snapshot restore / dataset replacement | Can drop accepted work and fork the sequence | Forbidden; fail closed, not repaired by an epoch bump |
 | Tampered cursor (other conversation) | n/a | Signature + scope check → `FailedPrecondition` |
 
 ## 13. Gates, costs, assumptions, out of scope
 
-**Gates:** room authorization/typed-stream protocol approval; legacy typed reset and complete history
-bootstrap; fault injection at every append/projection/watermark crash point; torn-tail
-recovery; duplicate/orphan resend; clock rollback; sparse/full-page paging; tampered,
-cross-conversation, and stale-epoch cursors; quarantine blocking and approved repair; bootstrap
-local-before-remote ordering and remote-ahead fail-closed; per-stream pending caps; startup
-reconciliation; replicated test at shipping RF/CL; durable-store-before-cursor client test.
+**Gates:** P2 record-format/recovery amendment approval (§6.1); room authorization/typed-stream
+protocol approval; legacy typed reset and complete history bootstrap; fault injection at every
+append/projection/head-CAS crash point; torn-tail recovery; duplicate/orphan resend; clock rollback;
+sparse/full-page paging; tampered, cross-conversation, and stale-epoch cursors; quarantine blocking
+and approved repair; bootstrap local-before-remote ordering and remote-ahead fail-closed; per-stream
+pending caps; startup reconciliation; replicated RF=3/5 CL and CAS-timeout tests (§8.1); hot-stream
+fairness/throughput benchmark; durable-store-before-cursor client test.
 
 **Costs:** a complete kernel-visible append per admit and a retained WAL directory (see
-`../STORAGE_READINESS.md`); a projection row per message; bounded per-stream counters/heads and
-bounded, batched conditional publication mutations; a distinct-stream and pending-byte capacity
-budget; up to two message-text copies; stream-local HOL for discovery; a breaking wire/cursor
-cutover with a full-history replay for legacy clients.
+`../STORAGE_READINESS.md`); a projection row per message; bounded per-stream counters/heads and one
+conditional head mutation per stream batch (P2 removes two per-record control appends, at the cost
+of per-stream publication serialization and hot-stream throughput); a distinct-stream and
+pending-byte capacity budget; up to two message-text copies; stream-local HOL for discovery; a
+breaking wire/cursor cutover with a full-history replay for legacy clients.
 
 **Assumptions:** one exclusive local writer and publisher; retained recoverable local filesystem; RF/CL as in §8; no
 message deletion; no snapshot restore or dataset replacement; `created_at` is display-only; losing
