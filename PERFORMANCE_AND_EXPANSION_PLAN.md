@@ -97,9 +97,11 @@ All writes in `chat-service/src/queries.rs` use `Consistency::One`. For a produc
 
 Enable per-message deflate compression on the WebSocket connection in the Axum upgrade handler. This reduces bandwidth significantly for text-heavy chat messages.
 
-#### 10. Metrics typo fix
+#### 10. Metrics label correction — resolved
 
-In `peroxo/src/metrics.rs` line 159, the label `"peristed"` should be `"persisted"`. This also needs to be updated in `grafana_dashboard.json` to match.
+The persistence label in `peroxo/src/metrics.rs` and the checked-in Grafana queries now use
+`direction="persisted"`. Saved external queries must use the corrected label; historical samples
+under the former spelling are not renamed.
 
 #### 11. Avoid unnecessary clones in message routing
 

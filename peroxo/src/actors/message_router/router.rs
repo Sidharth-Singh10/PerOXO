@@ -1,10 +1,11 @@
-use super::messages::RouterMessage;
+use super::messages::{DirectMessageEnvelope, RoomMessageEnvelope, RouterMessage};
 #[cfg(any(feature = "mongo_db", feature = "persistence"))]
 use crate::actors::persistance_actor::PersistenceService;
 use crate::actors::room_actor::RoomMessage;
 use crate::chat::ChatMessage;
 use crate::tenant::TenantUserId;
 use std::collections::HashMap;
+#[cfg(any(feature = "mongo_db", feature = "persistence"))]
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -50,7 +51,14 @@ impl MessageRouter {
             tokio::select! {
                 message = self.receiver.recv() => {
                     match message {
-                        Some(message) => match message {
+                        Some(message) => {
+                            if let Some((kind, queued_at)) = message.queue_wait() {
+                                crate::metrics::Metrics::observe_router_wait(
+                                    kind,
+                                    queued_at.elapsed(),
+                                );
+                            }
+                            match message {
                 RouterMessage::RegisterUser {
                     tenant_user_id,
                     sender,
@@ -67,17 +75,21 @@ impl MessageRouter {
                     to,
                     content,
                     message_id,
-                    #[allow(unused_variables)]
+                    client_message_id,
+                    created_at,
+                    is_new_identity: _,
+                    queued_at: _,
                     respond_to,
                 } => {
-                    self.handle_direct_message(
+                    self.handle_direct_message(DirectMessageEnvelope {
                         from,
                         to,
                         content,
                         message_id,
-                        #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+                        client_message_id,
+                        created_at,
                         respond_to,
-                    )
+                    })
                     .await;
                 }
                 RouterMessage::GetOnlineUsers { respond_to } => {
@@ -120,10 +132,22 @@ impl MessageRouter {
                     from,
                     content,
                     message_id,
+                    client_message_id,
+                    created_at,
+                    is_new_identity: _,
+                    queued_at: _,
                     respond_to,
                 } => {
-                    self.handle_room_message(room_id, from, content, message_id, respond_to)
-                        .await;
+                    self.handle_room_message(RoomMessageEnvelope {
+                        room_id,
+                        from,
+                        content,
+                        message_id,
+                        client_message_id,
+                        created_at,
+                        respond_to,
+                    })
+                    .await;
                 }
                 RouterMessage::GetRoomMembers {
                     room_id,
@@ -184,7 +208,8 @@ impl MessageRouter {
                     )
                     .await;
                 }
-                        },
+                            }
+                        }
                         None => break,
                     }
                 }

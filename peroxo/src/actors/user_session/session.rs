@@ -1,16 +1,75 @@
-use crate::actors::{message_router::RouterMessage, user_session::handlers, uuid_util::NODE_ID};
+use crate::actors::message_router::RouterMessage;
+use crate::actors::user_session::handlers;
+use crate::actors::user_session::identity::{ClaimKey, IdentityClaimer};
 use crate::chat::ChatMessage;
 use crate::metrics::Metrics;
 use crate::tenant::TenantUserId;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures::{SinkExt, StreamExt};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use tracing::{debug, error};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Reject a direct message that can never be delivered (self or cross-tenant)
+/// before the identity claim. No canonical id exists yet, so the rejection ack
+/// uses nil/0 rather than inventing a server id.
+async fn reject_invalid_direct_recipient(
+    ack_sender: &mpsc::Sender<ChatMessage>,
+    client_message_id: uuid::Uuid,
+    to: &TenantUserId,
+    authenticated: &TenantUserId,
+) -> bool {
+    let reason = if to.user_id == authenticated.user_id {
+        "Cannot message self"
+    } else if to.project_id != authenticated.project_id {
+        "Cross-tenant recipient rejected"
+    } else {
+        return false;
+    };
+
+    let _ = ack_sender
+        .send(ChatMessage::failed_message_ack(
+            client_message_id,
+            uuid::Uuid::nil(),
+            0,
+            reason,
+            false,
+            None,
+        ))
+        .await;
+    true
+}
+
+/// Reject a room frame whose client-supplied `from` is not the authenticated
+/// session user. This runs before the identity claim and before any router
+/// send, so a forged sender cannot allocate a claim or reach a room.
+async fn reject_room_sender_mismatch(
+    ack_sender: &mpsc::Sender<ChatMessage>,
+    client_message_id: uuid::Uuid,
+    from: &TenantUserId,
+    authenticated: &TenantUserId,
+) -> bool {
+    if from == authenticated {
+        return false;
+    }
+
+    let _ = ack_sender
+        .send(ChatMessage::failed_message_ack(
+            client_message_id,
+            uuid::Uuid::nil(),
+            0,
+            "User ID mismatch",
+            false,
+            None,
+        ))
+        .await;
+    true
+}
 
 pub struct UserSession {
     tenant_user_id: TenantUserId,
@@ -19,6 +78,7 @@ pub struct UserSession {
     session_receiver: mpsc::Receiver<ChatMessage>,
     session_sender: mpsc::Sender<ChatMessage>,
     drain_rx: broadcast::Receiver<()>,
+    identity_claimer: Arc<dyn IdentityClaimer>,
 }
 
 impl UserSession {
@@ -27,6 +87,7 @@ impl UserSession {
         socket: WebSocket,
         router_sender: mpsc::Sender<RouterMessage>,
         drain_rx: broadcast::Receiver<()>,
+        identity_claimer: Arc<dyn IdentityClaimer>,
     ) -> Result<Self, String> {
         // get a better number
         const CHANNEL_BUFFER_SIZE: usize = 100;
@@ -63,11 +124,19 @@ impl UserSession {
             session_receiver,
             session_sender,
             drain_rx,
+            identity_claimer,
         })
     }
 
     pub async fn run(self) {
         let (mut ws_sender, mut ws_receiver) = self.socket.split();
+
+        let identity_claimer = self.identity_claimer;
+        // One permit per potentially outstanding persistence ack. The session
+        // never spawns more than this many ack waiters; if the budget is full,
+        // the ack is completed immediately as retryable and the client retry
+        // resolves to the same claimed identity.
+        let ack_gate = Arc::new(Semaphore::new(handlers::MAX_PENDING_ACKS_PER_SESSION));
 
         let router_sender = self.router_sender.clone();
         let session_sender_for_rooms = self.session_sender.clone();
@@ -180,8 +249,18 @@ impl UserSession {
         // Task to handle incoming messages (from WebSocket to router)
         let tenant_user_id_clone = self.tenant_user_id.clone();
         let router_sender_clone = router_sender.clone();
+        let identity_claimer = identity_claimer.clone();
+        let ack_gate = ack_gate.clone();
 
         let mut recv_task = tokio::spawn(async move {
+            let context = handlers::SessionMessagingContext::new(
+                &tenant_user_id_clone,
+                &router_sender_clone,
+                &ack_sender,
+                &identity_claimer,
+                &ack_gate,
+            );
+
             // One bucket per connection: a client that floods is cut off
             // without affecting other sessions sharing the process.
             let mut bucket = crate::ratelimit::TokenBucket::new();
@@ -228,23 +307,84 @@ impl UserSession {
                         {
                             Metrics::websocket_message_dropped("invalid_input");
                             let _ = ack_sender
-                                .send(ChatMessage::MessageAck {
+                                .send(ChatMessage::failed_message_ack(
                                     client_message_id,
-                                    message_id: uuid::Uuid::now_v1(&NODE_ID),
-                                    timestamp: chrono::Utc::now().timestamp_millis(),
-                                    status: crate::chat::MessageStatus::Failed(reason.to_string()),
-                                })
+                                    uuid::Uuid::nil(),
+                                    0,
+                                    reason,
+                                    false,
+                                    None,
+                                ))
                                 .await;
                             continue;
                         }
 
+                        // Reject self-DM and cross-tenant sends before the
+                        // claim, so no identity is allocated for a request
+                        // that can never be delivered.
+                        if reject_invalid_direct_recipient(
+                            &ack_sender,
+                            client_message_id,
+                            &to,
+                            &tenant_user_id_clone,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+
+                        let key = match ClaimKey::direct(
+                            tenant_user_id_clone.project_id.clone(),
+                            tenant_user_id_clone.user_id.clone(),
+                            to.user_id.clone(),
+                            client_message_id,
+                        ) {
+                            Ok(key) => key,
+                            Err(e) => {
+                                let _ = ack_sender
+                                    .send(ChatMessage::failed_message_ack(
+                                        client_message_id,
+                                        uuid::Uuid::nil(),
+                                        0,
+                                        e.message(),
+                                        e.retryable(),
+                                        e.is_conflict().then(|| e.message().to_string()),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                        };
+
+                        // Claim-before-live. No live frame and no router work
+                        // until the canonical id/timestamp exist.
+                        let outcome = match context.claim(key, content.clone()).await {
+                            Ok(outcome) => outcome,
+                            Err(e) => {
+                                Metrics::websocket_message_dropped("identity_claim_failed");
+                                let _ = ack_sender
+                                    .send(ChatMessage::failed_message_ack(
+                                        client_message_id,
+                                        uuid::Uuid::nil(),
+                                        0,
+                                        e.message(),
+                                        e.retryable(),
+                                        e.is_conflict().then(|| e.message().to_string()),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                        };
+
+                        let identity = outcome.identity();
+                        let deduplicated = outcome.deduplicated();
+
                         if let Err(e) = handlers::handle_direct_message(
-                            tenant_user_id_clone.clone(),
                             to,
                             content,
                             client_message_id,
-                            &router_sender_clone,
-                            &ack_sender,
+                            identity,
+                            deduplicated,
+                            context,
                         )
                         .await
                         {
@@ -377,30 +517,93 @@ impl UserSession {
                         from,
                         content,
                         message_id,
+                        client_message_id,
+                        timestamp: _,
                     }) => {
+                        // Legacy clients used `message_id` as the client id;
+                        // new clients send `client_message_id`. The canonical
+                        // server id is never accepted from the client.
+                        let client_message_id = client_message_id.unwrap_or(message_id);
+
                         if let Err(reason) =
                             crate::validate::validate_room_message(&room_id, &content)
                         {
                             Metrics::websocket_message_dropped("invalid_input");
                             let _ = ack_sender
-                                .send(ChatMessage::MessageAck {
-                                    client_message_id: message_id,
-                                    message_id: uuid::Uuid::now_v1(&NODE_ID),
-                                    timestamp: chrono::Utc::now().timestamp_millis(),
-                                    status: crate::chat::MessageStatus::Failed(reason.to_string()),
-                                })
+                                .send(ChatMessage::failed_message_ack(
+                                    client_message_id,
+                                    uuid::Uuid::nil(),
+                                    0,
+                                    reason,
+                                    false,
+                                    None,
+                                ))
                                 .await;
                             continue;
                         }
 
+                        if reject_room_sender_mismatch(
+                            &ack_sender,
+                            client_message_id,
+                            &from,
+                            &tenant_user_id_clone,
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+
+                        let key = match ClaimKey::room(
+                            tenant_user_id_clone.project_id.clone(),
+                            tenant_user_id_clone.user_id.clone(),
+                            room_id.clone(),
+                            client_message_id,
+                        ) {
+                            Ok(key) => key,
+                            Err(e) => {
+                                let _ = ack_sender
+                                    .send(ChatMessage::failed_message_ack(
+                                        client_message_id,
+                                        uuid::Uuid::nil(),
+                                        0,
+                                        e.message(),
+                                        e.retryable(),
+                                        e.is_conflict().then(|| e.message().to_string()),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                        };
+
+                        let outcome = match context.claim(key, content.clone()).await {
+                            Ok(outcome) => outcome,
+                            Err(e) => {
+                                Metrics::websocket_message_dropped("identity_claim_failed");
+                                let _ = ack_sender
+                                    .send(ChatMessage::failed_message_ack(
+                                        client_message_id,
+                                        uuid::Uuid::nil(),
+                                        0,
+                                        e.message(),
+                                        e.retryable(),
+                                        e.is_conflict().then(|| e.message().to_string()),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                        };
+
+                        let identity = outcome.identity();
+                        let deduplicated = outcome.deduplicated();
+
                         if let Err(e) = handlers::handle_room_message(
-                            tenant_user_id_clone.clone(),
                             room_id,
                             from,
                             content,
-                            message_id,
-                            &router_sender_clone,
-                            &ack_sender,
+                            client_message_id,
+                            identity,
+                            deduplicated,
+                            context,
                         )
                         .await
                         {
@@ -438,6 +641,7 @@ impl UserSession {
                                 .send(ChatMessage::SyncMessagesResponse {
                                     messages: Vec::new(),
                                     read_state: Vec::new(),
+                                    has_more: false,
                                 })
                                 .await;
                             continue;
@@ -463,10 +667,14 @@ impl UserSession {
                             let ack_sender_clone = ack_sender.clone();
                             tokio::spawn(async move {
                                 match tokio::time::timeout(QUERY_TIMEOUT, response).await {
-                                    Ok(Ok(Ok((messages, read_state)))) => {
+                                    // One frame, whatever the gateway paged
+                                    // internally. `has_more` is the only signal
+                                    // that the catch-up is incomplete.
+                                    Ok(Ok(Ok(payload))) => {
                                         let response_msg = ChatMessage::SyncMessagesResponse {
-                                            messages,
-                                            read_state,
+                                            messages: payload.messages,
+                                            read_state: payload.read_state,
+                                            has_more: payload.has_more,
                                         };
                                         let _ = ack_sender_clone.send(response_msg).await;
                                     }
@@ -482,6 +690,7 @@ impl UserSession {
                                             .send(ChatMessage::SyncMessagesResponse {
                                                 messages: Vec::new(),
                                                 read_state: Vec::new(),
+                                                has_more: false,
                                             })
                                             .await;
                                     }
@@ -523,5 +732,113 @@ impl UserSession {
         Metrics::websocket_disconnected();
 
         debug!("User session ended for {}", self.tenant_user_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_direct_recipient_acks_nil_before_claim() {
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let authenticated = TenantUserId::new("p".to_string(), "alice".to_string());
+        let client_message_id = uuid::Uuid::new_v4();
+
+        assert!(
+            reject_invalid_direct_recipient(
+                &ack_tx,
+                client_message_id,
+                &authenticated,
+                &authenticated
+            )
+            .await
+        );
+        match ack_rx.recv().await.expect("self rejection ack") {
+            ChatMessage::MessageAck {
+                message_id,
+                timestamp,
+                status: crate::chat::MessageStatus::Failed(reason),
+                ..
+            } => {
+                assert_eq!(message_id, uuid::Uuid::nil());
+                assert_eq!(timestamp, 0);
+                assert_eq!(reason, "Cannot message self");
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        let other_tenant = TenantUserId::new("other".to_string(), "bob".to_string());
+        assert!(
+            reject_invalid_direct_recipient(
+                &ack_tx,
+                client_message_id,
+                &other_tenant,
+                &authenticated
+            )
+            .await
+        );
+        match ack_rx.recv().await.expect("cross-tenant rejection ack") {
+            ChatMessage::MessageAck {
+                message_id,
+                timestamp,
+                status: crate::chat::MessageStatus::Failed(reason),
+                ..
+            } => {
+                assert_eq!(message_id, uuid::Uuid::nil());
+                assert_eq!(timestamp, 0);
+                assert_eq!(reason, "Cross-tenant recipient rejected");
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        let valid = TenantUserId::new("p".to_string(), "bob".to_string());
+        assert!(
+            !reject_invalid_direct_recipient(&ack_tx, client_message_id, &valid, &authenticated)
+                .await
+        );
+        assert!(ack_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn room_sender_mismatch_acks_before_claim_and_does_not_route() {
+        let (ack_tx, mut ack_rx) = mpsc::channel(1);
+        let authenticated = TenantUserId::new("p".to_string(), "alice".to_string());
+        let forged = TenantUserId::new("p".to_string(), "bob".to_string());
+        let client_message_id = uuid::Uuid::new_v4();
+
+        assert!(
+            reject_room_sender_mismatch(&ack_tx, client_message_id, &forged, &authenticated).await
+        );
+
+        match ack_rx.recv().await.expect("rejection ack") {
+            ChatMessage::MessageAck {
+                client_message_id: ack_client_id,
+                message_id,
+                timestamp,
+                status: crate::chat::MessageStatus::Failed(reason),
+                retryable,
+                ..
+            } => {
+                assert_eq!(ack_client_id, client_message_id);
+                assert_eq!(message_id, uuid::Uuid::nil());
+                assert_eq!(timestamp, 0);
+                assert_eq!(reason, "User ID mismatch");
+                assert!(!retryable);
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        // The matching sender is allowed through; no rejection ack is queued.
+        assert!(
+            !reject_room_sender_mismatch(
+                &ack_tx,
+                client_message_id,
+                &authenticated,
+                &authenticated
+            )
+            .await
+        );
+        assert!(ack_rx.try_recv().is_err());
     }
 }

@@ -5,4 +5,3 @@ pub mod persistance_actor;
 pub mod user_session;
 
 pub mod room_actor;
-mod uuid_util;

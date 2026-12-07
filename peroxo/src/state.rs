@@ -24,6 +24,11 @@ pub struct PerOxoState {
     pub drain_tx: tokio::sync::broadcast::Sender<()>,
     #[cfg(feature = "persistence")]
     pub chat_client: ChatClient,
+    /// Shared persistence admission and shutdown handle. Kept here so the
+    /// process shutdown path can stop admitting work and drain admitted jobs
+    /// after the WebSocket server has closed.
+    #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+    pub persistence: Arc<PersistenceService>,
 }
 
 impl PerOxoState {
@@ -36,7 +41,7 @@ impl PerOxoState {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let (router, router_sender) = MessageRouter::new(
             #[cfg(any(feature = "mongo_db", feature = "persistence"))]
-            persistence,
+            persistence.clone(),
         );
 
         // Supervisor: if the router task panics, the in-process user registry
@@ -57,9 +62,17 @@ impl PerOxoState {
         });
 
         let (drain_tx, _) = tokio::sync::broadcast::channel(1);
+        #[cfg(feature = "persistence")]
+        let connection_manager = Arc::new(ConnectionManager::with_chat_client(
+            router_sender.clone(),
+            drain_tx.clone(),
+            chat_service_client.clone(),
+        ));
+        #[cfg(not(feature = "persistence"))]
         let connection_manager = Arc::new(ConnectionManager::new(
             router_sender.clone(),
             drain_tx.clone(),
+            Arc::new(crate::actors::user_session::identity::UnavailableClaimer),
         ));
 
         Ok(Self {
@@ -69,7 +82,21 @@ impl PerOxoState {
             drain_tx,
             #[cfg(feature = "persistence")]
             chat_client: chat_service_client,
+            #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+            persistence,
         })
+    }
+
+    /// Stops admitting new persistence work and waits up to `grace` for
+    /// already-admitted jobs to finish. Called after the WebSocket server has
+    /// drained, so admitted writes get their bounded attempt.
+    ///
+    /// This is a process-local drain, not crash recovery. Work still sitting in
+    /// the router mailbox when admission closes is rejected rather than
+    /// persisted; the router is not given an idle barrier before this call.
+    #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+    pub async fn shutdown_persistence(&self, grace: std::time::Duration) {
+        self.persistence.shutdown(grace).await;
     }
 }
 

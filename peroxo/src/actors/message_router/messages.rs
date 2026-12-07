@@ -8,13 +8,7 @@ use crate::{
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(feature = "persistence")]
-pub type SyncMessagesResult = Result<
-    (
-        Vec<crate::chat::ResponseDirectMessage>,
-        Vec<crate::chat::ConversationReadCursor>,
-    ),
-    String,
->;
+pub type SyncMessagesResult = Result<crate::chat::SyncMessagesPayload, String>;
 
 /// Read-receipt operations share one failure type so the router, session, and
 /// persistence layers all report retryability the same way.
@@ -35,7 +29,20 @@ pub enum RouterMessage {
         from: TenantUserId,
         to: TenantUserId,
         content: String,
+        /// Server-issued timeuuid for storage ordering.
         message_id: uuid::Uuid,
+        /// Client idempotency key, preserved across retries.
+        client_message_id: uuid::Uuid,
+        /// Canonical claim timestamp for the live copy, the stored row, and
+        /// the ack.
+        created_at: i64,
+        /// True when the claim created a new identity. A duplicate claim still
+        /// persists and may still deliver live; this is not exactly-once.
+        is_new_identity: bool,
+        /// Set by the session immediately before the router send. Used to
+        /// observe router-queue wait without carrying a clock read in the
+        /// actor.
+        queued_at: std::time::Instant,
         respond_to: Option<oneshot::Sender<MessageAckResponse>>,
     },
     GetOnlineUsers {
@@ -63,7 +70,20 @@ pub enum RouterMessage {
         room_id: String,
         from: TenantUserId,
         content: String,
+        /// Server-issued timeuuid for storage ordering.
         message_id: uuid::Uuid,
+        /// Client idempotency key, preserved across retries.
+        client_message_id: uuid::Uuid,
+        /// Canonical claim timestamp for the live copy, the stored row, and
+        /// the ack.
+        created_at: i64,
+        /// True when the claim created a new identity. A duplicate claim still
+        /// persists and may still deliver live; this is not exactly-once.
+        is_new_identity: bool,
+        /// Set by the session immediately before the router send. Used to
+        /// observe router-queue wait without carrying a clock read in the
+        /// actor.
+        queued_at: std::time::Instant,
         respond_to: Option<oneshot::Sender<MessageAckResponse>>,
     },
     GetRoomMembers {
@@ -100,4 +120,44 @@ pub enum RouterMessage {
         through_timestamp: i64,
         respond_to: oneshot::Sender<ReadReceiptResult<uuid::Uuid>>,
     },
+}
+
+impl RouterMessage {
+    /// Router-queue wait for message-bearing variants. The session stamps
+    /// `queued_at` immediately before sending; the router observes the wait
+    /// when it dequeues, never inside the actor work itself.
+    pub(crate) fn queue_wait(&self) -> Option<(crate::metrics::RoutingKind, std::time::Instant)> {
+        match self {
+            Self::SendDirectMessage { queued_at, .. } => {
+                Some((crate::metrics::RoutingKind::Direct, *queued_at))
+            }
+            Self::SendRoomMessage { queued_at, .. } => {
+                Some((crate::metrics::RoutingKind::Room, *queued_at))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Owned direct-message route payload. The router builds it once from the
+/// inbound `RouterMessage`; the handler does not take a long argument list.
+pub(crate) struct DirectMessageEnvelope {
+    pub from: TenantUserId,
+    pub to: TenantUserId,
+    pub content: String,
+    pub message_id: uuid::Uuid,
+    pub client_message_id: uuid::Uuid,
+    pub created_at: i64,
+    pub respond_to: Option<oneshot::Sender<MessageAckResponse>>,
+}
+
+/// Owned room-message route payload.
+pub(crate) struct RoomMessageEnvelope {
+    pub room_id: String,
+    pub from: TenantUserId,
+    pub content: String,
+    pub message_id: uuid::Uuid,
+    pub client_message_id: uuid::Uuid,
+    pub created_at: i64,
+    pub respond_to: Option<oneshot::Sender<MessageAckResponse>>,
 }

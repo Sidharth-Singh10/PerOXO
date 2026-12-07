@@ -1,11 +1,15 @@
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info};
 
+use super::messages::{DirectMessageEnvelope, RoomMessageEnvelope};
 use super::router::MessageRouter;
+#[cfg(any(feature = "mongo_db", feature = "persistence"))]
+use crate::actors::persistance_actor::DirectMessageWrite;
 #[cfg(any(feature = "mongo_db", feature = "persistence"))]
 use crate::actors::room_actor::RoomActor;
 use crate::actors::room_actor::RoomMessage;
 use crate::chat::{ChatMessage, MessageAckResponse, MessageStatus};
+use crate::metrics::{EnqueueOutcome, RoutingKind};
 use std::time::Duration;
 
 const ROOM_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -96,21 +100,20 @@ impl MessageRouter {
         self.remove_user(&tenant_user_id);
     }
 
-    pub async fn handle_direct_message(
-        &mut self,
-        from: TenantUserId,
-        to: TenantUserId,
-        content: String,
-        message_id: uuid::Uuid,
-        #[cfg(any(feature = "mongo_db", feature = "persistence"))] respond_to: Option<
-            oneshot::Sender<MessageAckResponse>,
-        >,
-    ) {
-        // One timestamp for the delivered copy, the stored row, and the ack.
-        // Read receipts are ordered by it, so all three views of the same
-        // message must carry exactly the same value.
-        let message_timestamp = chrono::Utc::now().timestamp_millis();
-
+    pub(crate) async fn handle_direct_message(&mut self, envelope: DirectMessageEnvelope) {
+        let DirectMessageEnvelope {
+            from,
+            to,
+            content,
+            message_id,
+            client_message_id,
+            created_at,
+            respond_to,
+        } = envelope;
+        let _ = client_message_id;
+        let _ = &respond_to;
+        // The claim owns the canonical timestamp. The live copy, the stored
+        // row, and the ack all use this exact value.
         #[cfg(any(feature = "mongo_db", feature = "persistence"))]
         let (from_clone, to_clone, content_clone) = (from.clone(), to.clone(), content.clone());
 
@@ -120,25 +123,41 @@ impl MessageRouter {
                     from,
                     content,
                     server_message_id: message_id,
-                    timestamp: message_timestamp,
+                    timestamp: created_at,
                 };
 
                 match recipient_sender.try_send(message) {
                     Ok(()) => {
+                        crate::metrics::Metrics::local_enqueue(
+                            RoutingKind::Direct,
+                            EnqueueOutcome::Queued,
+                        );
                         debug!("Message sent successfully to {}", to);
                         None
                     }
                     Err(mpsc::error::TrySendError::Full(_)) => {
+                        crate::metrics::Metrics::local_enqueue(
+                            RoutingKind::Direct,
+                            EnqueueOutcome::Full,
+                        );
                         debug!("Recipient {} message queue is full, dropping message", to);
                         Some("queue_full")
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
+                        crate::metrics::Metrics::local_enqueue(
+                            RoutingKind::Direct,
+                            EnqueueOutcome::Closed,
+                        );
                         debug!("Recipient {} channel is closed", to);
                         Some("channel_closed")
                     }
                 }
             }
             None => {
+                crate::metrics::Metrics::local_enqueue(
+                    RoutingKind::Direct,
+                    EnqueueOutcome::Offline,
+                );
                 debug!("User {} not found or offline", to);
                 Some("offline")
             }
@@ -155,39 +174,25 @@ impl MessageRouter {
         #[cfg(any(feature = "mongo_db", feature = "persistence"))]
         {
             if let Some(persistence) = &self.persistence {
-                let persistence = persistence.clone();
-
-                if let Some(responder) = respond_to {
-                    tokio::spawn(async move {
-                        let result = persistence
-                            .handle_persist_direct_message(
-                                from_clone,
-                                to_clone,
-                                content_clone,
-                                message_id,
-                                message_timestamp,
-                            )
-                            .await;
-
-                        crate::metrics::Metrics::websocket_message_persisted();
-
-                        let status = match result {
-                            Ok(()) => match delivery_outcome {
-                                None => MessageStatus::Persisted,
-                                Some(reason) => MessageStatus::NotDelivered(format!(
-                                    "persisted but not delivered to recipient ({reason})"
-                                )),
-                            },
-                            Err(e) => MessageStatus::Failed(e),
-                        };
-
-                        let _ = responder.send(MessageAckResponse {
-                            message_id,
-                            timestamp: message_timestamp,
-                            status,
-                        });
-                    });
-                }
+                // Non-blocking: the scheduler reserves capacity before it
+                // spawns. A full class completes the ack immediately.
+                persistence.submit_persist_direct_message(DirectMessageWrite {
+                    sender: from_clone,
+                    receiver: to_clone,
+                    content: content_clone,
+                    message_id,
+                    client_message_id,
+                    created_at,
+                    delivery_outcome,
+                    respond_to,
+                });
+            } else if let Some(responder) = respond_to {
+                let _ = responder.send(MessageAckResponse {
+                    message_id,
+                    timestamp: created_at,
+                    status: MessageStatus::Failed("persistence is not available".to_string()),
+                    retryable: true,
+                });
             }
         }
     }
@@ -202,19 +207,15 @@ impl MessageRouter {
         respond_to: oneshot::Sender<Result<PaginatedMessagesResponse, String>>,
     ) {
         if let Some(persistence) = &self.persistence {
-            let persistence = persistence.clone();
-
-            tokio::spawn(async move {
-                let result = persistence
-                    .handle_get_paginated_messages(
-                        project_id,
-                        caller_user_id,
-                        message_id,
-                        conversation_id,
-                    )
-                    .await;
-                let _ = respond_to.send(result);
-            });
+            persistence.submit_get_paginated_messages(
+                project_id,
+                caller_user_id,
+                message_id,
+                conversation_id,
+                respond_to,
+            );
+        } else {
+            let _ = respond_to.send(Err("Persistence not available".to_string()));
         }
     }
 
@@ -291,26 +292,34 @@ impl MessageRouter {
         }
     }
 
-    pub async fn handle_room_message(
-        &self,
-        room_id: String,
-        from: TenantUserId,
-        content: String,
-        message_id: uuid::Uuid,
-        respond_to: Option<oneshot::Sender<MessageAckResponse>>,
-    ) {
+    pub(crate) async fn handle_room_message(&self, envelope: RoomMessageEnvelope) {
+        let RoomMessageEnvelope {
+            room_id,
+            from,
+            content,
+            message_id,
+            client_message_id,
+            created_at,
+            respond_to,
+        } = envelope;
+        let _ = client_message_id;
         let room_key = ns_room(&from.project_id, &room_id);
         if let Some(room_sender) = self.rooms.get(&room_key) {
             let room_msg = RoomMessage::SendMessage {
                 from,
                 content,
                 message_id,
+                client_message_id,
+                created_at,
                 respond_to,
             };
-            match room_sender.send(room_msg).await {
+            // Never block the global router on a full room mailbox. The
+            // sender gets an immediate, canonical-id failure it can retry.
+            match room_sender.try_send(room_msg) {
                 Ok(()) => {}
-                Err(mpsc::error::SendError(returned)) => {
-                    error!("Failed to send message to room {}", room_id);
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    error!("Room {} mailbox full; rejecting message", room_key);
+                    crate::metrics::Metrics::websocket_message_dropped("room_mailbox_full");
                     let respond_to = match returned {
                         RoomMessage::SendMessage { respond_to, .. } => respond_to,
                         _ => None,
@@ -318,8 +327,27 @@ impl MessageRouter {
                     if let Some(responder) = respond_to {
                         let _ = responder.send(MessageAckResponse {
                             message_id,
-                            timestamp: chrono::Utc::now().timestamp_millis(),
+                            timestamp: created_at,
+                            status: MessageStatus::Failed(
+                                "Room queue full; retry the same message".to_string(),
+                            ),
+                            retryable: true,
+                        });
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(returned)) => {
+                    error!("Room {} mailbox closed; rejecting message", room_key);
+                    crate::metrics::Metrics::websocket_message_dropped("room_mailbox_closed");
+                    let respond_to = match returned {
+                        RoomMessage::SendMessage { respond_to, .. } => respond_to,
+                        _ => None,
+                    };
+                    if let Some(responder) = respond_to {
+                        let _ = responder.send(MessageAckResponse {
+                            message_id,
+                            timestamp: created_at,
                             status: MessageStatus::Failed("Room unavailable".to_string()),
+                            retryable: true,
                         });
                     }
                 }
@@ -329,8 +357,9 @@ impl MessageRouter {
             if let Some(responder) = respond_to {
                 let _ = responder.send(MessageAckResponse {
                     message_id,
-                    timestamp: chrono::Utc::now().timestamp_millis(),
+                    timestamp: created_at,
                     status: MessageStatus::Failed("Room not found".to_string()),
+                    retryable: false,
                 });
             }
         }
@@ -377,14 +406,13 @@ impl MessageRouter {
         respond_to: oneshot::Sender<super::SyncMessagesResult>,
     ) {
         if let Some(persistence) = &self.persistence {
-            let persistence = persistence.clone();
-
-            tokio::spawn(async move {
-                let result = persistence
-                    .handle_sync_messages(project_id, caller_user_id, conversation_id, message_id)
-                    .await;
-                let _ = respond_to.send(result);
-            });
+            persistence.submit_sync_messages(
+                project_id,
+                caller_user_id,
+                conversation_id,
+                message_id,
+                respond_to,
+            );
         } else {
             let _ = respond_to.send(Err("Persistence not available".to_string()));
         }
@@ -401,19 +429,13 @@ impl MessageRouter {
         respond_to: oneshot::Sender<super::ReadReceiptResult<crate::chat::ValidatedReadReceipt>>,
     ) {
         if let Some(persistence) = &self.persistence {
-            let persistence = persistence.clone();
-
-            tokio::spawn(async move {
-                let result = persistence
-                    .handle_validate_read_receipt(
-                        project_id,
-                        conversation_id,
-                        reader_user_id,
-                        through_message_id,
-                    )
-                    .await;
-                let _ = respond_to.send(result);
-            });
+            persistence.submit_validate_read_receipt(
+                project_id,
+                conversation_id,
+                reader_user_id,
+                through_message_id,
+                respond_to,
+            );
         } else {
             let _ = respond_to.send(Err(crate::chat::ReadReceiptError::rejected(
                 "Persistence not available",
@@ -446,8 +468,17 @@ impl MessageRouter {
 
         match self.users.get(&notify_user).cloned() {
             Some(sender) => match sender.try_send(notification) {
-                Ok(()) => {}
+                Ok(()) => {
+                    crate::metrics::Metrics::local_enqueue(
+                        RoutingKind::Direct,
+                        EnqueueOutcome::Queued,
+                    );
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    crate::metrics::Metrics::local_enqueue(
+                        RoutingKind::Direct,
+                        EnqueueOutcome::Full,
+                    );
                     debug!(
                         "Read receipt recipient {} queue is full, dropping notification",
                         notify_user
@@ -455,6 +486,10 @@ impl MessageRouter {
                     crate::metrics::Metrics::websocket_message_dropped("read_receipt_queue_full");
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
+                    crate::metrics::Metrics::local_enqueue(
+                        RoutingKind::Direct,
+                        EnqueueOutcome::Closed,
+                    );
                     debug!("Read receipt recipient {} channel is closed", notify_user);
                     crate::metrics::Metrics::websocket_message_dropped(
                         "read_receipt_channel_closed",
@@ -463,6 +498,10 @@ impl MessageRouter {
                 }
             },
             None => {
+                crate::metrics::Metrics::local_enqueue(
+                    RoutingKind::Direct,
+                    EnqueueOutcome::Offline,
+                );
                 debug!("Read receipt recipient {} is offline", notify_user);
                 crate::metrics::Metrics::websocket_message_dropped(
                     "read_receipt_recipient_offline",
@@ -471,25 +510,73 @@ impl MessageRouter {
         }
 
         if let Some(persistence) = &self.persistence {
-            let persistence = persistence.clone();
-            let project_id = reader.project_id.clone();
-            let reader_user_id = reader.user_id.clone();
-
-            tokio::spawn(async move {
-                let result = persistence
-                    .handle_mark_conversation_read(
-                        project_id,
-                        conversation_id,
-                        reader_user_id,
-                        through_message_id,
-                    )
-                    .await;
-                let _ = respond_to.send(result);
-            });
+            persistence.submit_mark_conversation_read(
+                reader.project_id.clone(),
+                conversation_id,
+                reader.user_id.clone(),
+                through_message_id,
+                respond_to,
+            );
         } else {
             let _ = respond_to.send(Err(crate::chat::ReadReceiptError::rejected(
                 "Persistence not available",
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn full_room_mailbox_rejects_immediately_with_the_canonical_ack() {
+        let (_router_sender, receiver) = mpsc::channel(1);
+        let mut router = MessageRouter {
+            receiver,
+            users: HashMap::new(),
+            online_users: Vec::new(),
+            #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+            persistence: None,
+            rooms: HashMap::new(),
+        };
+
+        let from = TenantUserId::new("project".to_string(), "alice".to_string());
+        let room_key = ns_room("project", "room");
+        let (room_sender, _room_receiver) = mpsc::channel::<RoomMessage>(1);
+        room_sender
+            .try_send(RoomMessage::RemoveMember {
+                tenant_user_id: from.clone(),
+            })
+            .expect("fill room mailbox");
+        router.rooms.insert(room_key, room_sender);
+
+        let message_id = uuid::Uuid::now_v1(&[1, 2, 3, 4, 5, 6]);
+        let client_message_id = uuid::Uuid::new_v4();
+        let created_at = 1_700_000_000_000;
+        let (respond_to, response) = oneshot::channel();
+
+        let started = std::time::Instant::now();
+        let call = router.handle_room_message(RoomMessageEnvelope {
+            room_id: "room".to_string(),
+            from,
+            content: "hello".to_string(),
+            message_id,
+            client_message_id,
+            created_at,
+            respond_to: Some(respond_to),
+        });
+        tokio::time::timeout(Duration::from_millis(100), call)
+            .await
+            .expect("router must not block on a full room mailbox");
+
+        let ack = response.await.expect("ack");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(ack.message_id, message_id);
+        assert_eq!(ack.timestamp, created_at);
+        assert!(
+            matches!(ack.status, MessageStatus::Failed(ref reason) if reason.contains("queue full"))
+        );
     }
 }

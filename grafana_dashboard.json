@@ -482,7 +482,7 @@
       "targets": [
         {
           "editorMode": "builder",
-          "expr": "rate(websocket_messages_total{direction=\"peristed\"}[$__rate_interval])",
+          "expr": "rate(websocket_messages_total{direction=\"persisted\"}[$__rate_interval])",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
@@ -576,7 +576,7 @@
       "targets": [
         {
           "editorMode": "builder",
-          "expr": "rate(websocket_messages_total{direction=\"peristed\"}[$__rate_interval])",
+          "expr": "rate(websocket_messages_total{direction=\"persisted\"}[$__rate_interval])",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"

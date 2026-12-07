@@ -1,13 +1,58 @@
-use crate::actors::{message_router::RouterMessage, uuid_util::NODE_ID};
-use crate::chat::{ChatMessage, MessageStatus};
+use crate::actors::message_router::RouterMessage;
+use crate::actors::user_session::identity::{
+    ClaimError, ClaimKey, ClaimOutcome, ClaimedIdentity, IdentityClaimer,
+};
+use crate::chat::ChatMessage;
 use crate::metrics::Metrics;
 use crate::tenant::TenantUserId;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, error};
 use uuid::Uuid;
 
 const PERSIST_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// At most this many persistence acknowledgements may be outstanding per
+/// session. Beyond this the message is still routed/persisted, but the ack is
+/// completed immediately as retryable instead of spawning an unbounded waiter.
+pub const MAX_PENDING_ACKS_PER_SESSION: usize = 8;
+
+/// The concrete per-session messaging plumbing. Passing this instead of four
+/// separate arguments keeps the dispatcher signatures small and makes the
+/// ownership of the claimer and the ack budget explicit.
+#[derive(Clone, Copy)]
+pub struct SessionMessagingContext<'a> {
+    pub tenant_user_id: &'a TenantUserId,
+    pub router_sender: &'a mpsc::Sender<RouterMessage>,
+    pub ack_sender: &'a mpsc::Sender<ChatMessage>,
+    identity_claimer: &'a Arc<dyn IdentityClaimer>,
+    pub ack_gate: &'a Arc<Semaphore>,
+}
+
+impl<'a> SessionMessagingContext<'a> {
+    pub fn new(
+        tenant_user_id: &'a TenantUserId,
+        router_sender: &'a mpsc::Sender<RouterMessage>,
+        ack_sender: &'a mpsc::Sender<ChatMessage>,
+        identity_claimer: &'a Arc<dyn IdentityClaimer>,
+        ack_gate: &'a Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            tenant_user_id,
+            router_sender,
+            ack_sender,
+            identity_claimer,
+            ack_gate,
+        }
+    }
+
+    /// Claim-before-live through the injected transport. No live delivery or
+    /// router work may happen until this succeeds.
+    pub async fn claim(&self, key: ClaimKey, content: String) -> Result<ClaimOutcome, ClaimError> {
+        self.identity_claimer.claim(key, content).await
+    }
+}
 
 /// A read receipt is only acknowledged after validation and the durable
 /// write, so it gets its own budget rather than the message-ack one.
@@ -15,62 +60,110 @@ const PERSIST_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn handle_direct_message(
-    user_token: TenantUserId,
     to: TenantUserId,
     content: String,
     client_message_id: Uuid,
-    router_sender: &mpsc::Sender<RouterMessage>,
-    ack_sender: &mpsc::Sender<ChatMessage>,
+    identity: ClaimedIdentity,
+    deduplicated: bool,
+    context: SessionMessagingContext<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Metrics::websocket_message_received();
+    let sender = context.tenant_user_id;
 
-    let server_message_id = Uuid::now_v1(&NODE_ID);
-
-    // Tenant isolation: a sender may only message users inside its own
-    // project. Cross-tenant payloads are rejected with an explicit Failed
-    // ack instead of being forwarded to the router.
-    if to.project_id != user_token.project_id {
-        error!(
-            "User {} attempted cross-tenant message to {}",
-            user_token, to
-        );
-        let ack_message = ChatMessage::MessageAck {
-            client_message_id,
-            message_id: server_message_id,
-            timestamp: chrono::Utc::now().timestamp_millis(),
-            status: MessageStatus::Failed("Cross-tenant recipient rejected".to_string()),
-        };
-        let _ = ack_sender.send(ack_message).await;
+    // Tenant isolation is normally checked before the claim so a rejected
+    // recipient never burns an identity. Keep the check here as defence in
+    // depth; a claim that already exists still has a canonical id to report.
+    if to.project_id != sender.project_id {
+        error!("User {} attempted cross-tenant message to {}", sender, to);
+        let _ = context
+            .ack_sender
+            .send(ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Cross-tenant recipient rejected",
+                false,
+                None,
+            ))
+            .await;
         return Ok(());
     }
 
     let (respond_to, response) = oneshot::channel();
 
     let router_msg = RouterMessage::SendDirectMessage {
-        from: user_token.clone(),
+        from: sender.clone(),
         to,
         content,
-        message_id: server_message_id,
+        message_id: identity.message_id,
+        client_message_id,
+        created_at: identity.timestamp,
+        is_new_identity: !deduplicated,
+        // Mailbox-wait start. This is not the canonical message timestamp.
+        queued_at: std::time::Instant::now(),
         respond_to: Some(respond_to),
     };
 
-    if router_sender.send(router_msg).await.is_err() {
-        error!("Failed to send message to router for user {}", user_token);
+    if context.router_sender.send(router_msg).await.is_err() {
+        error!("Failed to send message to router for user {}", sender);
+        let _ = context
+            .ack_sender
+            .send(ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Router communication failed",
+                true,
+                None,
+            ))
+            .await;
         return Err("Router communication failed".into());
     }
 
-    let ack_sender_clone = ack_sender.clone();
+    // Bound per-session ack waiters. The router has already accepted the
+    // message, so if this session is at its waiter budget we complete the ack
+    // as retryable rather than spawning another task. The client retry uses
+    // the same client_message_id and resolves to the same identity.
+    let ack_permit = match context.ack_gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    identity.message_id,
+                    identity.timestamp,
+                    "Too many pending acknowledgements",
+                    true,
+                    None,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+
+    let ack_sender = context.ack_sender.clone();
     tokio::spawn(async move {
+        let _ack_permit = ack_permit;
         match tokio::time::timeout(PERSIST_ACK_TIMEOUT, response).await {
             Ok(Ok(ack_response)) => {
+                // The claim is already canonical, so retrying a failed
+                // persistence write with the same client id is always safe.
+                // MessageAckResponse does not yet carry a retryability flag;
+                // treat every persistence failure as retryable and keep
+                // durable/offline outcomes non-retryable.
+                let retryable = ack_response.retryable;
                 let ack_message = ChatMessage::MessageAck {
                     client_message_id,
                     message_id: ack_response.message_id,
                     timestamp: ack_response.timestamp,
                     status: ack_response.status,
+                    deduplicated,
+                    retryable,
+                    conflict: None,
                 };
 
-                if let Err(e) = ack_sender_clone.send(ack_message).await {
+                if let Err(e) = ack_sender.send(ack_message).await {
                     error!("Failed to send acknowledgment message: {}", e);
                 }
             }
@@ -80,23 +173,26 @@ pub async fn handle_direct_message(
             Err(_) => {
                 error!(
                     "Persistence ack timed out for message {}",
-                    server_message_id
+                    identity.message_id
                 );
-                let ack_message = ChatMessage::MessageAck {
-                    client_message_id,
-                    message_id: server_message_id,
-                    timestamp: chrono::Utc::now().timestamp_millis(),
-                    status: crate::chat::MessageStatus::Failed("Persistence timeout".to_string()),
-                };
-                let _ = ack_sender_clone.send(ack_message).await;
+                // The claim already allocated this identity. A persistence
+                // timeout is retryable with the same client id, and the
+                // canonical id/time must not be replaced by wall-clock time.
+                let _ = ack_sender
+                    .send(ChatMessage::failed_message_ack(
+                        client_message_id,
+                        identity.message_id,
+                        identity.timestamp,
+                        "Persistence timeout",
+                        true,
+                        None,
+                    ))
+                    .await;
             }
         }
     });
 
-    debug!(
-        "Direct message handled successfully for user {}",
-        user_token
-    );
+    debug!("Direct message handled successfully for user {}", sender);
     Ok(())
 }
 // Add to handlers module in user_session:
@@ -270,43 +366,90 @@ pub async fn handle_mark_conversation_read(
 }
 
 pub async fn handle_room_message(
-    user_id: TenantUserId,
     room_id: String,
     from: TenantUserId,
     content: String,
     client_message_id: uuid::Uuid,
-    router_sender: &mpsc::Sender<RouterMessage>,
-    ack_sender: &mpsc::Sender<ChatMessage>,
+    identity: ClaimedIdentity,
+    deduplicated: bool,
+    context: SessionMessagingContext<'_>,
 ) -> Result<(), String> {
-    if from != user_id {
+    if from != *context.tenant_user_id {
+        let _ = context
+            .ack_sender
+            .send(ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "User ID mismatch",
+                false,
+                None,
+            ))
+            .await;
         return Err("User ID mismatch".to_string());
     }
-
-    let server_message_id = Uuid::now_v1(&NODE_ID);
 
     let (respond_to, response) = oneshot::channel();
     let router_msg = RouterMessage::SendRoomMessage {
         room_id,
         from,
         content,
-        message_id: server_message_id,
+        message_id: identity.message_id,
+        client_message_id,
+        created_at: identity.timestamp,
+        is_new_identity: !deduplicated,
+        // Mailbox-wait start. This is not the canonical message timestamp.
+        queued_at: std::time::Instant::now(),
         respond_to: Some(respond_to),
     };
 
-    router_sender
-        .send(router_msg)
-        .await
-        .map_err(|_| "Failed to send to router".to_string())?;
+    if context.router_sender.send(router_msg).await.is_err() {
+        let _ = context
+            .ack_sender
+            .send(ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Failed to send to router",
+                true,
+                None,
+            ))
+            .await;
+        return Err("Failed to send to router".to_string());
+    }
 
-    let ack_sender = ack_sender.clone();
+    let ack_permit = match context.ack_gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    identity.message_id,
+                    identity.timestamp,
+                    "Too many pending acknowledgements",
+                    true,
+                    None,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+
+    let ack_sender = context.ack_sender.clone();
     tokio::spawn(async move {
+        let _ack_permit = ack_permit;
         match tokio::time::timeout(PERSIST_ACK_TIMEOUT, response).await {
             Ok(Ok(ack_response)) => {
+                let retryable = ack_response.retryable;
                 let ack_msg = ChatMessage::MessageAck {
                     client_message_id,
                     message_id: ack_response.message_id,
                     timestamp: ack_response.timestamp,
                     status: ack_response.status,
+                    deduplicated,
+                    retryable,
+                    conflict: None,
                 };
                 let _ = ack_sender.send(ack_msg).await;
             }
@@ -316,18 +459,540 @@ pub async fn handle_room_message(
             Err(_) => {
                 error!(
                     "Room persistence ack timed out for message {}",
-                    server_message_id
+                    identity.message_id
                 );
-                let ack_msg = ChatMessage::MessageAck {
-                    client_message_id,
-                    message_id: server_message_id,
-                    timestamp: chrono::Utc::now().timestamp_millis(),
-                    status: crate::chat::MessageStatus::Failed("Persistence timeout".to_string()),
-                };
-                let _ = ack_sender.send(ack_msg).await;
+                let _ = ack_sender
+                    .send(ChatMessage::failed_message_ack(
+                        client_message_id,
+                        identity.message_id,
+                        identity.timestamp,
+                        "Persistence timeout",
+                        true,
+                        None,
+                    ))
+                    .await;
             }
         }
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actors::user_session::identity::{ClaimFuture, UnavailableClaimer};
+    use crate::chat::{MessageAckResponse, MessageStatus};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, mpsc, oneshot};
+
+    fn user(project: &str, id: &str) -> TenantUserId {
+        TenantUserId::new(project.to_string(), id.to_string())
+    }
+
+    fn identity() -> ClaimedIdentity {
+        let message_id = Uuid::now_v1(&[1, 2, 3, 4, 5, 6]);
+        let (seconds, nanos) = message_id.get_timestamp().unwrap().to_unix();
+        ClaimedIdentity {
+            message_id,
+            timestamp: seconds as i64 * 1_000 + i64::from(nanos / 1_000_000),
+        }
+    }
+
+    struct FakeClaimer {
+        outcomes: Mutex<VecDeque<Result<ClaimOutcome, ClaimError>>>,
+    }
+
+    impl FakeClaimer {
+        fn new(outcomes: Vec<Result<ClaimOutcome, ClaimError>>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes.into()),
+            }
+        }
+    }
+
+    impl IdentityClaimer for FakeClaimer {
+        fn claim(&self, _key: ClaimKey, _content: String) -> ClaimFuture {
+            let outcome = self
+                .outcomes
+                .lock()
+                .expect("fake claimer lock")
+                .pop_front()
+                .expect("fake claimer outcome");
+            Box::pin(async move { outcome })
+        }
+    }
+
+    fn identity_with_node(node: [u8; 6]) -> ClaimedIdentity {
+        let message_id = Uuid::now_v1(&node);
+        let (seconds, nanos) = message_id.get_timestamp().unwrap().to_unix();
+        ClaimedIdentity {
+            message_id,
+            timestamp: seconds as i64 * 1_000 + i64::from(nanos / 1_000_000),
+        }
+    }
+
+    fn context<'a>(
+        tenant: &'a TenantUserId,
+        router: &'a mpsc::Sender<RouterMessage>,
+        ack: &'a mpsc::Sender<ChatMessage>,
+        claimer: &'a Arc<dyn IdentityClaimer>,
+        gate: &'a Arc<Semaphore>,
+    ) -> SessionMessagingContext<'a> {
+        SessionMessagingContext::new(tenant, router, ack, claimer, gate)
+    }
+
+    #[tokio::test]
+    async fn direct_handler_adopts_claimed_identity_and_channel_outcome() {
+        let (router_tx, mut router_rx) = mpsc::channel(1);
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let gate = Arc::new(Semaphore::new(4));
+        let claimer: Arc<dyn IdentityClaimer> = Arc::new(UnavailableClaimer);
+        let tenant = user("p", "alice");
+        let identity = identity();
+        let client_message_id = Uuid::new_v4();
+
+        let router = tokio::spawn(async move {
+            match router_rx.recv().await.expect("router message") {
+                RouterMessage::SendDirectMessage {
+                    from,
+                    message_id,
+                    client_message_id: sent_client_id,
+                    created_at,
+                    is_new_identity,
+                    respond_to,
+                    ..
+                } => {
+                    assert_eq!(from, tenant);
+                    assert_eq!(message_id, identity.message_id);
+                    assert_eq!(created_at, identity.timestamp);
+                    assert_eq!(sent_client_id, client_message_id);
+                    assert!(is_new_identity);
+                    respond_to
+                        .expect("responder")
+                        .send(MessageAckResponse {
+                            message_id,
+                            timestamp: created_at,
+                            status: MessageStatus::Persisted,
+                            retryable: false,
+                        })
+                        .expect("ack sent");
+                }
+                other => panic!("unexpected router message: {other:?}"),
+            }
+        });
+
+        let owner = user("p", "alice");
+        let ctx = context(&owner, &router_tx, &ack_tx, &claimer, &gate);
+        handle_direct_message(
+            user("p", "bob"),
+            "hello".to_string(),
+            client_message_id,
+            identity,
+            false,
+            ctx,
+        )
+        .await
+        .expect("handler");
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await
+            .expect("ack timeout")
+            .expect("ack");
+        match ack {
+            ChatMessage::MessageAck {
+                client_message_id: ack_client_id,
+                message_id,
+                timestamp,
+                status: MessageStatus::Persisted,
+                deduplicated,
+                retryable,
+                conflict,
+            } => {
+                assert_eq!(ack_client_id, client_message_id);
+                assert_eq!(message_id, identity.message_id);
+                assert_eq!(timestamp, identity.timestamp);
+                assert!(!deduplicated);
+                assert!(!retryable);
+                assert!(conflict.is_none());
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        router.await.expect("router task");
+    }
+
+    #[tokio::test]
+    async fn persistence_retryable_flag_is_propagated() {
+        let (router_tx, mut router_rx) = mpsc::channel(1);
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let gate = Arc::new(Semaphore::new(4));
+        let claimer: Arc<dyn IdentityClaimer> = Arc::new(UnavailableClaimer);
+        let identity = identity();
+        let client_message_id = Uuid::new_v4();
+
+        let router = tokio::spawn(async move {
+            match router_rx.recv().await.expect("router message") {
+                RouterMessage::SendDirectMessage {
+                    message_id,
+                    created_at,
+                    respond_to,
+                    ..
+                } => {
+                    respond_to
+                        .expect("responder")
+                        .send(MessageAckResponse {
+                            message_id,
+                            timestamp: created_at,
+                            status: MessageStatus::Failed("store unavailable".to_string()),
+                            retryable: true,
+                        })
+                        .expect("ack sent");
+                }
+                other => panic!("unexpected router message: {other:?}"),
+            }
+        });
+
+        let tenant = user("p", "alice");
+        let ctx = context(&tenant, &router_tx, &ack_tx, &claimer, &gate);
+        handle_direct_message(
+            user("p", "bob"),
+            "hello".to_string(),
+            client_message_id,
+            identity,
+            false,
+            ctx,
+        )
+        .await
+        .expect("handler");
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await
+            .expect("ack timeout")
+            .expect("ack");
+        match ack {
+            ChatMessage::MessageAck {
+                message_id,
+                timestamp,
+                status: MessageStatus::Failed(reason),
+                retryable,
+                ..
+            } => {
+                assert_eq!(message_id, identity.message_id);
+                assert_eq!(timestamp, identity.timestamp);
+                assert_eq!(reason, "store unavailable");
+                assert!(retryable);
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        router.await.expect("router task");
+    }
+
+    #[tokio::test]
+    async fn duplicate_claim_keeps_identity_and_marks_deduplicated() {
+        let (router_tx, mut router_rx) = mpsc::channel(1);
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let gate = Arc::new(Semaphore::new(4));
+        let claimer: Arc<dyn IdentityClaimer> = Arc::new(UnavailableClaimer);
+        let identity = identity();
+        let client_message_id = Uuid::new_v4();
+
+        let router = tokio::spawn(async move {
+            match router_rx.recv().await.expect("router message") {
+                RouterMessage::SendDirectMessage {
+                    message_id,
+                    created_at,
+                    is_new_identity,
+                    respond_to,
+                    ..
+                } => {
+                    assert_eq!(message_id, identity.message_id);
+                    assert_eq!(created_at, identity.timestamp);
+                    assert!(!is_new_identity);
+                    respond_to
+                        .expect("responder")
+                        .send(MessageAckResponse {
+                            message_id,
+                            timestamp: created_at,
+                            status: MessageStatus::Persisted,
+                            retryable: false,
+                        })
+                        .expect("ack sent");
+                }
+                other => panic!("unexpected router message: {other:?}"),
+            }
+        });
+
+        let tenant = user("p", "alice");
+        let ctx = context(&tenant, &router_tx, &ack_tx, &claimer, &gate);
+        handle_direct_message(
+            user("p", "bob"),
+            "hello".to_string(),
+            client_message_id,
+            identity,
+            true,
+            ctx,
+        )
+        .await
+        .expect("handler");
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await
+            .expect("ack timeout")
+            .expect("ack");
+        match ack {
+            ChatMessage::MessageAck {
+                message_id,
+                timestamp,
+                deduplicated,
+                ..
+            } => {
+                assert_eq!(message_id, identity.message_id);
+                assert_eq!(timestamp, identity.timestamp);
+                assert!(deduplicated);
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        router.await.expect("router task");
+    }
+
+    #[tokio::test]
+    async fn room_handler_adopts_claimed_identity_and_channel_outcome() {
+        let (router_tx, mut router_rx) = mpsc::channel(1);
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let gate = Arc::new(Semaphore::new(4));
+        let claimer: Arc<dyn IdentityClaimer> = Arc::new(UnavailableClaimer);
+        let identity = identity();
+        let client_message_id = Uuid::new_v4();
+        let alice = user("p", "alice");
+
+        let router = tokio::spawn(async move {
+            match router_rx.recv().await.expect("router message") {
+                RouterMessage::SendRoomMessage {
+                    message_id,
+                    client_message_id: sent_client_id,
+                    created_at,
+                    is_new_identity,
+                    respond_to,
+                    ..
+                } => {
+                    assert_eq!(message_id, identity.message_id);
+                    assert_eq!(created_at, identity.timestamp);
+                    assert_eq!(sent_client_id, client_message_id);
+                    assert!(is_new_identity);
+                    respond_to
+                        .expect("responder")
+                        .send(MessageAckResponse {
+                            message_id,
+                            timestamp: created_at,
+                            status: MessageStatus::Persisted,
+                            retryable: false,
+                        })
+                        .expect("ack sent");
+                }
+                other => panic!("unexpected router message: {other:?}"),
+            }
+        });
+
+        let ctx = context(&alice, &router_tx, &ack_tx, &claimer, &gate);
+        handle_room_message(
+            "room-1".to_string(),
+            alice.clone(),
+            "hello".to_string(),
+            client_message_id,
+            identity,
+            false,
+            ctx,
+        )
+        .await
+        .expect("handler");
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await
+            .expect("ack timeout")
+            .expect("ack");
+        match ack {
+            ChatMessage::MessageAck {
+                client_message_id: ack_client_id,
+                message_id,
+                timestamp,
+                status: MessageStatus::Persisted,
+                ..
+            } => {
+                assert_eq!(ack_client_id, client_message_id);
+                assert_eq!(message_id, identity.message_id);
+                assert_eq!(timestamp, identity.timestamp);
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        router.await.expect("router task");
+    }
+
+    #[tokio::test]
+    async fn full_ack_gate_completes_immediately_with_canonical_identity() {
+        let (router_tx, mut router_rx) = mpsc::channel(1);
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let gate = Arc::new(Semaphore::new(1));
+        let _held = gate.clone().try_acquire_owned().expect("hold only permit");
+        let claimer: Arc<dyn IdentityClaimer> = Arc::new(UnavailableClaimer);
+        let identity = identity();
+        let client_message_id = Uuid::new_v4();
+        let tenant = user("p", "alice");
+
+        let router = tokio::spawn(async move {
+            assert!(matches!(
+                router_rx.recv().await,
+                Some(RouterMessage::SendDirectMessage { .. })
+            ));
+        });
+
+        let ctx = context(&tenant, &router_tx, &ack_tx, &claimer, &gate);
+        handle_direct_message(
+            user("p", "bob"),
+            "hello".to_string(),
+            client_message_id,
+            identity,
+            false,
+            ctx,
+        )
+        .await
+        .expect("handler");
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await
+            .expect("ack timeout")
+            .expect("ack");
+        match ack {
+            ChatMessage::MessageAck {
+                message_id,
+                timestamp,
+                retryable,
+                status: MessageStatus::Failed(reason),
+                ..
+            } => {
+                assert_eq!(message_id, identity.message_id);
+                assert_eq!(timestamp, identity.timestamp);
+                assert!(retryable);
+                assert!(reason.contains("pending acknowledgements"));
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+
+        router.await.expect("router task");
+    }
+
+    #[tokio::test]
+    async fn pipelined_messages_route_before_first_persistence_ack() {
+        let (router_tx, mut router_rx) = mpsc::channel(4);
+        let (ack_tx, mut ack_rx) = mpsc::channel(4);
+        let gate = Arc::new(Semaphore::new(2));
+
+        let first = identity_with_node([1, 2, 3, 4, 5, 6]);
+        let second = identity_with_node([9, 8, 7, 6, 5, 4]);
+        let claimer: Arc<dyn IdentityClaimer> = Arc::new(FakeClaimer::new(vec![
+            Ok(ClaimOutcome::Created(first)),
+            Ok(ClaimOutcome::Created(second)),
+        ]));
+
+        let (seen_tx, mut seen_rx) = mpsc::channel(2);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let router = tokio::spawn(async move {
+            let mut responders = Vec::new();
+            for _ in 0..2 {
+                match router_rx.recv().await.expect("router message") {
+                    RouterMessage::SendDirectMessage {
+                        message_id,
+                        created_at,
+                        respond_to,
+                        ..
+                    } => {
+                        responders.push((message_id, created_at, respond_to.expect("responder")));
+                        seen_tx.send(()).await.expect("seen");
+                    }
+                    other => panic!("unexpected router message: {other:?}"),
+                }
+            }
+
+            // Hold both persistence acks until the test has observed both
+            // messages routed. The handler must not wait for these.
+            let _ = release_rx.await;
+            for (message_id, created_at, responder) in responders {
+                let _ = responder.send(MessageAckResponse {
+                    message_id,
+                    timestamp: created_at,
+                    status: MessageStatus::Persisted,
+                    retryable: false,
+                });
+            }
+        });
+
+        let tenant = user("p", "alice");
+        for (identity, client_message_id) in [(first, Uuid::new_v4()), (second, Uuid::new_v4())] {
+            let ctx = context(&tenant, &router_tx, &ack_tx, &claimer, &gate);
+            let key = ClaimKey::direct("p", "alice", "bob", client_message_id).unwrap();
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(1), ctx.claim(key, "hello".into()))
+                    .await
+                    .expect("claim is immediate")
+                    .expect("claim outcome");
+            assert_eq!(outcome.identity(), identity);
+
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_direct_message(
+                    user("p", "bob"),
+                    "hello".to_string(),
+                    client_message_id,
+                    identity,
+                    false,
+                    ctx,
+                ),
+            )
+            .await
+            .expect("handler returns before persistence ack")
+            .expect("handler");
+        }
+
+        // Both messages reached the router while both persistence acks were
+        // still withheld: no per-session head-of-line wait on the ack.
+        seen_rx.recv().await.expect("first routed");
+        seen_rx.recv().await.expect("second routed");
+        assert!(ack_rx.try_recv().is_err(), "no ack before persistence");
+
+        release_tx.send(()).expect("release acks");
+        let mut acknowledged = Vec::new();
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+                .await
+                .expect("ack timeout")
+                .expect("ack")
+            {
+                ChatMessage::MessageAck { message_id, .. } => acknowledged.push(message_id),
+                other => panic!("unexpected ack: {other:?}"),
+            }
+        }
+        assert!(acknowledged.contains(&first.message_id));
+        assert!(acknowledged.contains(&second.message_id));
+        router.await.expect("router task");
+    }
+
+    #[tokio::test]
+    async fn aborted_ack_forwarder_releases_permit_before_first_poll() {
+        let gate = Arc::new(Semaphore::new(1));
+        let permit = gate.clone().try_acquire_owned().expect("permit");
+        assert_eq!(gate.available_permits(), 0);
+
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        let _ = task.await;
+        assert_eq!(gate.available_permits(), 1);
+    }
 }

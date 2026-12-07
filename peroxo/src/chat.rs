@@ -31,9 +31,24 @@ pub enum ChatMessage {
 
     MessageAck {
         client_message_id: uuid::Uuid,
+        /// Canonical server id when one exists. Nil only when the identity
+        /// claim itself failed and no canonical id was ever allocated.
         message_id: uuid::Uuid,
+        /// Canonical claim timestamp when one exists; 0 when identity failed.
         timestamp: i64,
         status: MessageStatus,
+        /// True when the identity already existed with byte-identical content.
+        /// The message is still written/confirmed by persistence; this is not
+        /// an exactly-once guarantee and live delivery may repeat.
+        #[serde(default)]
+        deduplicated: bool,
+        /// True when retrying the same `client_message_id` may succeed.
+        #[serde(default)]
+        retryable: bool,
+        /// Set when the identity key already accepted a different payload.
+        /// Failed before any live delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict: Option<String>,
     },
 
     // Client -> server: "I displayed this conversation through
@@ -79,7 +94,18 @@ pub enum ChatMessage {
         room_id: String,
         from: TenantUserId,
         content: String,
+        /// Canonical server message id for an outbound frame. For an inbound
+        /// frame this is the legacy client id; prefer `client_message_id` when
+        /// present.
         message_id: uuid::Uuid,
+        /// Client-generated idempotency key for inbound frames. Additive and
+        /// omitted on outbound frames.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_message_id: Option<uuid::Uuid>,
+        /// Canonical claim timestamp for outbound frames. Defaults to 0 for
+        /// legacy inbound frames that do not carry it.
+        #[serde(default)]
+        timestamp: i64,
     },
     JoinRoom {
         room_id: String,
@@ -99,6 +125,14 @@ pub enum ChatMessage {
     SyncMessagesResponse {
         messages: Vec<ResponseDirectMessage>,
         read_state: Vec<ConversationReadCursor>,
+        /// True when the server had rows above the last one returned. The
+        /// gateway pages internally up to a bounded budget; if that budget (or
+        /// its time slice) runs out first, this stays true and the client must
+        /// sync again from the last id it received rather than treat the frame
+        /// as a complete catch-up. Absent on older frames, where it defaults to
+        /// `false`.
+        #[serde(default)]
+        has_more: bool,
     },
 }
 
@@ -127,6 +161,34 @@ pub struct MessageAckResponse {
     pub message_id: uuid::Uuid,
     pub timestamp: i64,
     pub status: MessageStatus,
+    /// Whether the client may retry the same `client_message_id`.
+    /// `false` for permanent rejections (validation, auth, conflict, schema).
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl ChatMessage {
+    /// Build a failed message ack without inventing a canonical identity.
+    /// `message_id`/`timestamp` must be the claim's values when a claim
+    /// succeeded, or nil/0 when it did not.
+    pub fn failed_message_ack(
+        client_message_id: uuid::Uuid,
+        message_id: uuid::Uuid,
+        timestamp: i64,
+        reason: impl Into<String>,
+        retryable: bool,
+        conflict: Option<String>,
+    ) -> Self {
+        Self::MessageAck {
+            client_message_id,
+            message_id,
+            timestamp,
+            status: MessageStatus::Failed(reason.into()),
+            deduplicated: false,
+            retryable,
+            conflict,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +206,11 @@ pub struct ResponseDirectMessage {
     pub recipient_id: String,
     pub message_text: String,
     pub created_at: i64,
+    /// Client idempotency key the stored row was written under, when it has
+    /// one. Absent for rows written before the column existed, and omitted
+    /// from the frame in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<Uuid>,
 }
 
 /// One participant's durable read cursor, as returned with history/sync.
@@ -204,6 +271,21 @@ pub struct PaginatedMessagesResponse {
     pub read_state: Vec<ConversationReadCursor>,
 }
 
+/// Everything one sync job produced: the rows from every page it fetched, the
+/// durable read cursors, and whether rows above the last one were left
+/// unfetched.
+///
+/// `has_more` is true only when the gateway stopped early (page or time budget)
+/// while the server still had rows. It is what the client-visible
+/// [`ChatMessage::SyncMessagesResponse`] reports.
+#[cfg(feature = "persistence")]
+#[derive(Clone, Debug)]
+pub struct SyncMessagesPayload {
+    pub messages: Vec<ResponseDirectMessage>,
+    pub read_state: Vec<ConversationReadCursor>,
+    pub has_more: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +327,72 @@ mod tests {
                 assert_eq!(parsed_id, through_message_id);
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_ack_preserves_the_claimed_identity() {
+        let client_id = Uuid::new_v4();
+        let message_id = v1_message_id();
+        let message = ChatMessage::failed_message_ack(
+            client_id,
+            message_id,
+            1_700_000_000_123,
+            "persistence timeout",
+            true,
+            None,
+        );
+
+        match message {
+            ChatMessage::MessageAck {
+                client_message_id,
+                message_id: canonical,
+                timestamp,
+                status: MessageStatus::Failed(reason),
+                deduplicated,
+                retryable,
+                conflict,
+            } => {
+                assert_eq!(client_message_id, client_id);
+                assert_eq!(canonical, message_id);
+                assert_eq!(timestamp, 1_700_000_000_123);
+                assert_eq!(reason, "persistence timeout");
+                assert!(!deduplicated);
+                assert!(retryable);
+                assert!(conflict.is_none());
+            }
+            other => panic!("unexpected ack: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_room_frames_without_new_fields_still_parse() {
+        let json = r#"{
+            "RoomMessage": {
+                "room_id": "room-1",
+                "from": {"project_id": "p", "user_id": "alice"},
+                "content": "hello",
+                "message_id": "8f14e45f-ceea-5678-9abc-def012345678"
+            }
+        }"#;
+
+        match serde_json::from_str::<ChatMessage>(json).expect("legacy frame parses") {
+            ChatMessage::RoomMessage {
+                room_id,
+                message_id,
+                client_message_id,
+                timestamp,
+                ..
+            } => {
+                assert_eq!(room_id, "room-1");
+                assert_eq!(
+                    message_id.to_string(),
+                    "8f14e45f-ceea-5678-9abc-def012345678"
+                );
+                assert!(client_message_id.is_none());
+                assert_eq!(timestamp, 0);
+            }
+            other => panic!("unexpected frame: {other:?}"),
         }
     }
 

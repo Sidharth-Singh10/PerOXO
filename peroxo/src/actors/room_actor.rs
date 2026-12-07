@@ -1,13 +1,17 @@
 use crate::chat::{ChatMessage, MessageAckResponse};
-use crate::metrics::Metrics;
+use crate::metrics::{EnqueueOutcome, Metrics, RoutingKind};
 use crate::tenant::TenantUserId;
 #[cfg(any(feature = "mongo_db", feature = "persistence"))]
-use crate::{actors::persistance_actor::PersistenceService, chat::PaginatedMessagesResponse};
+use crate::{
+    actors::persistance_actor::{PersistenceService, RoomMessageWrite},
+    chat::PaginatedMessagesResponse,
+};
 
 #[cfg(any(feature = "mongo_db", feature = "persistence"))]
 use crate::chat::MessageStatus;
 
 use std::collections::HashMap;
+#[cfg(any(feature = "mongo_db", feature = "persistence"))]
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info};
@@ -27,6 +31,8 @@ pub enum RoomMessage {
         from: TenantUserId,
         content: String,
         message_id: Uuid,
+        client_message_id: Uuid,
+        created_at: i64,
         respond_to: Option<oneshot::Sender<MessageAckResponse>>,
     },
     GetMembers {
@@ -128,13 +134,17 @@ impl RoomActor {
                 from,
                 content,
                 message_id,
-                #[allow(unused_variables)]
+                client_message_id,
+                created_at,
                 respond_to,
             } => {
+                let _ = &respond_to;
                 self.handle_send_message(
                     from,
                     content,
                     message_id,
+                    client_message_id,
+                    created_at,
                     #[cfg(any(feature = "mongo_db", feature = "persistence"))]
                     respond_to,
                 );
@@ -182,49 +192,57 @@ impl RoomActor {
         from: TenantUserId,
         content: String,
         message_id: Uuid,
+        client_message_id: Uuid,
+        created_at: i64,
         #[cfg(any(feature = "mongo_db", feature = "persistence"))] respond_to: Option<
             oneshot::Sender<MessageAckResponse>,
         >,
     ) {
+        let _ = client_message_id;
+        // Authorization: only an actual member of this room may persist or
+        // fan out a message. The router keys rooms by tenant, but it does not
+        // prove the sender joined this room, so check the membership map
+        // before reserving any persistence capacity.
+        if !self.members.contains_key(&from) {
+            crate::metrics::Metrics::websocket_message_dropped("room_sender_not_member");
+            debug!("User {} is not a member of room {}", from, self.room_id);
+
+            #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+            if let Some(responder) = respond_to {
+                let _ = responder.send(MessageAckResponse {
+                    message_id,
+                    timestamp: created_at,
+                    status: MessageStatus::Failed(
+                        "sender is not a member of this room".to_string(),
+                    ),
+                    retryable: false,
+                });
+            }
+
+            return;
+        }
+
         #[cfg(any(feature = "mongo_db", feature = "persistence"))]
         {
             if let Some(persistence) = &self.persistence {
-                let persistence = persistence.clone();
-                let room_id = self.room_id.clone();
-                let from_clone = from.clone();
-                let content_clone = content.clone();
-                let timestamp = chrono::Utc::now().timestamp_millis();
-
-                if let Some(responder) = respond_to {
-                    tokio::spawn(async move {
-                        let result = persistence
-                            .handle_persist_room_message(
-                                room_id,
-                                from_clone,
-                                content_clone,
-                                message_id,
-                                timestamp,
-                            )
-                            .await;
-
-                        match result {
-                            Ok(()) => {
-                                let _ = responder.send(MessageAckResponse {
-                                    message_id,
-                                    timestamp: chrono::Utc::now().timestamp_millis(),
-                                    status: MessageStatus::Persisted,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = responder.send(MessageAckResponse {
-                                    message_id,
-                                    timestamp: chrono::Utc::now().timestamp_millis(),
-                                    status: MessageStatus::Failed(e),
-                                });
-                            }
-                        }
-                    });
-                }
+                // The session chose this timestamp once. Persistence and the
+                // ack use the same value, never a fresh clock read.
+                persistence.submit_persist_room_message(RoomMessageWrite {
+                    room_id: self.room_id.clone(),
+                    sender: from.clone(),
+                    content: content.clone(),
+                    message_id,
+                    client_message_id,
+                    created_at,
+                    respond_to,
+                });
+            } else if let Some(responder) = respond_to {
+                let _ = responder.send(MessageAckResponse {
+                    message_id,
+                    timestamp: created_at,
+                    status: MessageStatus::Failed("persistence is not available".to_string()),
+                    retryable: true,
+                });
             }
         }
 
@@ -233,16 +251,26 @@ impl RoomActor {
             from,
             content,
             message_id,
+            // Outbound copy: the client id is already known to the sender's
+            // own optimistic row, so it is omitted here.
+            client_message_id: None,
+            // Same canonical claim timestamp as persistence and the ack.
+            timestamp: created_at,
         };
 
         for (member_id, sender) in self.members.iter() {
             match sender.try_send(message.clone()) {
-                Ok(_) => debug!("Message sent to member {} in {}", member_id, self.room_id),
+                Ok(_) => {
+                    Metrics::local_enqueue(RoutingKind::Room, EnqueueOutcome::Queued);
+                    debug!("Message sent to member {} in {}", member_id, self.room_id);
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    Metrics::local_enqueue(RoutingKind::Room, EnqueueOutcome::Full);
                     Metrics::websocket_message_dropped("room_queue_full");
                     debug!("Member {} queue full in {}", member_id, self.room_id);
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Metrics::local_enqueue(RoutingKind::Room, EnqueueOutcome::Closed);
                     Metrics::websocket_message_dropped("room_channel_closed");
                     debug!("Member {} channel closed in {}", member_id, self.room_id);
                 }
@@ -258,23 +286,16 @@ impl RoomActor {
         respond_to: oneshot::Sender<Result<PaginatedMessagesResponse, String>>,
     ) {
         if let Some(persistence) = &self.persistence {
-            let persistence = persistence.clone();
-            let room_id = self.room_id.clone();
-
-            tokio::spawn(async move {
-                #[cfg(feature = "persistence")]
-                let result = persistence
-                    .handle_get_paginated_room_messages(project_id, message_id, room_id)
-                    .await;
-
-                #[cfg(not(feature = "persistence"))]
-                let result: Result<PaginatedMessagesResponse, String> = {
-                    let _ = (&persistence, project_id, message_id, room_id);
-                    Err("room history requires the persistence feature".to_string())
-                };
-
-                let _ = respond_to.send(result);
-            });
+            persistence.submit_get_paginated_room_messages(
+                project_id,
+                message_id,
+                self.room_id.clone(),
+                respond_to,
+            );
+        } else {
+            let _ = respond_to.send(Err(
+                "room history requires the persistence feature".to_string()
+            ));
         }
     }
 }
