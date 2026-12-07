@@ -25,6 +25,9 @@ pub struct DbMessage {
     pub recipient_id: String,
     pub message_text: String,
     pub created_at: CqlTimestamp,
+    /// Client idempotency key the row was written under. `None` for rows that
+    /// predate the column; the proto maps that to an empty string.
+    pub client_message_id: Option<Uuid>,
 }
 
 pub struct DbRoomMessage {
@@ -33,6 +36,7 @@ pub struct DbRoomMessage {
     pub sender_id: String,
     pub content: String,
     pub created_at: CqlTimestamp,
+    pub client_message_id: Option<Uuid>,
 }
 
 pub struct DbRoomMessageEx {
@@ -42,4 +46,7 @@ pub struct DbRoomMessageEx {
     pub sender_id: String,
     pub content: String,
     pub created_at: CqlTimestamp,
+    /// Persisted verbatim from the request's claim key. `None` is reserved for
+    /// legacy writers; the claimed path always has one.
+    pub client_message_id: Option<Uuid>,
 }

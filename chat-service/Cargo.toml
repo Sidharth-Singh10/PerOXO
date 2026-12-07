@@ -8,8 +8,9 @@ scylla = "1.1.0"
 tokio = { version = "1.44.2", features = ["full"] }
 prost = "0.13.5"
 tonic = { version = "0.13.0", features = ["transport"] }
-uuid = { version = "1", features = ["v1", "v5", "std","serde"] }
+uuid = { version = "1", features = ["v1", "v5", "v6", "v7", "std", "serde"] }
 chrono ={ version = "0.4", features = ["serde"] }
+sha2 = "0.10"
 tonic-health = "0.13.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing = "0.1.41"

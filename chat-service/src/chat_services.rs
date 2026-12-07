@@ -3,6 +3,8 @@ use std::sync::Arc;
 use scylla::client::session::Session;
 use tonic::{Request, Response, Status};
 
+use crate::chat_service::ClaimMessageIdentityRequest;
+use crate::chat_service::ClaimMessageIdentityResponse;
 use crate::chat_service::GetPaginatedMessagesRequest;
 use crate::chat_service::GetPaginatedMessagesResponse;
 use crate::chat_service::GetPaginatedRoomMessagesRequest;
@@ -11,6 +13,7 @@ use crate::chat_service::GetSertConversationRequest;
 use crate::chat_service::GetSertConversationResponse;
 use crate::chat_service::MarkConversationReadRequest;
 use crate::chat_service::MarkConversationReadResponse;
+use crate::chat_service::MessageKind;
 use crate::chat_service::ReadCursor as ProtoReadCursor;
 use crate::chat_service::RoomMessage;
 use crate::chat_service::SyncMessagesRequest;
@@ -19,9 +22,12 @@ use crate::chat_service::ValidateReadReceiptRequest;
 use crate::chat_service::ValidateReadReceiptResponse;
 use crate::chat_service::WriteRoomMessageRequest;
 use crate::chat_service::WriteRoomMessageResponse;
+use crate::errors::backend_status;
+use crate::queries::Membership;
 use crate::queries::ReadCursor as StoredReadCursor;
 use crate::queries::ReadReceiptTarget;
 use crate::queries::advance_read_cursor;
+use crate::queries::conversation_membership;
 use crate::queries::fetch_messages_after;
 use crate::queries::fetch_paginated_room_messages;
 use crate::queries::fetch_read_cursors;
@@ -31,7 +37,11 @@ use crate::queries::is_conversation_participant;
 use crate::queries::message_write_timestamp;
 use crate::queries::write_direct_message;
 use crate::queries::write_room_message;
-use crate::utils::DbRoomMessageEx;
+use crate::queries::{
+    ClaimError, ClaimOutcome, ClaimScope, KIND_DIRECT, KIND_ROOM, claim_message_identity,
+    event_time_within_bounds, is_timeuuid, lookup_claim, payload_fingerprint,
+};
+use crate::utils::{DbMessage, DbRoomMessage, DbRoomMessageEx};
 use crate::{
     chat_service::{
         ConversationMessage, FetchConversationHistoryRequest, FetchConversationHistoryResponse,
@@ -87,19 +97,113 @@ async fn authorize_conversation(
     project_id: &str,
     conversation_id: &str,
     caller_user_id: &str,
-) -> Result<(), String> {
+) -> Result<(), Status> {
     if caller_user_id.is_empty() {
-        return Err("caller_user_id is required".to_string());
+        return Err(Status::invalid_argument("caller_user_id is required"));
     }
 
     match is_conversation_participant(session, project_id, conversation_id, caller_user_id).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err("Not a participant of this conversation".to_string()),
-        Err(e) => {
-            tracing::error!("conversation membership lookup failed: {e}");
-            Err("Internal error".to_string())
-        }
+        Ok(false) => Err(Status::permission_denied(
+            "not a participant of this conversation",
+        )),
+        Err(e) => Err(backend_status("conversation membership lookup failed", &*e)),
     }
+}
+
+/// Rejects an event time that leads the server clock by more than the allowed
+/// skew. Runs before any conversation is resolved or any row is written, so a
+/// rejected message has no side effects.
+fn ensure_event_time_within_bounds(message_id: Uuid) -> Result<(), Status> {
+    if event_time_within_bounds(message_id, chrono::Utc::now().timestamp_millis()) {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "message_id timestamp is too far in the future",
+        ))
+    }
+}
+
+/// Validates the client idempotency key before any database access.
+///
+/// Whitespace-only, malformed, and nil ids carry no identity and must be
+/// rejected before a lookup, so a bad key never reaches the database.
+fn parse_client_message_id(value: &str) -> Result<Uuid, Status> {
+    if value.trim().is_empty() {
+        return Err(Status::invalid_argument("client_message_id is required"));
+    }
+
+    let client_message_id = Uuid::parse_str(value.trim())
+        .map_err(|_| Status::invalid_argument("client_message_id must be a UUID"))?;
+
+    if client_message_id.is_nil() {
+        return Err(Status::invalid_argument(
+            "client_message_id must not be nil",
+        ));
+    }
+
+    Ok(client_message_id)
+}
+
+/// Enforces that a message matches the claim it was issued for: same canonical
+/// id, same canonical timestamp, same payload fingerprint.
+///
+/// Claim-first is **mandatory**. A request without a client id has no identity
+/// to enforce, and allowing it would leave a path that can mutate an existing
+/// message row's payload — exactly the duplicate the claim exists to prevent.
+/// There is no opt-out flag: every business write goes through a claim.
+///
+/// Returns the parsed claim key so the caller can store it on the row. It is
+/// the only place the key is validated, so persisting the returned value keeps
+/// the stored key byte-identical (as a UUID) to the one the claim was made
+/// under.
+#[allow(clippy::too_many_arguments)]
+async fn enforce_claimed_identity(
+    session: &Session,
+    queries: &crate::Queries,
+    project_id: &str,
+    sender_id: &str,
+    kind: i8,
+    destination_id: &str,
+    client_message_id: &str,
+    message_id: Uuid,
+    timestamp: i64,
+    content: &str,
+) -> Result<Uuid, Status> {
+    let client_message_id = parse_client_message_id(client_message_id)?;
+
+    let scope = ClaimScope {
+        project_id,
+        sender_id,
+        kind,
+        destination_id,
+        client_message_id,
+    };
+
+    let claimed = lookup_claim(session, queries, &scope)
+        .await
+        .map_err(|e| backend_status("claimed identity lookup failed", &*e))?
+        .ok_or_else(|| Status::failed_precondition("message identity has not been claimed"))?;
+
+    if claimed.message_id != message_id {
+        return Err(Status::invalid_argument(
+            "message_id does not match the claimed identity",
+        ));
+    }
+
+    if claimed.created_at.0 != timestamp {
+        return Err(Status::invalid_argument(
+            "timestamp does not match the claimed identity",
+        ));
+    }
+
+    if claimed.payload_fingerprint != payload_fingerprint(&scope, content) {
+        return Err(Status::already_exists(
+            "message identity is already claimed with different content",
+        ));
+    }
+
+    Ok(client_message_id)
 }
 
 /// A read receipt that cannot be accepted, classified so the gateway knows
@@ -194,9 +298,19 @@ async fn validate_read_target(
     reader_user_id: &str,
     through_message_id: Uuid,
 ) -> Result<ReadReceiptTarget, ReceiptRejection> {
-    match is_conversation_participant(session, project_id, conversation_id, reader_user_id).await {
-        Ok(true) => {}
-        Ok(false) => {
+    match conversation_membership(session, project_id, conversation_id, reader_user_id).await {
+        Ok(Membership::Participant) => {}
+        // No membership rows yet. A first message can be visible before its
+        // write has created the index, and a legacy conversation may not be
+        // backfilled. This is a pending state, not an authorization failure:
+        // the client retries. Nothing is authorized or notified here.
+        Ok(Membership::Unknown) => {
+            return Err(ReceiptRejection::Retryable(
+                "conversation membership is not available yet".to_string(),
+            ));
+        }
+        // The index exists and does not contain the reader: a real denial.
+        Ok(Membership::Other) => {
             return Err(ReceiptRejection::Rejected(
                 "Not a participant of this conversation".to_string(),
             ));
@@ -235,6 +349,40 @@ fn to_proto_cursor(cursor: StoredReadCursor) -> ProtoReadCursor {
         through_message_id: cursor.through_message_id.to_string(),
         through_timestamp: cursor.through_timestamp.0,
         read_at: cursor.read_at.0,
+    }
+}
+
+/// Proto form of a stored claim key.
+///
+/// Rows written before the column existed have none; proto3 has no presence for
+/// a plain `string`, so absence is the empty string. A real key is never empty
+/// (the write path rejects an empty one), so the two cannot be confused.
+fn proto_client_message_id(client_message_id: Option<Uuid>) -> String {
+    client_message_id
+        .map(|client_message_id| client_message_id.to_string())
+        .unwrap_or_default()
+}
+
+fn direct_message_to_proto(message: DbMessage) -> crate::chat_service::DirectMessage {
+    crate::chat_service::DirectMessage {
+        conversation_id: message.conversation_id,
+        message_id: message.message_id.to_string(),
+        sender_id: message.sender_id,
+        recipient_id: message.recipient_id,
+        message_text: message.message_text,
+        created_at: message.created_at.0,
+        client_message_id: proto_client_message_id(message.client_message_id),
+    }
+}
+
+fn room_message_to_proto(message: DbRoomMessage) -> RoomMessage {
+    RoomMessage {
+        room_id: message.room_id,
+        message_id: message.message_id.to_string(),
+        sender_id: message.sender_id,
+        content: message.content,
+        created_at: message.created_at.0,
+        client_message_id: proto_client_message_id(message.client_message_id),
     }
 }
 
@@ -327,61 +475,69 @@ impl ChatService for ChatServiceImpl {
             || !within_id_bound(&req.sender_id)
             || !within_id_bound(&req.receiver_id)
         {
-            return Ok(Response::new(WriteDmResponse {
-                success: false,
-                error_message: "project_id, sender_id and receiver_id are required".to_string(),
-            }));
+            return Err(Status::invalid_argument(
+                "project_id, sender_id and receiver_id are required",
+            ));
         }
 
         if !within_content_bound(&req.message) {
-            return Ok(Response::new(WriteDmResponse {
-                success: false,
-                error_message: "message is too long".to_string(),
-            }));
+            return Err(Status::invalid_argument("message is too long"));
         }
 
         // 2. Parse UUID
-        let message_id = match Uuid::parse_str(&req.message_id) {
-            Ok(uuid) => uuid,
-            Err(_) => {
-                return Ok(Response::new(WriteDmResponse {
-                    success: false,
-                    error_message: "Invalid message_id UUID".to_string(),
-                }));
-            }
-        };
+        let message_id = Uuid::parse_str(&req.message_id)
+            .map_err(|_| Status::invalid_argument("message_id must be a UUID"))?;
+
+        // The `timeuuid` clustering key and the conversation ordering key both
+        // require v1. `get_timestamp().is_some()` would also accept v6/v7.
+        if !is_timeuuid(message_id) {
+            return Err(Status::invalid_argument(
+                "message_id must be an RFC 4122 v1 (time) UUID",
+            ));
+        }
 
         // A self-conversation is not a meaningful thread and the lookup would
         // record the same user twice.
         if req.sender_id == req.receiver_id {
-            return Ok(Response::new(WriteDmResponse {
-                success: false,
-                error_message: "Cannot message self".to_string(),
-            }));
+            return Err(Status::invalid_argument("cannot message yourself"));
         }
+
+        // Ordering safety: a far-future event time would pin the conversation
+        // ahead of real messages, and every later write would sort behind it.
+        // Old event times are still accepted (a retry carries the original).
+        ensure_event_time_within_bounds(message_id)?;
+
+        // A claimed message may only be persisted under its claim: same id,
+        // same canonical timestamp, same payload. Runs before the conversation
+        // is resolved, so a mismatch writes nothing.
+        let client_message_id = enforce_claimed_identity(
+            &self.session,
+            &self.queries,
+            &req.project_id,
+            &req.sender_id,
+            KIND_DIRECT,
+            &req.receiver_id,
+            &req.client_message_id,
+            message_id,
+            req.timestamp,
+            &req.message,
+        )
+        .await?;
 
         // 3. Resolve the conversation server-side from the authenticated
         //    sender and the recipient. The client no longer supplies a
         //    conversation id, so it cannot write into a thread it is not part
         //    of. Existing conversations keep their id via `dm_lookup`, so
         //    older threads are not split.
-        let conversation_id = match getsert_conversation_id(
+        let conversation_id = getsert_conversation_id(
             &self.session,
             &req.project_id,
             &req.sender_id,
             &req.receiver_id,
         )
         .await
-        {
-            Ok((conversation_id, _)) => conversation_id,
-            Err(e) => {
-                tracing::error!("failed to resolve conversation for write: {e}");
-                return Ok(Response::new(WriteDmResponse {
-                    success: false,
-                    error_message: "Internal error".to_string(),
-                }));
-            }
-        };
+        .map(|(conversation_id, _)| conversation_id)
+        .map_err(|e| backend_status("failed to resolve conversation for write", &*e))?;
 
         // 4. Construct the internal struct
         let message = crate::queries::DirectMessage {
@@ -392,22 +548,19 @@ impl ChatService for ChatServiceImpl {
             recipient_id: req.receiver_id, // Map receiver_id (proto) to recipient_id (db)
             message_text: req.message,
             created_at: CqlTimestamp(req.timestamp),
+            client_message_id: Some(client_message_id),
         };
 
-        // 5. Execute Batch Write
-        match write_direct_message(&self.session, message).await {
-            Ok(_) => Ok(Response::new(WriteDmResponse {
-                success: true,
-                error_message: String::new(),
-            })),
-            Err(e) => {
-                tracing::error!("failed to write direct message: {e}");
-                Ok(Response::new(WriteDmResponse {
-                    success: false,
-                    error_message: "Internal error".to_string(),
-                }))
-            }
-        }
+        // 5. Execute Batch Write. Idempotent on `message_id`, so a caller
+        //    retry after a lost reply cannot duplicate the row.
+        write_direct_message(&self.session, message)
+            .await
+            .map_err(|e| backend_status("failed to write direct message", &*e))?;
+
+        Ok(Response::new(WriteDmResponse {
+            success: true,
+            error_message: String::new(),
+        }))
     }
 
     async fn fetch_user_conversations(
@@ -416,54 +569,34 @@ impl ChatService for ChatServiceImpl {
     ) -> Result<Response<FetchUserConversationsResponse>, Status> {
         let req = request.into_inner();
 
-        let tenant_id = match req.tenant_user_id {
-            Some(id) => id,
-            None => {
-                return Ok(Response::new(FetchUserConversationsResponse {
-                    success: false,
-                    error_message: "Missing tenant_user_id".to_string(),
-                    conversations: Vec::new(),
-                }));
-            }
-        };
+        let tenant_id = req
+            .tenant_user_id
+            .ok_or_else(|| Status::invalid_argument("tenant_user_id is required"))?;
 
-        if tenant_id.project_id.is_empty() || tenant_id.user_id.is_empty() {
-            return Ok(Response::new(FetchUserConversationsResponse {
-                success: false,
-                error_message: "project_id and user_id are required".to_string(),
-                conversations: Vec::new(),
-            }));
+        if !within_id_bound(&tenant_id.project_id) || !within_id_bound(&tenant_id.user_id) {
+            return Err(Status::invalid_argument(
+                "project_id and user_id are required",
+            ));
         }
 
-        match fetch_user_conversations(&self.session, &tenant_id.project_id, &tenant_id.user_id)
-            .await
-        {
-            Ok(conversations_data) => {
-                let conversations: Vec<UserConversation> = conversations_data
-                    .into_iter()
-                    .map(|(conversation_id, last_message)| UserConversation {
-                        conversation_id,
-                        last_message: last_message.0,
-                    })
-                    .collect();
+        let conversations_data =
+            fetch_user_conversations(&self.session, &tenant_id.project_id, &tenant_id.user_id)
+                .await
+                .map_err(|e| backend_status("fetch_user_conversations failed", &*e))?;
 
-                let response = FetchUserConversationsResponse {
-                    success: true,
-                    error_message: String::new(),
-                    conversations,
-                };
-                Ok(Response::new(response))
-            }
-            Err(e) => {
-                // ... error handling
-                let response = FetchUserConversationsResponse {
-                    success: false,
-                    error_message: internal_error("fetch_user_conversations failed", &e),
-                    conversations: Vec::new(),
-                };
-                Ok(Response::new(response))
-            }
-        }
+        let conversations: Vec<UserConversation> = conversations_data
+            .into_iter()
+            .map(|(conversation_id, last_message)| UserConversation {
+                conversation_id,
+                last_message: last_message.0,
+            })
+            .collect();
+
+        Ok(Response::new(FetchUserConversationsResponse {
+            success: true,
+            error_message: String::new(),
+            conversations,
+        }))
     }
 
     async fn fetch_conversation_history(
@@ -480,55 +613,51 @@ impl ChatService for ChatServiceImpl {
             }));
         }
 
-        if let Err(reason) = authorize_conversation(
+        if !within_id_bound(&req.project_id) || !within_id_bound(&req.conversation_id) {
+            return Err(Status::invalid_argument(
+                "project_id and conversation_id are required",
+            ));
+        }
+
+        authorize_conversation(
             &self.session,
             &req.project_id,
             &req.conversation_id,
             &req.caller_user_id,
         )
-        .await
-        {
-            return Ok(Response::new(FetchConversationHistoryResponse {
-                success: false,
-                error_message: reason,
-                messages: Vec::new(),
-            }));
-        }
+        .await?;
 
-        match fetch_conversation_history(&self.session, &req.project_id, &req.conversation_id).await
-        {
-            Ok(messages_data) => {
-                let messages: Vec<ConversationMessage> = messages_data
-                    .into_iter()
-                    .map(
-                        |(message_id, message_text, sender_id, recipient_id, created_at)| {
-                            ConversationMessage {
-                                message_id: message_id.to_string(),
-                                message_text,
-                                sender_id,
-                                recipient_id,
-                                created_at: created_at.0,
-                            }
-                        },
-                    )
-                    .collect();
+        let messages_data =
+            fetch_conversation_history(&self.session, &req.project_id, &req.conversation_id)
+                .await
+                .map_err(|e| backend_status("fetch_conversation_history failed", &*e))?;
 
-                let response = FetchConversationHistoryResponse {
-                    success: true,
-                    error_message: String::new(),
-                    messages,
-                };
-                Ok(Response::new(response))
-            }
-            Err(e) => {
-                let response = FetchConversationHistoryResponse {
-                    success: false,
-                    error_message: internal_error("fetch_conversation_history failed", &e),
-                    messages: Vec::new(),
-                };
-                Ok(Response::new(response))
-            }
-        }
+        let messages: Vec<ConversationMessage> = messages_data
+            .into_iter()
+            .map(
+                |(
+                    message_id,
+                    message_text,
+                    sender_id,
+                    recipient_id,
+                    created_at,
+                    client_message_id,
+                )| ConversationMessage {
+                    message_id: message_id.to_string(),
+                    message_text,
+                    sender_id,
+                    recipient_id,
+                    created_at: created_at.0,
+                    client_message_id: proto_client_message_id(client_message_id),
+                },
+            )
+            .collect();
+
+        Ok(Response::new(FetchConversationHistoryResponse {
+            success: true,
+            error_message: String::new(),
+            messages,
+        }))
     }
 
     async fn get_paginated_messages(
@@ -540,94 +669,57 @@ impl ChatService for ChatServiceImpl {
         let cursor = if req.cursor_message_id.trim().is_empty() {
             None
         } else {
-            match Uuid::parse_str(&req.cursor_message_id) {
-                Ok(uuid) => Some(uuid),
-                Err(_) => {
-                    return Ok(Response::new(GetPaginatedMessagesResponse {
-                        success: false,
-                        error_message: "Invalid cursor_message_id".to_string(),
-                        messages: Vec::new(),
-                        next_cursor: String::new(),
-                        read_state: Vec::new(),
-                    }));
-                }
+            let cursor = Uuid::parse_str(&req.cursor_message_id)
+                .map_err(|_| Status::invalid_argument("cursor_message_id must be a UUID"))?;
+            if !is_timeuuid(cursor) {
+                return Err(Status::invalid_argument(
+                    "cursor_message_id must be an RFC 4122 v1 (time) UUID",
+                ));
             }
+            Some(cursor)
         };
 
-        if req.project_id.is_empty() || req.conversation_id.is_empty() {
-            return Ok(Response::new(GetPaginatedMessagesResponse {
-                success: false,
-                error_message: "project_id and conversation_id are required".to_string(),
-                messages: Vec::new(),
-                next_cursor: String::new(),
-                read_state: Vec::new(),
-            }));
+        if !within_id_bound(&req.project_id) || !within_id_bound(&req.conversation_id) {
+            return Err(Status::invalid_argument(
+                "project_id and conversation_id are required",
+            ));
         }
 
-        if let Err(reason) = authorize_conversation(
+        authorize_conversation(
             &self.session,
             &req.project_id,
             &req.conversation_id,
             &req.caller_user_id,
         )
-        .await
-        {
-            return Ok(Response::new(GetPaginatedMessagesResponse {
-                success: false,
-                error_message: reason,
-                messages: Vec::new(),
-                next_cursor: String::new(),
-                read_state: Vec::new(),
-            }));
-        }
+        .await?;
 
         let read_state =
             read_state_or_empty(&self.session, &req.project_id, &req.conversation_id).await;
 
-        match fetch_paginated_messages(&self.session, &req.project_id, &req.conversation_id, cursor)
-            .await
-        {
-            Ok(messages_data) => {
-                // Get next cursor from last message
-                let next_cursor = messages_data
-                    .last()
-                    .map(|m| m.message_id.to_string())
-                    .unwrap_or_default();
+        let messages_data =
+            fetch_paginated_messages(&self.session, &req.project_id, &req.conversation_id, cursor)
+                .await
+                .map_err(|e| backend_status("get_paginated_messages failed", &*e))?;
 
-                // Map DB result to Proto message
-                let messages: Vec<crate::chat_service::DirectMessage> = messages_data
-                    .into_iter()
-                    .map(|m| crate::chat_service::DirectMessage {
-                        conversation_id: m.conversation_id,
-                        message_id: m.message_id.to_string(),
-                        sender_id: m.sender_id,
-                        recipient_id: m.recipient_id,
-                        message_text: m.message_text,
-                        created_at: m.created_at.0,
-                    })
-                    .collect();
+        // Get next cursor from last message
+        let next_cursor = messages_data
+            .last()
+            .map(|m| m.message_id.to_string())
+            .unwrap_or_default();
 
-                let response = GetPaginatedMessagesResponse {
-                    success: true,
-                    error_message: String::new(),
-                    messages,
-                    next_cursor,
-                    read_state,
-                };
+        // Map DB result to Proto message
+        let messages: Vec<crate::chat_service::DirectMessage> = messages_data
+            .into_iter()
+            .map(direct_message_to_proto)
+            .collect();
 
-                Ok(Response::new(response))
-            }
-            Err(e) => {
-                let response = GetPaginatedMessagesResponse {
-                    success: false,
-                    error_message: internal_error("get_paginated_messages failed", &e),
-                    messages: Vec::new(),
-                    next_cursor: String::new(),
-                    read_state: Vec::new(),
-                };
-                Ok(Response::new(response))
-            }
-        }
+        Ok(Response::new(GetPaginatedMessagesResponse {
+            success: true,
+            error_message: String::new(),
+            messages,
+            next_cursor,
+            read_state,
+        }))
     }
 
     async fn write_room_message(
@@ -641,29 +733,39 @@ impl ChatService for ChatServiceImpl {
             || !within_id_bound(&req.room_id)
             || !within_id_bound(&req.sender_id)
         {
-            return Ok(Response::new(WriteRoomMessageResponse {
-                success: false,
-                error_message: "project_id and room_id are required".to_string(),
-            }));
+            return Err(Status::invalid_argument(
+                "project_id, room_id and sender_id are required",
+            ));
         }
 
         if !within_content_bound(&req.content) {
-            return Ok(Response::new(WriteRoomMessageResponse {
-                success: false,
-                error_message: "message is too long".to_string(),
-            }));
+            return Err(Status::invalid_argument("message is too long"));
         }
 
         // 2. Parse UUID
-        let message_id = match Uuid::parse_str(&req.message_id) {
-            Ok(uuid) => uuid,
-            Err(_) => {
-                return Ok(Response::new(WriteRoomMessageResponse {
-                    success: false,
-                    error_message: "Invalid message_id UUID".to_string(),
-                }));
-            }
-        };
+        let message_id = Uuid::parse_str(&req.message_id)
+            .map_err(|_| Status::invalid_argument("message_id must be a UUID"))?;
+        if !is_timeuuid(message_id) {
+            return Err(Status::invalid_argument(
+                "message_id must be an RFC 4122 v1 (time) UUID",
+            ));
+        }
+
+        ensure_event_time_within_bounds(message_id)?;
+
+        let client_message_id = enforce_claimed_identity(
+            &self.session,
+            &self.queries,
+            &req.project_id,
+            &req.sender_id,
+            KIND_ROOM,
+            &req.room_id,
+            &req.client_message_id,
+            message_id,
+            req.timestamp,
+            &req.content,
+        )
+        .await?;
 
         // 3. Construct DB Struct
         let message = DbRoomMessageEx {
@@ -673,19 +775,18 @@ impl ChatService for ChatServiceImpl {
             sender_id: req.sender_id,
             content: req.content,
             created_at: CqlTimestamp(req.timestamp),
+            client_message_id: Some(client_message_id),
         };
 
         // 4. Execute Batch
-        match write_room_message(&self.session, message).await {
-            Ok(_) => Ok(Response::new(WriteRoomMessageResponse {
-                success: true,
-                error_message: String::new(),
-            })),
-            Err(e) => Ok(Response::new(WriteRoomMessageResponse {
-                success: false,
-                error_message: internal_error("write_room_message failed", &e),
-            })),
-        }
+        write_room_message(&self.session, message)
+            .await
+            .map_err(|e| backend_status("write_room_message failed", &*e))?;
+
+        Ok(Response::new(WriteRoomMessageResponse {
+            success: true,
+            error_message: String::new(),
+        }))
     }
 
     async fn get_paginated_room_messages(
@@ -697,67 +798,43 @@ impl ChatService for ChatServiceImpl {
         let cursor = if req.cursor_message_id.trim().is_empty() {
             None
         } else {
-            match Uuid::parse_str(&req.cursor_message_id) {
-                Ok(uuid) => Some(uuid),
-                Err(_) => {
-                    return Ok(Response::new(GetPaginatedRoomMessagesResponse {
-                        success: false,
-                        error_message: "Invalid cursor_message_id".to_string(),
-                        messages: Vec::new(),
-                        next_cursor: String::new(),
-                    }));
-                }
+            let cursor = Uuid::parse_str(&req.cursor_message_id)
+                .map_err(|_| Status::invalid_argument("cursor_message_id must be a UUID"))?;
+            if !is_timeuuid(cursor) {
+                return Err(Status::invalid_argument(
+                    "cursor_message_id must be an RFC 4122 v1 (time) UUID",
+                ));
             }
+            Some(cursor)
         };
 
-        if req.project_id.is_empty() || req.room_id.is_empty() {
-            return Ok(Response::new(GetPaginatedRoomMessagesResponse {
-                success: false,
-                error_message: "project_id and room_id are required".to_string(),
-                messages: Vec::new(),
-                next_cursor: String::new(),
-            }));
+        if !within_id_bound(&req.project_id) || !within_id_bound(&req.room_id) {
+            return Err(Status::invalid_argument(
+                "project_id and room_id are required",
+            ));
         }
 
-        match fetch_paginated_room_messages(&self.session, &req.project_id, &req.room_id, cursor)
-            .await
-        {
-            Ok(messages_data) => {
-                let next_cursor = messages_data
-                    .last()
-                    .map(|m| m.message_id.to_string())
-                    .unwrap_or_default();
+        let messages_data =
+            fetch_paginated_room_messages(&self.session, &req.project_id, &req.room_id, cursor)
+                .await
+                .map_err(|e| backend_status("get_paginated_room_messages failed", &*e))?;
 
-                let messages: Vec<RoomMessage> = messages_data
-                    .into_iter()
-                    .map(|m| RoomMessage {
-                        room_id: m.room_id,
-                        message_id: m.message_id.to_string(),
-                        sender_id: m.sender_id,
-                        content: m.content,
-                        created_at: m.created_at.0,
-                    })
-                    .collect();
+        let next_cursor = messages_data
+            .last()
+            .map(|m| m.message_id.to_string())
+            .unwrap_or_default();
 
-                let response = GetPaginatedRoomMessagesResponse {
-                    success: true,
-                    error_message: String::new(),
-                    messages,
-                    next_cursor,
-                };
+        let messages: Vec<RoomMessage> = messages_data
+            .into_iter()
+            .map(room_message_to_proto)
+            .collect();
 
-                Ok(Response::new(response))
-            }
-            Err(e) => {
-                let response = GetPaginatedRoomMessagesResponse {
-                    success: false,
-                    error_message: internal_error("get_paginated_room_messages failed", &e),
-                    messages: Vec::new(),
-                    next_cursor: String::new(),
-                };
-                Ok(Response::new(response))
-            }
-        }
+        Ok(Response::new(GetPaginatedRoomMessagesResponse {
+            success: true,
+            error_message: String::new(),
+            messages,
+            next_cursor,
+        }))
     }
 
     async fn sync_messages(
@@ -767,43 +844,28 @@ impl ChatService for ChatServiceImpl {
         let req = request.into_inner();
 
         // 1. Parse UUID
-        let last_message_id = match Uuid::parse_str(&req.last_message_id) {
-            Ok(uuid) => uuid,
-            Err(_) => {
-                return Ok(Response::new(SyncMessagesResponse {
-                    success: false,
-                    error_message: "Invalid last_message_id".to_string(),
-                    messages: Vec::new(),
-                    read_state: Vec::new(),
-                }));
-            }
-        };
-
-        // 2. Validate Inputs
-        if req.project_id.is_empty() || req.conversation_id.is_empty() {
-            return Ok(Response::new(SyncMessagesResponse {
-                success: false,
-                error_message: "project_id and conversation_id are required".to_string(),
-                messages: Vec::new(),
-                read_state: Vec::new(),
-            }));
+        let last_message_id = Uuid::parse_str(&req.last_message_id)
+            .map_err(|_| Status::invalid_argument("last_message_id must be a UUID"))?;
+        if !is_timeuuid(last_message_id) {
+            return Err(Status::invalid_argument(
+                "last_message_id must be an RFC 4122 v1 (time) UUID",
+            ));
         }
 
-        if let Err(reason) = authorize_conversation(
+        // 2. Validate Inputs
+        if !within_id_bound(&req.project_id) || !within_id_bound(&req.conversation_id) {
+            return Err(Status::invalid_argument(
+                "project_id and conversation_id are required",
+            ));
+        }
+
+        authorize_conversation(
             &self.session,
             &req.project_id,
             &req.conversation_id,
             &req.caller_user_id,
         )
-        .await
-        {
-            return Ok(Response::new(SyncMessagesResponse {
-                success: false,
-                error_message: reason,
-                messages: Vec::new(),
-                read_state: Vec::new(),
-            }));
-        }
+        .await?;
 
         // Read state is fetched for both participants, including when there
         // are no new messages: that is how a sender restores seen ticks after
@@ -811,8 +873,9 @@ impl ChatService for ChatServiceImpl {
         let read_state =
             read_state_or_empty(&self.session, &req.project_id, &req.conversation_id).await;
 
-        // 3. Fetch Messages
-        match fetch_messages_after(
+        // 3. Fetch Messages. One bounded page: the caller pages again while
+        //    `has_more` is true rather than silently losing the truncation.
+        let page = fetch_messages_after(
             &self.session,
             Arc::clone(&self.queries),
             &req.project_id, // Pass project_id
@@ -820,38 +883,21 @@ impl ChatService for ChatServiceImpl {
             last_message_id,
         )
         .await
-        {
-            Ok(messages_data) => {
-                let messages: Vec<crate::chat_service::DirectMessage> = messages_data
-                    .into_iter()
-                    .map(|m| crate::chat_service::DirectMessage {
-                        conversation_id: m.conversation_id,
-                        message_id: m.message_id.to_string(),
-                        sender_id: m.sender_id,
-                        recipient_id: m.recipient_id,
-                        message_text: m.message_text,
-                        created_at: m.created_at.0,
-                    })
-                    .collect();
+        .map_err(|e| backend_status("sync_messages failed", &*e))?;
 
-                let response = SyncMessagesResponse {
-                    success: true,
-                    error_message: String::new(),
-                    messages,
-                    read_state,
-                };
-                Ok(Response::new(response))
-            }
-            Err(e) => {
-                let response = SyncMessagesResponse {
-                    success: false,
-                    error_message: internal_error("sync_messages failed", &e),
-                    messages: Vec::new(),
-                    read_state: Vec::new(),
-                };
-                Ok(Response::new(response))
-            }
-        }
+        let messages: Vec<crate::chat_service::DirectMessage> = page
+            .messages
+            .into_iter()
+            .map(direct_message_to_proto)
+            .collect();
+
+        Ok(Response::new(SyncMessagesResponse {
+            success: true,
+            error_message: String::new(),
+            messages,
+            read_state,
+            has_more: page.has_more,
+        }))
     }
 
     async fn validate_read_receipt(
@@ -1022,11 +1068,148 @@ impl ChatService for ChatServiceImpl {
             }
         }
     }
+
+    async fn claim_message_identity(
+        &self,
+        request: Request<ClaimMessageIdentityRequest>,
+    ) -> Result<Response<ClaimMessageIdentityResponse>, Status> {
+        let req = request.into_inner();
+
+        if !within_id_bound(&req.project_id)
+            || !within_id_bound(&req.sender_id)
+            || !within_id_bound(&req.destination_id)
+        {
+            return Err(Status::invalid_argument(
+                "project_id, sender_id and destination_id are required",
+            ));
+        }
+
+        if !within_content_bound(&req.content) {
+            return Err(Status::invalid_argument("content is too long"));
+        }
+
+        let kind = match MessageKind::try_from(req.kind) {
+            Ok(MessageKind::Direct) => KIND_DIRECT,
+            Ok(MessageKind::Room) => KIND_ROOM,
+            Ok(MessageKind::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("kind must be DIRECT or ROOM"));
+            }
+        };
+
+        // A direct message to yourself has no conversation and would mint an
+        // identity no write can ever resolve. Reject it before the LWT so no
+        // orphan claim row is created.
+        if kind == KIND_DIRECT && req.sender_id == req.destination_id {
+            return Err(Status::invalid_argument(
+                "sender_id and destination_id must differ for a direct message",
+            ));
+        }
+
+        // A client id may be any UUID version: it is not a server id and is
+        // never used for ordering. Whitespace, malformed and nil ids carry no
+        // identity and are rejected before any database access.
+        let client_message_id = parse_client_message_id(&req.client_message_id)?;
+
+        let scope = ClaimScope {
+            project_id: &req.project_id,
+            sender_id: &req.sender_id,
+            kind,
+            destination_id: &req.destination_id,
+            client_message_id,
+        };
+
+        match claim_message_identity(&self.session, &self.queries, &scope, &req.content).await {
+            Ok(outcome) => {
+                let (identity, created) = match outcome {
+                    ClaimOutcome::Created(identity) => (identity, true),
+                    ClaimOutcome::Existing(identity) => (identity, false),
+                };
+
+                Ok(Response::new(ClaimMessageIdentityResponse {
+                    message_id: identity.message_id.to_string(),
+                    timestamp: identity.created_at.0,
+                    created,
+                }))
+            }
+            // The scope is taken with different content: permanent conflict,
+            // the client must not retry this id with this payload.
+            Err(ClaimError::Conflict) => Err(Status::already_exists(
+                "message identity is already claimed with different content",
+            )),
+            // The write is applied but not readable yet; a retry converges on
+            // the same identity instead of minting a second one.
+            Err(ClaimError::NotVisible) => {
+                Err(Status::unavailable("message identity is not readable yet"))
+            }
+            Err(ClaimError::Backend(error)) => {
+                Err(backend_status("claim message identity failed", &*error))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored_dm(client_message_id: Option<Uuid>) -> DbMessage {
+        DbMessage {
+            conversation_id: "conversation".to_string(),
+            message_id: Uuid::now_v1(&[1, 2, 3, 4, 5, 6]),
+            sender_id: "alice".to_string(),
+            recipient_id: "bob".to_string(),
+            message_text: "hello".to_string(),
+            created_at: CqlTimestamp(1_700_000_000_000),
+            client_message_id,
+        }
+    }
+
+    fn stored_room_message(client_message_id: Option<Uuid>) -> DbRoomMessage {
+        DbRoomMessage {
+            room_id: "room-1".to_string(),
+            message_id: Uuid::now_v1(&[1, 2, 3, 4, 5, 6]),
+            sender_id: "alice".to_string(),
+            content: "hello room".to_string(),
+            created_at: CqlTimestamp(1_700_000_000_000),
+            client_message_id,
+        }
+    }
+
+    #[test]
+    fn direct_message_mapping_carries_the_stored_client_id() {
+        let client_message_id = Uuid::new_v4();
+        let proto = direct_message_to_proto(stored_dm(Some(client_message_id)));
+
+        assert_eq!(proto.client_message_id, client_message_id.to_string());
+        assert_eq!(proto.conversation_id, "conversation");
+        assert_eq!(proto.sender_id, "alice");
+        assert_eq!(proto.created_at, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn room_message_mapping_carries_the_stored_client_id() {
+        let client_message_id = Uuid::new_v4();
+        let proto = room_message_to_proto(stored_room_message(Some(client_message_id)));
+
+        assert_eq!(proto.client_message_id, client_message_id.to_string());
+        assert_eq!(proto.room_id, "room-1");
+        assert_eq!(proto.content, "hello room");
+    }
+
+    #[test]
+    fn legacy_rows_map_to_an_absent_client_id() {
+        // Rows written before the column existed are NULL, not an empty uuid.
+        // Proto3 has no presence for `string`, so absence is `""` — a value the
+        // write path rejects, so it cannot be mistaken for a real key.
+        assert_eq!(
+            direct_message_to_proto(stored_dm(None)).client_message_id,
+            ""
+        );
+        assert_eq!(
+            room_message_to_proto(stored_room_message(None)).client_message_id,
+            ""
+        );
+    }
 
     #[test]
     fn only_participants_may_resolve_a_conversation() {
@@ -1108,5 +1291,31 @@ mod tests {
             parse_receipt_input("proj", "conv", "bob", &Uuid::new_v4().to_string()),
             Err(ReceiptRejection::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn client_message_id_validation_rejects_bad_keys_before_any_lookup() {
+        for bad in ["", "   ", "\n\t", "not-a-uuid", "{}"] {
+            let error = parse_client_message_id(bad).expect_err(bad);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "client id {bad:?} must be rejected"
+            );
+        }
+
+        let nil = Uuid::nil().to_string();
+        assert_eq!(
+            parse_client_message_id(&nil).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let valid = Uuid::new_v4();
+        assert_eq!(parse_client_message_id(&valid.to_string()).unwrap(), valid);
+        // Surrounding whitespace is tolerated: the key is the UUID.
+        assert_eq!(
+            parse_client_message_id(&format!("  {valid}  ")).unwrap(),
+            valid
+        );
     }
 }

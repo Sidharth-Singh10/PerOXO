@@ -5,7 +5,9 @@ use scylla::{
     statement::batch::{Batch, BatchType},
     value::{CqlTimestamp, CqlTimeuuid},
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use uuid::{Variant, Version};
 
 use crate::{
     Queries,
@@ -20,6 +22,10 @@ pub struct DirectMessage {
     pub recipient_id: String,
     pub message_text: String,
     pub created_at: CqlTimestamp,
+    /// The request's claim key, stored on the row so a client can reconcile a
+    /// locally pending send with the message it became. `None` is only for
+    /// legacy writers; the claimed path always has one.
+    pub client_message_id: Option<Uuid>,
 }
 
 pub async fn fetch_user_conversations(
@@ -30,16 +36,32 @@ pub async fn fetch_user_conversations(
     // Bounded: a user with thousands of conversations must not force the
     // whole list into memory. Keyset pagination (conversation_id > cursor)
     // can be added to the RPC later if needed.
-    let query = "SELECT conversation_id, last_message FROM affinity.user_conversations WHERE project_id = ? AND user_id = ? LIMIT 50";
+    //
+    // `last_message` is frozen: this version no longer writes it (see
+    // `write_direct_message`), because it was stored with coordinator-assigned
+    // write timestamps and one straggling replay could move it backwards with
+    // no way to notice afterwards. `last_message_id` is the authoritative,
+    // event-timestamped cell; the effective value is the later of the two.
+    let query = "SELECT conversation_id, last_message, last_message_id \
+                 FROM affinity.user_conversations \
+                 WHERE project_id = ? AND user_id = ? LIMIT 50";
 
     let result = session.query_unpaged(query, (project_id, user_id)).await?;
 
     let rows_result = result.into_rows_result()?;
-    let typed_rows = rows_result.rows::<(String, CqlTimestamp)>()?;
+    // `timeuuid` must be read as `CqlTimeuuid`: the driver's `Uuid` impl is a
+    // strict type match and rejects a `timeuuid` column.
+    let typed_rows = rows_result.rows::<(String, Option<CqlTimestamp>, Option<CqlTimeuuid>)>()?;
 
     let mut conversations = Vec::new();
     for row_result in typed_rows {
-        conversations.push(row_result?);
+        let (conversation_id, last_message, last_message_id) = row_result?;
+        let last_message_id = last_message_id.map(Uuid::from);
+
+        conversations.push((
+            conversation_id,
+            CqlTimestamp(effective_last_message(last_message, last_message_id)),
+        ));
     }
 
     Ok(conversations)
@@ -49,11 +71,14 @@ pub async fn fetch_conversation_history(
     session: &Session,
     project_id: &str,
     conversation_id: &str,
-) -> Result<Vec<(Uuid, String, String, String, CqlTimestamp)>, Box<dyn std::error::Error>> {
+) -> Result<
+    Vec<(Uuid, String, String, String, CqlTimestamp, Option<Uuid>)>,
+    Box<dyn std::error::Error>,
+> {
     // Bounded: an unbounded conversation must not be materialized in memory.
     // Cap at 100 rows; clients should use the paginated RPC for more.
     let query = r#"
-        SELECT message_id, message_text, sender_id, recipient_id, created_at 
+        SELECT message_id, message_text, sender_id, recipient_id, created_at, client_message_id
         FROM direct_messages 
         WHERE project_id = ? AND conversation_id = ?
         LIMIT 100
@@ -65,11 +90,30 @@ pub async fn fetch_conversation_history(
 
     let rows_result = result.into_rows_result()?;
 
-    let typed_rows = rows_result.rows::<(Uuid, String, String, String, CqlTimestamp)>()?;
+    // `timeuuid` must be deserialized as `CqlTimeuuid`: the driver's `Uuid`
+    // impl is a strict type match and rejects a `timeuuid` column. The
+    // nullable `client_message_id` is a plain `uuid`, which `Uuid` decodes.
+    let typed_rows = rows_result.rows::<(
+        CqlTimeuuid,
+        String,
+        String,
+        String,
+        CqlTimestamp,
+        Option<Uuid>,
+    )>()?;
 
     let mut messages = Vec::new();
     for row_result in typed_rows {
-        messages.push(row_result?);
+        let (message_id, message_text, sender_id, recipient_id, created_at, client_message_id) =
+            row_result?;
+        messages.push((
+            Uuid::from(message_id),
+            message_text,
+            sender_id,
+            recipient_id,
+            created_at,
+            client_message_id,
+        ));
     }
 
     Ok(messages)
@@ -84,7 +128,8 @@ pub async fn fetch_paginated_messages(
     // Query 1: Initial fetch (no cursor)
     // Filter by project_id AND conversation_id
     let query_without_cursor = r#"
-        SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at 
+        SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at,
+               client_message_id
         FROM direct_messages 
         WHERE project_id = ? AND conversation_id = ? 
         ORDER BY message_id DESC 
@@ -94,7 +139,8 @@ pub async fn fetch_paginated_messages(
     // Query 2: Pagination fetch (with cursor)
     // Filter by project_id AND conversation_id AND message_id < cursor
     let query_with_cursor = r#"
-        SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at 
+        SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at,
+               client_message_id
         FROM direct_messages 
         WHERE project_id = ? AND conversation_id = ? AND message_id < ? 
         ORDER BY message_id DESC 
@@ -104,7 +150,10 @@ pub async fn fetch_paginated_messages(
     let result = match cursor {
         Some(message_id) => {
             session
-                .query_unpaged(query_with_cursor, (project_id, conversation_id, message_id))
+                .query_unpaged(
+                    query_with_cursor,
+                    (project_id, conversation_id, CqlTimeuuid::from(message_id)),
+                )
                 .await?
         }
         None => {
@@ -116,18 +165,28 @@ pub async fn fetch_paginated_messages(
 
     let rows_result = result.into_rows_result()?;
 
-    let typed_rows = rows_result.rows::<(String, Uuid, String, String, String, CqlTimestamp)>()?;
+    let typed_rows = rows_result.rows::<(
+        String,
+        CqlTimeuuid,
+        String,
+        String,
+        String,
+        CqlTimestamp,
+        Option<Uuid>,
+    )>()?;
 
     let mut messages = Vec::new();
     for row_result in typed_rows {
-        let (conv_id, msg_id, sender_id, recipient_id, msg_text, created_at) = row_result?;
+        let (conv_id, msg_id, sender_id, recipient_id, msg_text, created_at, client_message_id) =
+            row_result?;
         messages.push(DbMessage {
             conversation_id: conv_id,
-            message_id: msg_id,
+            message_id: Uuid::from(msg_id),
             sender_id,
             recipient_id,
             message_text: msg_text,
             created_at,
+            client_message_id,
         });
     }
 
@@ -143,7 +202,7 @@ pub async fn fetch_paginated_room_messages(
     // Query 1: Initial fetch (no cursor)
     // Filter by project_id AND room_id
     let query_without_cursor = r#"
-        SELECT room_id, message_id, sender_id, content, created_at 
+        SELECT room_id, message_id, sender_id, content, created_at, client_message_id
         FROM room_messages 
         WHERE project_id = ? AND room_id = ? 
         ORDER BY message_id DESC 
@@ -151,8 +210,9 @@ pub async fn fetch_paginated_room_messages(
     "#;
 
     // Query 2: Pagination fetch (with cursor)
+    // Filter by project_id AND room_id AND message_id < cursor
     let query_with_cursor = r#"
-        SELECT room_id, message_id, sender_id, content, created_at 
+        SELECT room_id, message_id, sender_id, content, created_at, client_message_id
         FROM room_messages 
         WHERE project_id = ? AND room_id = ? AND message_id < ? 
         ORDER BY message_id DESC 
@@ -162,7 +222,10 @@ pub async fn fetch_paginated_room_messages(
     let result = match cursor {
         Some(message_id) => {
             session
-                .query_unpaged(query_with_cursor, (project_id, room_id, message_id))
+                .query_unpaged(
+                    query_with_cursor,
+                    (project_id, room_id, CqlTimeuuid::from(message_id)),
+                )
                 .await?
         }
         None => {
@@ -174,21 +237,69 @@ pub async fn fetch_paginated_room_messages(
 
     let rows_result = result.into_rows_result()?;
 
-    let typed_rows = rows_result.rows::<(String, Uuid, String, String, CqlTimestamp)>()?;
+    let typed_rows = rows_result.rows::<(
+        String,
+        CqlTimeuuid,
+        String,
+        String,
+        CqlTimestamp,
+        Option<Uuid>,
+    )>()?;
 
     let mut messages = Vec::new();
     for row_result in typed_rows {
-        let (rm_id, msg_id, sender_id, content, created_at) = row_result?;
+        let (rm_id, msg_id, sender_id, content, created_at, client_message_id) = row_result?;
         messages.push(DbRoomMessage {
             room_id: rm_id,
-            message_id: msg_id,
+            message_id: Uuid::from(msg_id),
             sender_id,
             content,
             created_at,
+            client_message_id,
         });
     }
 
     Ok(messages)
+}
+
+/// Highest number of rows one sync page returns.
+///
+/// `fetch_messages_after` asks the database for `SYNC_PAGE_LIMIT + 1` rows and
+/// reports `has_more` when the extra row exists, so the page size a client sees
+/// is unchanged while the truncation stops being silent.
+pub const SYNC_PAGE_LIMIT: usize = 200;
+
+/// One sync page: the rows above the cursor, plus whether the database had
+/// more rows than the page could hold.
+///
+/// `has_more` answers "was the LIMIT hit", not "which rows exist". It is the
+/// only way a client can tell a complete catch-up from a truncated one; see
+/// docs/RELIABILITY_FOUNDATIONS.md §9.
+pub struct SyncPage {
+    pub messages: Vec<DbMessage>,
+    pub has_more: bool,
+}
+
+/// Splits the raw rows returned by the sync query into a page plus a truncation
+/// flag.
+///
+/// The query asks for [`SYNC_PAGE_LIMIT`] + 1 rows. Seeing the extra row means
+/// at least one more row exists above the cursor, so the page is truncated back
+/// to [`SYNC_PAGE_LIMIT`] and `has_more` is set. The visible page size is
+/// therefore unchanged from the pre-`has_more` behaviour, and no row is
+/// returned twice or dropped inside the page.
+///
+/// Pure, so the boundary (exactly full vs. one beyond) is unit-testable without
+/// a database.
+pub fn split_sync_page(mut rows: Vec<DbMessage>) -> SyncPage {
+    let has_more = rows.len() > SYNC_PAGE_LIMIT;
+    if has_more {
+        rows.truncate(SYNC_PAGE_LIMIT);
+    }
+    SyncPage {
+        messages: rows,
+        has_more,
+    }
 }
 
 pub async fn fetch_messages_after(
@@ -197,61 +308,102 @@ pub async fn fetch_messages_after(
     project_id: &str,
     conversation_id: &str,
     after_message_id: Uuid,
-) -> Result<Vec<DbMessage>, Box<dyn std::error::Error>> {
+) -> Result<SyncPage, Box<dyn std::error::Error>> {
     // OPTIMIZED: We skip the timestamp lookup.
     // We directly query 'message_id > ?' because TimeUUIDs are naturally sortable.
 
     let res = session
         .execute_unpaged(
             &queries.q_fetch_after_message_id, // Renamed for clarity
-            (project_id, conversation_id, after_message_id),
+            (
+                project_id,
+                conversation_id,
+                CqlTimeuuid::from(after_message_id),
+            ),
         )
         .await?;
 
     let rows_result = res.into_rows_result()?;
-    let typed_rows = rows_result.rows::<(String, Uuid, String, String, String, CqlTimestamp)>()?;
+    let typed_rows = rows_result.rows::<(
+        String,
+        CqlTimeuuid,
+        String,
+        String,
+        String,
+        CqlTimestamp,
+        Option<Uuid>,
+    )>()?;
 
     let mut messages = Vec::new();
     for row_result in typed_rows {
-        let (conv_id, msg_id, sender_id, recipient_id, msg_text, created_at) = row_result?;
+        let (conv_id, msg_id, sender_id, recipient_id, msg_text, created_at, client_message_id) =
+            row_result?;
         messages.push(DbMessage {
             conversation_id: conv_id,
-            message_id: msg_id,
+            message_id: Uuid::from(msg_id),
             sender_id,
             recipient_id,
             message_text: msg_text,
             created_at,
+            client_message_id,
         });
     }
-    Ok(messages)
+
+    Ok(split_sync_page(messages))
 }
 
 pub async fn write_direct_message(
     session: &Session,
     message: DirectMessage,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Every metadata update is timestamped from the message's own timeuuid, so
+    // last-write-wins rejects a replay of an older event and treats a replay of
+    // the same event as a no-op. A non-v1 id has no embedded time and therefore
+    // cannot order a conversation.
+    let write_timestamp = message_write_timestamp(message.message_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "message_id must be a timeuuid",
+        )
+    })?;
+
     let mut batch = Batch::new(BatchType::Logged);
 
     // 1. Insert into direct_messages
     // PK: ((project_id, conversation_id), message_id)
+    //
+    // `client_message_id` is the request's claim key, stored so a client can
+    // reconcile a pending local send with the row it became. It is nullable:
+    // rows written before the column existed have none.
     batch.append_statement(
         "INSERT INTO affinity.direct_messages \
-        (project_id, conversation_id, message_id, sender_id, recipient_id, message_text, created_at) \
-        VALUES (?, ?, ?, ?, ?, ?, ?)"
+        (project_id, conversation_id, message_id, sender_id, recipient_id, message_text, \
+         created_at, client_message_id) \
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     );
 
-    // 2. Update Sender's conversation list
-    // PK: ((project_id, user_id), conversation_id)
+    // 2. Sender's conversation list.
+    //
+    // Only the new `last_message_id` cell is written. The old `last_message`
+    // column is intentionally left untouched from now on: it carries
+    // coordinator-assigned write timestamps, so writing it here would let a
+    // delayed replay lower it (newer write timestamp, older value) and no
+    // read-side rule could tell that apart from a legitimate value.
+    //
+    // `UPDATE` is an upsert in CQL, so it also creates the row for a
+    // conversation that has no activity row yet. `USING TIMESTAMP` must precede
+    // `SET`.
     batch.append_statement(
-        "INSERT INTO affinity.user_conversations (project_id, user_id, conversation_id, last_message) \
-        VALUES (?, ?, ?, ?)"
+        "UPDATE affinity.user_conversations USING TIMESTAMP ? \
+        SET last_message_id = ? \
+        WHERE project_id = ? AND user_id = ? AND conversation_id = ?",
     );
 
-    // 3. Update Recipient's conversation list
-    // PK: ((project_id, user_id), conversation_id)
+    // 3. Recipient's conversation list (same rules).
     batch.append_statement(
-        "INSERT INTO affinity.user_conversations (project_id, user_id, conversation_id, last_message) \
-        VALUES (?, ?, ?, ?)"
+        "UPDATE affinity.user_conversations USING TIMESTAMP ? \
+        SET last_message_id = ? \
+        WHERE project_id = ? AND user_id = ? AND conversation_id = ?",
     );
 
     // Durability: default to LocalQuorum so a write is acknowledged only
@@ -259,30 +411,35 @@ pub async fn write_direct_message(
     // single-node setups can override with SCYLLA_CONSISTENCY=One.
     batch.set_consistency(crate::utils::write_consistency());
 
+    let message_timeuuid = CqlTimeuuid::from(message.message_id);
+
     let batch_values = (
         // Statement 1: direct_messages
         (
             &message.project_id,
             &message.conversation_id,
-            CqlTimeuuid::from(message.message_id),
+            message_timeuuid,
             &message.sender_id,
             &message.recipient_id,
             &message.message_text,
             message.created_at,
+            message.client_message_id,
         ),
         // Statement 2: user_conversations (Sender)
         (
+            write_timestamp,
+            message_timeuuid,
             &message.project_id,
             &message.sender_id,
             &message.conversation_id,
-            message.created_at,
         ),
         // Statement 3: user_conversations (Recipient)
         (
+            write_timestamp,
+            message_timeuuid,
             &message.project_id,
             &message.recipient_id,
             &message.conversation_id,
-            message.created_at,
         ),
     );
 
@@ -306,15 +463,116 @@ pub struct ReadReceiptTarget {
     pub created_at: CqlTimestamp,
 }
 
+/// True only for an RFC 4122 variant, version 1 (time-based) UUID.
+///
+/// This is intentionally stricter than `Uuid::get_timestamp().is_some()`:
+/// `get_timestamp` also returns a value for v6 and v7, while a CQL `timeuuid`
+/// is v1 by definition. Using it alone would let a v6/v7 id into a `timeuuid`
+/// column and into the ordering maths.
+pub fn is_timeuuid(message_id: Uuid) -> bool {
+    message_id.get_variant() == Variant::RFC4122 && message_id.get_version() == Some(Version::Mac)
+}
+
+/// Unix seconds plus nanoseconds inside the second, without unchecked casts.
+///
+/// A v1 timestamp is a 60-bit count of 100ns intervals, so the seconds value
+/// cannot overflow an i64 in practice; the checked conversions below are a
+/// belt-and-braces guard against a hand-crafted id.
+fn unix_parts(message_id: Uuid) -> Option<(i64, u32)> {
+    let (seconds, nanos) = message_id.get_timestamp()?.to_unix();
+    Some((i64::try_from(seconds).ok()?, nanos))
+}
+
 /// Converts a timeuuid's embedded timestamp into the microsecond write
 /// timestamp Scylla needs for `USING TIMESTAMP`.
 ///
-/// Returns `None` for identifiers that are not time-based (v4 and friends):
-/// those cannot be ordered as conversation cursors.
+/// Returns `None` for identifiers that are not v1: those cannot be ordered as
+/// conversation cursors.
 pub fn message_write_timestamp(message_id: Uuid) -> Option<i64> {
-    let timestamp = message_id.get_timestamp()?;
-    let (seconds, nanos) = timestamp.to_unix();
-    Some(seconds as i64 * 1_000_000 + i64::from(nanos / 1_000))
+    if !is_timeuuid(message_id) {
+        return None;
+    }
+
+    let (seconds, nanos) = unix_parts(message_id)?;
+    seconds
+        .checked_mul(1_000_000)?
+        .checked_add(i64::from(nanos / 1_000))
+}
+
+/// Milliseconds since the Unix epoch encoded in a timeuuid.
+///
+/// Computed straight from the uuid's 100ns timestamp. Going through
+/// [`message_write_timestamp`] and dividing would floor to microseconds first
+/// and could lose the final millisecond on a boundary.
+///
+/// Returns `None` for identifiers that are not v1.
+pub fn ms_from_timeuuid(message_id: Uuid) -> Option<i64> {
+    if !is_timeuuid(message_id) {
+        return None;
+    }
+
+    let (seconds, nanos) = unix_parts(message_id)?;
+    seconds
+        .checked_mul(1_000)?
+        .checked_add(i64::from(nanos / 1_000_000))
+}
+
+/// How far a message event time may lead the server clock.
+///
+/// A client or caller cannot be trusted with an id whose timestamp is far in
+/// the future: writing it would pin the conversation's ordering at a time that
+/// has not happened yet, and every real message would then sort behind it.
+/// Old times are deliberately allowed, because a legitimate retry or replay
+/// carries the original event time.
+pub const MAX_EVENT_SKEW_MILLIS: i64 = 5 * 60 * 1_000;
+
+/// Whether a message id's event time is safe to write at `now_ms`.
+///
+/// Rejects non-v1 ids as well, so a caller cannot bypass the check by
+/// supplying a version without a timestamp.
+pub fn event_time_within_bounds(message_id: Uuid, now_ms: i64) -> bool {
+    match ms_from_timeuuid(message_id) {
+        Some(event_ms) => event_ms <= now_ms.saturating_add(MAX_EVENT_SKEW_MILLIS),
+        None => false,
+    }
+}
+
+/// The conversation's last-message time in milliseconds: the later of the two
+/// independent stores on the row.
+///
+/// `last_message` is the pre-existing column. It is **frozen** from this
+/// version onwards: it was written with coordinator-assigned write timestamps,
+/// so keeping it as a write target would let one straggling replay lower it
+/// (newer write timestamp, older value) in a way no reader could detect.
+///
+/// `last_message_id` is the versioned cell, written with the message's own
+/// timeuuid as the write timestamp, so last-write-wins makes it non-decreasing
+/// over event time. A tie on the same microsecond is harmless: both candidates
+/// then encode the same millisecond, so the visible value is unchanged
+/// whichever id the server's deterministic tie-break keeps.
+///
+/// `max(a frozen constant, a non-decreasing sequence)` is non-decreasing, which
+/// is the entire ordering guarantee the read path needs. Rows written before
+/// this version have no `last_message_id` and keep their stored value.
+///
+/// Historical caveat: if a pre-cutover `last_message` value is itself in the
+/// future (a bad or hostile write under the old scheme), it pins the fallback
+/// until a message's event time passes it. This function does not "repair" it
+/// and must not be read as claiming the newest real message; repair is a
+/// deliberate data fix, not a read-time invention.
+pub fn effective_last_message(
+    last_message: Option<CqlTimestamp>,
+    last_message_id: Option<Uuid>,
+) -> i64 {
+    let frozen = last_message.map(|timestamp| timestamp.0);
+    let from_id = last_message_id.and_then(ms_from_timeuuid);
+
+    match (frozen, from_id) {
+        (Some(frozen), Some(from_id)) => frozen.max(from_id),
+        (Some(frozen), None) => frozen,
+        (None, Some(from_id)) => from_id,
+        (None, None) => 0,
+    }
 }
 
 /// Fetches the message a read receipt points at, scoped to its conversation.
@@ -407,7 +665,7 @@ pub async fn fetch_read_cursors(
     let rows_result = result.into_rows_result()?;
     let rows = rows_result.rows::<(
         String,
-        Option<Uuid>,
+        Option<CqlTimeuuid>,
         Option<CqlTimestamp>,
         Option<CqlTimestamp>,
     )>()?;
@@ -422,7 +680,7 @@ pub async fn fetch_read_cursors(
         {
             cursors.push(ReadCursor {
                 user_id,
-                through_message_id,
+                through_message_id: Uuid::from(through_message_id),
                 through_timestamp,
                 read_at: read_at.unwrap_or(through_timestamp),
             });
@@ -436,36 +694,75 @@ pub async fn write_room_message(
     session: &Session,
     message: DbRoomMessageEx,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // A `timeuuid` column only accepts a v1 id; reject anything else before
+    // the batch is built rather than letting the server reject it opaquely.
+    if !is_timeuuid(message.message_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "message_id must be a timeuuid",
+        )
+        .into());
+    }
+
+    // Same ordering contract as a direct message: the room's activity is
+    // timestamped from the message's own timeuuid, so a delayed or duplicate
+    // room message cannot move `last_activity_id` backwards.
+    let write_timestamp = message_write_timestamp(message.message_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "message_id must be a timeuuid",
+        )
+    })?;
+
     let mut batch = Batch::new(BatchType::Logged);
 
     // 1. Insert into room_messages
     // PK: ((project_id, room_id), message_id)
     batch.append_statement(
         "INSERT INTO affinity.room_messages \
-        (project_id, room_id, message_id, sender_id, content, created_at) \
-        VALUES (?, ?, ?, ?, ?, ?)",
+        (project_id, room_id, message_id, sender_id, content, created_at, client_message_id) \
+        VALUES (?, ?, ?, ?, ?, ?, ?)",
     );
 
-    // 2. Update project_rooms (last_activity)
-    // PK: ((project_id), room_id)
+    // 2. Room activity.
+    //
+    // Only the versioned `last_activity_id` cell is written. The old
+    // `last_activity` column is frozen: it carries coordinator-assigned write
+    // timestamps, so writing it here would let a straggler lower it. There is
+    // no reader today; when a room-list RPC is added it must use
+    // `max(frozen last_activity, millis(last_activity_id))`, exactly like
+    // conversations.
+    //
+    // `UPDATE` is an upsert, so it also creates the metadata row for a room
+    // that has no activity row yet. `USING TIMESTAMP` must precede `SET`.
     batch.append_statement(
-        "UPDATE affinity.project_rooms SET last_activity = ? WHERE project_id = ? AND room_id = ?",
+        "UPDATE affinity.project_rooms USING TIMESTAMP ? \
+        SET last_activity_id = ? \
+        WHERE project_id = ? AND room_id = ?",
     );
 
     batch.set_consistency(crate::utils::write_consistency());
+
+    let message_timeuuid = CqlTimeuuid::from(message.message_id);
 
     let batch_values = (
         // Statement 1: room_messages
         (
             &message.project_id,
             &message.room_id,
-            message.message_id,
+            message_timeuuid,
             &message.sender_id,
             &message.content,
             message.created_at,
+            message.client_message_id,
         ),
         // Statement 2: project_rooms
-        (message.created_at, &message.project_id, &message.room_id),
+        (
+            write_timestamp,
+            message_timeuuid,
+            &message.project_id,
+            &message.room_id,
+        ),
     );
 
     session.batch(&batch, batch_values).await?;
@@ -571,18 +868,12 @@ async fn insert_conversation_members(
     Ok(())
 }
 
-/// Returns true when `user_id` is one of the recorded participants.
-///
-/// Missing membership rows are treated as "not a participant": a conversation
-/// that predates the index must be backfilled
-/// (`BACKFILL_CONVERSATION_MEMBERS=1`) rather than silently readable by anyone
-/// who knows its id.
-pub async fn is_conversation_participant(
+/// Returns the recorded participants for a conversation.
+pub async fn fetch_conversation_members(
     session: &Session,
     project_id: &str,
     conversation_id: &str,
-    user_id: &str,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
     let result = session
         .query_unpaged(
             "SELECT user_id FROM affinity.conversation_members \
@@ -599,6 +890,22 @@ pub async fn is_conversation_participant(
         members.push(row?.0);
     }
 
+    Ok(members)
+}
+
+/// Returns true when `user_id` is one of the recorded participants.
+///
+/// Missing membership rows are treated as "not a participant": a conversation
+/// that predates the index must be backfilled
+/// (`BACKFILL_CONVERSATION_MEMBERS=1`) rather than silently readable by anyone
+/// who knows its id.
+pub async fn is_conversation_participant(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    user_id: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let members = fetch_conversation_members(session, project_id, conversation_id).await?;
     Ok(membership_contains(&members, user_id))
 }
 
@@ -606,6 +913,43 @@ pub async fn is_conversation_participant(
 /// database.
 pub fn membership_contains(members: &[String], user_id: &str) -> bool {
     members.iter().any(|member| member == user_id)
+}
+
+/// Result of looking up a caller against a conversation's member index.
+///
+/// `Unknown` is distinct from `Other`: an empty index means the membership
+/// rows do not exist yet (a first message can be visible before its write has
+/// created them, or a legacy conversation has not been backfilled), whereas a
+/// non-empty index that lacks the caller is a real authorization failure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Membership {
+    Unknown,
+    Participant,
+    Other,
+}
+
+/// Classifies the caller against `conversation_members`.
+pub async fn conversation_membership(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    user_id: &str,
+) -> Result<Membership, Box<dyn std::error::Error + Send + Sync>> {
+    let members = fetch_conversation_members(session, project_id, conversation_id).await?;
+    Ok(classify_membership(&members, user_id))
+}
+
+/// Pure classification, split out so the three-state rule is unit-testable.
+pub fn classify_membership(members: &[String], user_id: &str) -> Membership {
+    if members.is_empty() {
+        return Membership::Unknown;
+    }
+
+    if membership_contains(members, user_id) {
+        Membership::Participant
+    } else {
+        Membership::Other
+    }
 }
 
 /// Derives a conversation id from the (already sorted) user pair instead of
@@ -618,9 +962,281 @@ fn deterministic_conversation_id(project_id: &str, user_id_1: &str, user_id_2: &
     Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
 }
 
+// --- Message identity claims -------------------------------------------------
+
+/// `kind` discriminator stored in `message_identity`.
+pub const KIND_DIRECT: i8 = 1;
+/// `kind` discriminator stored in `message_identity`.
+pub const KIND_ROOM: i8 = 2;
+
+/// The exact claim scope. This tuple is the table's primary key: the scope is
+/// never hashed, so two different scopes cannot alias through a digest.
+pub struct ClaimScope<'a> {
+    pub project_id: &'a str,
+    pub sender_id: &'a str,
+    pub kind: i8,
+    pub destination_id: &'a str,
+    pub client_message_id: Uuid,
+}
+
+/// The canonical identity of a claimed message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClaimedIdentity {
+    pub message_id: Uuid,
+    pub created_at: CqlTimestamp,
+    pub payload_fingerprint: [u8; 32],
+}
+
+/// Whether this call inserted the claim or read back an existing one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClaimOutcome {
+    Created(ClaimedIdentity),
+    Existing(ClaimedIdentity),
+}
+
+/// Why a claim could not be completed. Backend errors stay boxed so the
+/// handler can classify them with the same rules as every other query.
+pub enum ClaimError {
+    /// The scope exists with a different payload fingerprint.
+    Conflict,
+    /// The claim was written but cannot be read back yet (transient).
+    NotVisible,
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl std::fmt::Debug for ClaimError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClaimError::Conflict => formatter.write_str("ClaimError::Conflict"),
+            ClaimError::NotVisible => formatter.write_str("ClaimError::NotVisible"),
+            ClaimError::Backend(error) => write!(formatter, "ClaimError::Backend({error})"),
+        }
+    }
+}
+
+/// Domain-separated, length-prefixed SHA-256 of the claim payload.
+///
+/// Length prefixes make the framing unambiguous, so the delimiter-collision
+/// class that affects `format!`-joined keys cannot reappear here: `("a|b","c")`
+/// and `("a","b|c")` hash differently. The scope is bound into the digest as
+/// well, so a fingerprint is only ever valid for the identity it was made for.
+pub fn payload_fingerprint(scope: &ClaimScope<'_>, content: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"peroxo.message-identity.v1");
+
+    for field in [
+        scope.project_id.as_bytes(),
+        scope.sender_id.as_bytes(),
+        scope.destination_id.as_bytes(),
+        content.as_bytes(),
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field);
+    }
+
+    hasher.update([scope.kind as u8]);
+    hasher.update(scope.client_message_id.as_bytes());
+
+    hasher.finalize().into()
+}
+
+/// Process-unique v1 node id, with no extra configuration.
+///
+/// Same shape as the gateway's `uuid_util::NODE_ID`: hostname, pid and a
+/// time-based salt, with the multicast bit set so it can never collide with a
+/// real MAC address. The gateway and chat-service therefore use distinct node
+/// id spaces while both mint v1 ids.
+fn node_id() -> [u8; 6] {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::OnceLock;
+
+    static NODE_ID: OnceLock<[u8; 6]> = OnceLock::new();
+
+    *NODE_ID.get_or_init(|| {
+        let mut hasher = DefaultHasher::new();
+        std::env::var("HOSTNAME")
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        std::process::id().hash(&mut hasher);
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or_default()
+            .hash(&mut hasher);
+
+        let hash = hasher.finish();
+        let mut node = [0u8; 6];
+        node.copy_from_slice(&hash.to_be_bytes()[2..]);
+        node[0] |= 0x01; // multicast bit: distinct from real MAC addresses
+        node
+    })
+}
+
+/// Reads the canonical identity for a scope, if it exists.
+pub async fn lookup_claim(
+    session: &Session,
+    queries: &crate::Queries,
+    scope: &ClaimScope<'_>,
+) -> Result<Option<ClaimedIdentity>, Box<dyn std::error::Error + Send + Sync>> {
+    let result = session
+        .execute_unpaged(
+            &queries.q_lookup_claim,
+            (
+                scope.project_id,
+                scope.sender_id,
+                scope.kind,
+                scope.destination_id,
+                scope.client_message_id,
+            ),
+        )
+        .await?;
+
+    let rows_result = result.into_rows_result()?;
+    let mut rows = rows_result.rows::<(CqlTimeuuid, CqlTimestamp, Vec<u8>)>()?;
+
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+
+    let (message_id, created_at, fingerprint) = row?;
+    let payload_fingerprint: [u8; 32] = fingerprint.try_into().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stored payload fingerprint is not 32 bytes",
+        )
+    })?;
+
+    Ok(Some(ClaimedIdentity {
+        message_id: Uuid::from(message_id),
+        created_at,
+        payload_fingerprint,
+    }))
+}
+
+/// Claims the canonical identity for a message, or reads back the existing one.
+///
+/// The write is an `INSERT ... IF NOT EXISTS`, so at most one concurrent
+/// caller creates the row; the rest converge on its value. The claim result
+/// shape depends on the database (ScyllaDB returns `[applied]` plus the row's
+/// columns, Cassandra only `[applied]`), so the authoritative row is read back
+/// with a separate lookup instead of decoding a dynamic row. That costs a
+/// second round trip and buys portable, typed correctness.
+///
+/// `created` is true only for the caller whose insert won. A loser still gets
+/// the canonical identity, which is what lets a caller retry an unfinished
+/// write without minting a second message.
+pub async fn claim_message_identity(
+    session: &Session,
+    queries: &crate::Queries,
+    scope: &ClaimScope<'_>,
+    content: &str,
+) -> Result<ClaimOutcome, ClaimError> {
+    let fingerprint = payload_fingerprint(scope, content);
+
+    let message_id = Uuid::now_v1(&node_id());
+    let created_at = CqlTimestamp(
+        ms_from_timeuuid(message_id).expect("a freshly generated v1 uuid has a timestamp"),
+    );
+
+    session
+        .execute_unpaged(
+            &queries.q_claim_identity,
+            (
+                scope.project_id,
+                scope.sender_id,
+                scope.kind,
+                scope.destination_id,
+                scope.client_message_id,
+                CqlTimeuuid::from(message_id),
+                created_at,
+                fingerprint.as_slice(),
+            ),
+        )
+        .await
+        .map_err(|error| ClaimError::Backend(Box::new(error)))?;
+
+    let stored = lookup_claim(session, queries, scope)
+        .await
+        .map_err(ClaimError::Backend)?
+        .ok_or(ClaimError::NotVisible)?;
+
+    // The stored id equals ours only when our insert was the one that applied.
+    if stored.message_id == message_id && stored.created_at == created_at {
+        return Ok(ClaimOutcome::Created(ClaimedIdentity {
+            message_id,
+            created_at,
+            payload_fingerprint: fingerprint,
+        }));
+    }
+
+    if stored.payload_fingerprint != fingerprint {
+        return Err(ClaimError::Conflict);
+    }
+
+    Ok(ClaimOutcome::Existing(stored))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::ContextV1;
+    use uuid::v1::Timestamp;
+
+    /// A v1 uuid whose embedded timestamp is exactly `millis`.
+    fn timeuuid_at(millis: i64) -> Uuid {
+        let context = ContextV1::new(0);
+        let seconds = (millis / 1_000) as u64;
+        let nanos = ((millis % 1_000) * 1_000_000) as u32;
+        let timestamp = Timestamp::from_unix(&context, seconds, nanos);
+        Uuid::new_v1(timestamp, &[1, 2, 3, 4, 5, 6])
+    }
+
+    fn page_row(index: usize) -> DbMessage {
+        DbMessage {
+            conversation_id: "conversation".to_string(),
+            message_id: timeuuid_at(1_700_000_000_000 + index as i64),
+            sender_id: "alice".to_string(),
+            recipient_id: "bob".to_string(),
+            message_text: format!("message {index}"),
+            created_at: CqlTimestamp(1_700_000_000_000),
+            client_message_id: None,
+        }
+    }
+
+    #[test]
+    fn sync_page_reports_has_more_only_when_the_limit_was_hit() {
+        // The query asks for `SYNC_PAGE_LIMIT + 1` rows. Exactly a full page
+        // does not prove there is another row.
+        let full = split_sync_page((0..SYNC_PAGE_LIMIT).map(page_row).collect());
+        assert_eq!(full.messages.len(), SYNC_PAGE_LIMIT);
+        assert!(
+            !full.has_more,
+            "a page that exactly filled must not claim more"
+        );
+
+        // One beyond the limit is the proof, and the extra row must not leak
+        // into the page.
+        let truncated = split_sync_page((0..=SYNC_PAGE_LIMIT).map(page_row).collect());
+        assert_eq!(truncated.messages.len(), SYNC_PAGE_LIMIT);
+        assert!(truncated.has_more);
+        // Order is preserved: the first row of the requested window stays
+        // first, so the next page starts after the last returned id.
+        assert_eq!(truncated.messages[0].message_id, page_row(0).message_id);
+        assert_eq!(
+            truncated.messages[SYNC_PAGE_LIMIT - 1].message_id,
+            page_row(SYNC_PAGE_LIMIT - 1).message_id
+        );
+
+        // Fewer rows than the limit is an empty `has_more`, and an empty result
+        // is a caught-up conversation, not a truncation.
+        let short = split_sync_page((0..3).map(page_row).collect());
+        assert!(!short.has_more);
+        assert_eq!(short.messages.len(), 3);
+
+        let empty = split_sync_page(Vec::new());
+        assert!(empty.messages.is_empty());
+        assert!(!empty.has_more);
+    }
 
     #[test]
     fn conversation_id_is_deterministic() {
@@ -646,6 +1262,24 @@ mod tests {
         assert!(!membership_contains(&members, "carol"));
         assert!(!membership_contains(&members, ""));
         assert!(!membership_contains(&[], "alice"));
+    }
+
+    #[test]
+    fn membership_classification_distinguishes_pending_from_denied() {
+        let members = vec!["alice".to_string(), "bob".to_string()];
+
+        assert_eq!(
+            classify_membership(&members, "alice"),
+            Membership::Participant
+        );
+        assert_eq!(
+            classify_membership(&members, "bob"),
+            Membership::Participant
+        );
+        // A non-empty index that lacks the caller is a real denial.
+        assert_eq!(classify_membership(&members, "carol"), Membership::Other);
+        // An empty index means the rows do not exist yet: pending, not denied.
+        assert_eq!(classify_membership(&[], "alice"), Membership::Unknown);
     }
 
     #[test]
@@ -680,6 +1314,233 @@ mod tests {
     #[test]
     fn non_time_uuids_cannot_be_read_cursors() {
         assert!(message_write_timestamp(Uuid::new_v4()).is_none());
+    }
+
+    #[test]
+    fn only_rfc4122_v1_ids_are_timeuuids() {
+        let node = [1, 2, 3, 4, 5, 6];
+
+        assert!(is_timeuuid(Uuid::now_v1(&node)));
+
+        // Nil has version 0 and the NCS variant.
+        assert!(!is_timeuuid(Uuid::nil()));
+
+        // v4 has no timestamp at all.
+        assert!(!is_timeuuid(Uuid::new_v4()));
+
+        // v6 and v7 *do* carry a timestamp, so `get_timestamp().is_some()` is
+        // not enough. They are still not CQL timeuuids.
+        let v6 = Uuid::now_v6(&node);
+        let v7 = Uuid::now_v7();
+        assert!(v6.get_timestamp().is_some());
+        assert!(v7.get_timestamp().is_some());
+        assert!(!is_timeuuid(v6));
+        assert!(!is_timeuuid(v7));
+        assert!(message_write_timestamp(v6).is_none());
+        assert!(message_write_timestamp(v7).is_none());
+        assert!(ms_from_timeuuid(v6).is_none());
+        assert!(ms_from_timeuuid(v7).is_none());
+
+        // A v1-shaped uuid with a non-RFC4122 variant is also rejected: the
+        // variant byte is what CQL's timeuuid comparator keys off.
+        let mut bytes = *Uuid::now_v1(&node).as_bytes();
+        bytes[8] = 0x00; // NCS variant
+        assert!(!is_timeuuid(Uuid::from_bytes(bytes)));
+    }
+
+    #[test]
+    fn ms_from_timeuuid_agrees_with_micro_flooring() {
+        for millis in [0, 1, 1_700_000_000_123, 2_000_000_000_000] {
+            let id = timeuuid_at(millis);
+
+            assert_eq!(ms_from_timeuuid(id), Some(millis));
+            assert_eq!(
+                ms_from_timeuuid(id),
+                message_write_timestamp(id).map(|micros| micros / 1_000)
+            );
+        }
+    }
+
+    #[test]
+    fn non_time_uuids_have_no_millis() {
+        assert!(ms_from_timeuuid(Uuid::new_v4()).is_none());
+        assert!(ms_from_timeuuid(Uuid::nil()).is_none());
+    }
+
+    #[test]
+    fn effective_last_message_prefers_the_later_source() {
+        // A newer event id wins over an older frozen value.
+        assert_eq!(
+            effective_last_message(Some(CqlTimestamp(1_000)), Some(timeuuid_at(2_000))),
+            2_000
+        );
+
+        // A frozen value newer than the id's event time must be kept: it is
+        // the only evidence of that later message until the next one arrives.
+        assert_eq!(
+            effective_last_message(Some(CqlTimestamp(5_000)), Some(timeuuid_at(2_000))),
+            5_000
+        );
+    }
+
+    #[test]
+    fn effective_last_message_handles_legacy_and_new_rows() {
+        // Legacy row written before this version: only `last_message`.
+        assert_eq!(
+            effective_last_message(Some(CqlTimestamp(1_234)), None),
+            1_234
+        );
+
+        // Row created after this version: only `last_message_id`.
+        let id_only = effective_last_message(None, Some(timeuuid_at(7_000)));
+        assert_eq!(id_only, 7_000);
+
+        // Defensive: neither cell present.
+        assert_eq!(effective_last_message(None, None), 0);
+    }
+
+    #[test]
+    fn frozen_legacy_value_and_monotone_ids_never_regress() {
+        // The old column is frozen at 5_000 ms. Later writes only move
+        // `last_message_id`, and last-write-wins drops a straggler whose event
+        // time is below the stored cell's timestamp.
+        let frozen = Some(CqlTimestamp(5_000));
+        let arrivals = [1_000_i64, 3_000, 2_000, 7_000, 6_000, 9_000, 8_000];
+
+        let mut stored: Option<i64> = None;
+        let mut previous = i64::MIN;
+
+        for millis in arrivals {
+            if stored.is_none_or(|current| millis >= current) {
+                stored = Some(millis);
+            }
+
+            let effective = effective_last_message(frozen, stored.map(timeuuid_at));
+
+            assert!(
+                effective >= previous,
+                "last_message regressed from {previous} to {effective} at {millis}"
+            );
+            previous = effective;
+        }
+
+        assert_eq!(previous, 9_000);
+    }
+
+    #[test]
+    fn same_microsecond_tie_cannot_change_the_reported_millisecond() {
+        // Two events inside one microsecond share the same millisecond, so a
+        // tie in the cell write timestamp is invisible to readers regardless
+        // of which id the server's deterministic tie-break keeps.
+        let base_millis = 1_700_000_000_000_i64;
+        let first = timeuuid_at(base_millis + 10);
+        let second = first.as_u128() + 1; // same embedded timestamp, different bytes
+
+        let second = Uuid::from_u128(second);
+        // `from_u128` preserves the v1 timestamp bits, so both encode the same
+        // millisecond even though the values differ.
+        assert_eq!(ms_from_timeuuid(first), ms_from_timeuuid(second));
+    }
+
+    #[test]
+    fn write_timestamp_rejects_non_time_uuids() {
+        // `write_direct_message` refuses to build a batch without an ordering
+        // key, rather than writing a conversation cell it cannot order.
+        assert!(message_write_timestamp(Uuid::new_v4()).is_none());
+        assert!(message_write_timestamp(Uuid::nil()).is_none());
+    }
+
+    #[test]
+    fn event_time_bounds_reject_the_far_future_but_allow_replays() {
+        let now = 1_700_000_000_000_i64;
+
+        assert!(event_time_within_bounds(timeuuid_at(now), now));
+        // A past replay is a legitimate retry, not a poison.
+        assert!(event_time_within_bounds(timeuuid_at(now - 86_400_000), now));
+        // Exactly at the skew limit is still accepted.
+        assert!(event_time_within_bounds(
+            timeuuid_at(now + MAX_EVENT_SKEW_MILLIS),
+            now
+        ));
+        // One millisecond beyond it is not.
+        assert!(!event_time_within_bounds(
+            timeuuid_at(now + MAX_EVENT_SKEW_MILLIS + 1),
+            now
+        ));
+        // Non-v1 ids cannot be checked and are rejected.
+        assert!(!event_time_within_bounds(Uuid::new_v4(), now));
+    }
+
+    fn claim_scope<'a>(
+        project: &'a str,
+        sender: &'a str,
+        destination: &'a str,
+        client_message_id: Uuid,
+    ) -> ClaimScope<'a> {
+        ClaimScope {
+            project_id: project,
+            sender_id: sender,
+            kind: KIND_DIRECT,
+            destination_id: destination,
+            client_message_id,
+        }
+    }
+
+    #[test]
+    fn payload_fingerprint_binds_every_scope_field() {
+        let client = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+        let base = claim_scope("project", "alice", "bob", client);
+        let baseline = payload_fingerprint(&base, "hello");
+
+        assert_eq!(baseline, payload_fingerprint(&base, "hello"));
+        assert_ne!(baseline, payload_fingerprint(&base, "hello!"));
+
+        // Every scope component changes the digest.
+        let other_client = Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def1);
+        assert_ne!(
+            baseline,
+            payload_fingerprint(
+                &claim_scope("project", "alice", "bob", other_client),
+                "hello"
+            )
+        );
+        assert_ne!(
+            baseline,
+            payload_fingerprint(&claim_scope("other", "alice", "bob", client), "hello")
+        );
+        assert_ne!(
+            baseline,
+            payload_fingerprint(&claim_scope("project", "carol", "bob", client), "hello")
+        );
+        assert_ne!(
+            baseline,
+            payload_fingerprint(&claim_scope("project", "alice", "carol", client), "hello")
+        );
+
+        let mut room = claim_scope("project", "alice", "bob", client);
+        room.kind = KIND_ROOM;
+        assert_ne!(baseline, payload_fingerprint(&room, "hello"));
+    }
+
+    #[test]
+    fn payload_fingerprint_framing_cannot_be_aliased_by_delimiters() {
+        // The delimiter-collision class that affects `format!`-joined keys
+        // must not reappear in the hash framing.
+        let client = Uuid::from_u128(7);
+        let first = claim_scope("a|b", "c", "d", client);
+        let second = claim_scope("a", "b|c", "d", client);
+
+        assert_ne!(
+            payload_fingerprint(&first, "content"),
+            payload_fingerprint(&second, "content")
+        );
+
+        let joined_first = claim_scope("a", "b", "c|d", client);
+        let joined_second = claim_scope("a", "b|c", "d", client);
+        assert_ne!(
+            payload_fingerprint(&joined_first, "content"),
+            payload_fingerprint(&joined_second, "content")
+        );
     }
 }
 

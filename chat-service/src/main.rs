@@ -1,6 +1,8 @@
 use crate::chat_services::ChatServiceImpl;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::client::{execution_profile::ExecutionProfile, session::Session};
+use scylla::policies::retry::FallthroughRetryPolicy;
+use scylla::statement::SerialConsistency;
 use scylla::statement::prepared::PreparedStatement;
 use std::env;
 use std::error::Error;
@@ -8,6 +10,7 @@ use std::sync::Arc;
 use tonic::transport::Server;
 use tonic_health::server::health_reporter;
 mod chat_services;
+mod errors;
 mod grpc_auth;
 mod queries;
 use crate::chat_service::chat_service_server::ChatServiceServer;
@@ -18,24 +21,63 @@ pub mod chat_service {
 mod migrations;
 mod utils;
 
+#[cfg(test)]
+mod identity_integration_tests;
+#[cfg(test)]
+mod tests_scylla;
+
 pub struct Queries {
     pub q_fetch_after_message_id: PreparedStatement,
+    pub q_claim_identity: PreparedStatement,
+    pub q_lookup_claim: PreparedStatement,
 }
 
 pub async fn prepare_queries(
     session: &Session,
 ) -> Result<Arc<Queries>, Box<dyn std::error::Error>> {
-    let query_text = r#"
-        SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at 
-        FROM affinity.direct_messages 
-        WHERE project_id = ? AND conversation_id = ? AND message_id > ?
-        LIMIT 200
-    "#;
+    // One row beyond the page budget, so `fetch_messages_after` can report that
+    // the LIMIT was hit instead of silently truncating. The extra row is
+    // dropped before the page is returned (`split_sync_page`), so the client
+    // still sees at most `SYNC_PAGE_LIMIT` rows, and the ordering is unchanged.
+    let query_text = format!(
+        "SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at,
+                client_message_id
+         FROM affinity.direct_messages
+         WHERE project_id = ? AND conversation_id = ? AND message_id > ?
+         LIMIT {}",
+        crate::queries::SYNC_PAGE_LIMIT + 1
+    );
 
     let q_fetch_after_message_id = session.prepare(query_text).await?;
 
+    // Claim writes a single immutable row per exact scope tuple. The `IF NOT
+    // EXISTS` makes it a lightweight transaction, so serial consistency is set
+    // explicitly ("local" is correct for a single-datacenter deployment)
+    // instead of relying on a driver default.
+    let claim_text = r#"
+        INSERT INTO affinity.message_identity
+            (project_id, sender_id, kind, destination_id, client_message_id,
+             message_id, created_at, payload_fingerprint)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        IF NOT EXISTS
+    "#;
+    let mut q_claim_identity = session.prepare(claim_text).await?;
+    q_claim_identity.set_serial_consistency(Some(SerialConsistency::LocalSerial));
+    q_claim_identity.set_consistency(crate::utils::write_consistency());
+
+    let q_lookup_claim = session
+        .prepare(
+            "SELECT message_id, created_at, payload_fingerprint \
+             FROM affinity.message_identity \
+             WHERE project_id = ? AND sender_id = ? AND kind = ? \
+             AND destination_id = ? AND client_message_id = ?",
+        )
+        .await?;
+
     Ok(Arc::new(Queries {
         q_fetch_after_message_id,
+        q_claim_identity,
+        q_lookup_claim,
     }))
 }
 
@@ -60,6 +102,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let profile = ExecutionProfile::builder()
         .consistency(crate::utils::write_consistency())
+        // Business traffic owns its retries (the gateway's bounded loop).
+        // The driver's default policy would retry some classes underneath us
+        // even for non-idempotent statements (Unavailable at most once,
+        // ReadTimeout shapes, WriteTimeout(BatchLog) at most once), which
+        // would nest retries and make the gateway's budget inaccurate.
+        // Migration keeps its own profile and the default policy.
+        .retry_policy(Arc::new(FallthroughRetryPolicy::new()))
         .build();
 
     let session: Session = SessionBuilder::new()

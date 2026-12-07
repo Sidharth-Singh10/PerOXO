@@ -76,12 +76,48 @@ impl DatabaseMigrations {
         self.create_projects_table().await?;
         self.create_direct_messages_table().await?;
         self.create_user_conversations_table().await?;
+        self.add_last_message_id_column().await?;
         self.create_dm_lookup_table().await?;
         self.create_conversation_members_table().await?;
         self.create_room_messages_table().await?;
         self.create_project_rooms_table().await?;
+        self.add_last_activity_id_column().await?;
+        self.add_client_message_id_columns().await?;
         self.create_conversation_read_state_table().await?;
+        self.create_message_identity_table().await?;
 
+        Ok(())
+    }
+
+    /// Message identity claims: one immutable row per exact scope tuple.
+    ///
+    /// The key is the explicit scope (project, sender, kind, destination,
+    /// client id), not a hash of it, so two different scopes can never collide.
+    /// The row stores only the canonical identity and a SHA-256 of the payload;
+    /// the payload itself is never journaled.
+    ///
+    /// Retention: there is deliberately no TTL. Expiring an identity while a
+    /// client can still retry against it would turn a duplicate into a new
+    /// message. Retention/GC is a separate, explicit decision.
+    async fn create_message_identity_table(&self) -> Result<(), Box<dyn Error>> {
+        let query = r#"
+            CREATE TABLE IF NOT EXISTS message_identity (
+                project_id text,
+                sender_id text,
+                kind tinyint,
+                destination_id text,
+                client_message_id uuid,
+                message_id timeuuid,
+                created_at timestamp,
+                payload_fingerprint blob,
+                PRIMARY KEY ((project_id, sender_id, kind, destination_id, client_message_id))
+            )
+        "#;
+
+        println!("Creating table 'message_identity'...");
+        let prepared = self.session.prepare(query).await?;
+        self.session.execute_unpaged(&prepared, &[]).await?;
+        println!("Table 'message_identity' created successfully");
         Ok(())
     }
 
@@ -194,6 +230,141 @@ impl DatabaseMigrations {
         self.session.execute_unpaged(&prepared, &[]).await?;
         println!("Table 'user_conversations' created successfully");
         Ok(())
+    }
+
+    /// Adds the nullable `client_message_id` cell to both message tables.
+    ///
+    /// The claim key that produced a row is stored alongside it so a client can
+    /// reconcile a pending local send with the stored message. Like the
+    /// ordering cells above, this is a **new nullable column**: existing rows
+    /// have no cell and read back as `NULL`/absent, and no data rewrite or
+    /// backfill is required or possible.
+    ///
+    /// The column is not part of any key, so adding it cannot reorder rows or
+    /// change a query plan that matters. Both `ALTER`s go through the same
+    /// guarded helper as the ordering columns: catalog check, concurrent-ADD
+    /// loser accepted only on an exact type match, then schema agreement.
+    async fn add_client_message_id_columns(&self) -> Result<(), Box<dyn Error>> {
+        self.add_uuid_column("direct_messages", "client_message_id")
+            .await?;
+        self.add_uuid_column("room_messages", "client_message_id")
+            .await
+    }
+
+    /// Adds the versioned `user_conversations.last_message_id` cell.
+    ///
+    /// This must be a new column rather than a change of scheme on
+    /// `last_message`. A newly added column has no pre-existing cell, so its
+    /// first write can never lose to the coordinator timestamp an older write
+    /// left behind; `last_message` is frozen and only read (see `queries.rs`).
+    ///
+    /// Cutover is single-version: stop, drain, start. This version no longer
+    /// writes `last_message`, so a reader from an older version sees `NULL`
+    /// for rows created after the cutover. That is accepted, not papered over
+    /// with dual writes: dual writing would restore the regression this whole
+    /// change removes.
+    async fn add_last_message_id_column(&self) -> Result<(), Box<dyn Error>> {
+        self.add_timeuuid_column("user_conversations", "last_message_id")
+            .await
+    }
+
+    /// Adds the versioned `project_rooms.last_activity_id` cell.
+    ///
+    /// Same reasoning as `last_message_id`: the legacy `last_activity` was
+    /// written with coordinator timestamps, so a delayed room message could
+    /// move it backwards. `last_activity` is frozen and this fresh cell is the
+    /// only one written from now on.
+    async fn add_last_activity_id_column(&self) -> Result<(), Box<dyn Error>> {
+        self.add_timeuuid_column("project_rooms", "last_activity_id")
+            .await
+    }
+
+    /// Idempotently adds a `timeuuid` column (an ordering cell) to an existing
+    /// table. See [`Self::add_column`] for the guarded-ADD mechanism.
+    async fn add_timeuuid_column(&self, table: &str, column: &str) -> Result<(), Box<dyn Error>> {
+        self.add_column(table, column, "timeuuid").await
+    }
+
+    /// Idempotently adds a nullable `uuid` column (not a key, not a `timeuuid`).
+    async fn add_uuid_column(&self, table: &str, column: &str) -> Result<(), Box<dyn Error>> {
+        self.add_column(table, column, "uuid").await
+    }
+
+    /// Idempotently adds a column of `column_type` to an existing table.
+    ///
+    /// CQL's `ALTER TABLE ... ADD` has no `IF NOT EXISTS`, so the catalog is
+    /// inspected first. If a concurrent migration wins the race, the error is
+    /// swallowed **only** when a re-query proves the column now exists with the
+    /// exact type this code expects; any other failure propagates. Schema
+    /// agreement is awaited after the change.
+    async fn add_column(
+        &self,
+        table: &str,
+        column: &str,
+        column_type: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Some(existing_type) = self.column_type(table, column).await? {
+            if existing_type != column_type {
+                return Err(format!(
+                    "{table}.{column} exists with type '{existing_type}', expected '{column_type}'"
+                )
+                .into());
+            }
+
+            println!("Column '{table}.{column}' already present");
+            return Ok(());
+        }
+
+        println!("Adding column '{table}.{column}'...");
+        // Identifiers and types are compile-time constants, never caller input.
+        let alter = format!("ALTER TABLE affinity.{table} ADD {column} {column_type}");
+
+        match self.session.query_unpaged(alter, &[]).await {
+            Ok(_) => {
+                println!("Column '{table}.{column}' added");
+            }
+            Err(alter_error) => {
+                // Two instances booting together: one ADD wins, the other is
+                // rejected. Accept it only if the column really is there with
+                // the expected type.
+                match self.column_type(table, column).await? {
+                    Some(existing_type) if existing_type == column_type => {
+                        println!("Column '{table}.{column}' was added concurrently");
+                    }
+                    _ => return Err(alter_error.into()),
+                }
+            }
+        }
+
+        // DDL is only safe to use once every node agrees on the schema.
+        self.session.await_schema_agreement().await?;
+        Ok(())
+    }
+
+    /// Returns the catalog type of `table.column`, when the column exists.
+    async fn column_type(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        let existing = self
+            .session
+            .query_unpaged(
+                "SELECT type FROM system_schema.columns \
+                 WHERE keyspace_name = 'affinity' \
+                 AND table_name = ? \
+                 AND column_name = ?",
+                (table, column),
+            )
+            .await?;
+
+        let rows_result = existing.into_rows_result()?;
+        let mut rows = rows_result.rows::<(String,)>()?;
+
+        match rows.next() {
+            Some(row) => Ok(Some(row?.0)),
+            None => Ok(None),
+        }
     }
 
     async fn create_dm_lookup_table(&self) -> Result<(), Box<dyn Error>> {
@@ -338,10 +509,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires a running Scylla node on 127.0.0.1:9042"]
+    #[ignore = "requires SCYLLA_TEST_HOST to name a disposable Scylla node (no default)"]
     async fn test_migrations() {
-        // This test requires a running Scylla instance at 127.0.0.1:9042
-        let result = run_database_migrations("127.0.0.1:9042").await;
+        // No default: 9042 and 19042 belong to other sessions.
+        let host = std::env::var("SCYLLA_TEST_HOST").expect(
+            "SCYLLA_TEST_HOST must name the disposable test node (e.g. 127.0.0.1:19043); \
+             this test has no default so a shared cluster can never be touched",
+        );
+
+        let result = run_database_migrations(&host).await;
 
         if let Err(e) = &result {
             eprintln!("Migration failed: {:?}", e);

@@ -45,6 +45,12 @@ unnecessary, and the cursor cannot regress:
   duplicate receipt is a no-op; no read-modify-write or lightweight
   transaction is needed.
 - An absent row means "nothing confirmed read yet".
+- **A missing membership index is pending, not denied.** If
+  `conversation_members` has no rows yet for the conversation, a receipt is
+  answered as `Retryable` and nothing is authorized or notified. A live message
+  can be visible before its write created the index, and a legacy conversation
+  may still need `BACKFILL_CONVERSATION_MEMBERS=1`. Only once the index exists
+  and does not contain the reader is the receipt a permanent `Failed`.
 
 ## Wire protocol
 

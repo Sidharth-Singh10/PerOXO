@@ -41,6 +41,16 @@ service ChatService {
   rpc MarkConversationRead(MarkConversationReadRequest)
   returns (MarkConversationReadResponse);
 
+  // Claim the canonical identity of a message before it is delivered.
+  //
+  // Idempotent on the exact scope tuple below, so every retry of the same
+  // logical message converges on one server-issued v1 timeuuid and one
+  // timestamp. Failures use gRPC status codes: `AlreadyExists` when the scope
+  // is reused with different content, `InvalidArgument` for bad input,
+  // `Unavailable` when the claim cannot be read back yet (transient).
+  rpc ClaimMessageIdentity(ClaimMessageIdentityRequest)
+  returns (ClaimMessageIdentityResponse);
+
 }
 
 message WriteDMRequest {
@@ -56,6 +66,9 @@ message WriteDMRequest {
   string message     = 5;
   string message_id  = 6;
   int64  timestamp   = 7;
+  // Client-generated idempotency key. The gateway reuses it for every retry
+  // of the same logical message; the server may use it to detect duplicates.
+  string client_message_id = 8;
 }
 
 message WriteDMResponse {
@@ -102,6 +115,9 @@ message ConversationMessage {
   string sender_id    = 3;
   string recipient_id = 4;
   int64  created_at   = 5;
+  // Client idempotency key the row was written under, when the write carried
+  // one. Empty for rows written before the column existed.
+  string client_message_id = 6;
 }
 
 message GetPaginatedMessagesRequest {
@@ -129,6 +145,10 @@ message DirectMessage {
   string recipient_id    = 4;
   string message_text    = 5;
   int64  created_at      = 6;
+  // Client idempotency key the row was written under, when the write carried
+  // one. Empty for rows written before the column existed, so a client can
+  // still reconcile a pending local send with a stored row when it can.
+  string client_message_id = 7;
 }
 
 message WriteRoomMessageRequest {
@@ -138,6 +158,9 @@ message WriteRoomMessageRequest {
   string content    = 4;
   string message_id = 5;
   int64  timestamp  = 6;
+  // Client-generated idempotency key. The gateway reuses it for every retry
+  // of the same logical message; the server may use it to detect duplicates.
+  string client_message_id = 8;
 }
 
 message WriteRoomMessageResponse {
@@ -151,6 +174,8 @@ message RoomMessage {
   string sender_id  = 3;
   string content    = 4;
   int64  created_at = 5;
+  // Same contract as `DirectMessage.client_message_id`.
+  string client_message_id = 6;
 }
 
 message GetPaginatedRoomMessagesRequest {
@@ -179,6 +204,10 @@ message SyncMessagesResponse {
   string                 error_message = 2;
   repeated DirectMessage messages      = 3;
   repeated ReadCursor    read_state    = 4;
+  // True when rows exist above the returned page. The server returns at most
+  // one bounded page per call; a client must page again (from the last id it
+  // received) before advancing its own cursor.
+  bool                   has_more      = 5;
 }
 
 message GetSertConversationRequest {
@@ -244,4 +273,36 @@ message MarkConversationReadResponse {
   bool   retryable          = 3;
   // Authoritative cursor after the write; never behind the stored cursor.
   string through_message_id = 4;
+}
+// The kind of message an identity claim belongs to. The value is part of the
+// claim scope, so a direct message and a room message can never share an
+// identity even when the client reuses its idempotency key.
+enum MessageKind {
+  MESSAGE_KIND_UNSPECIFIED = 0;
+  MESSAGE_KIND_DIRECT      = 1;
+  MESSAGE_KIND_ROOM        = 2;
+}
+
+message ClaimMessageIdentityRequest {
+  string      project_id        = 1;
+  string      sender_id         = 2;
+  MessageKind kind              = 3;
+  // Recipient user id for DIRECT, room id for ROOM.
+  string      destination_id    = 4;
+  // Client-generated idempotency key; must be a non-nil UUID.
+  string      client_message_id = 5;
+  // Payload, hashed server-side and never stored. Only its SHA-256 digest is
+  // kept, so reusing the key with different content is detectable.
+  string      content           = 6;
+}
+
+message ClaimMessageIdentityResponse {
+  // Canonical server-issued RFC 4122 v1 (time) UUID.
+  string message_id = 1;
+  // Canonical event time in Unix milliseconds, derived from `message_id`.
+  int64  timestamp  = 2;
+  // True only for the caller whose insert won; false when an existing claim
+  // was read back. Both outcomes are success: a false still returns the
+  // canonical identity, so the caller can proceed or retry its write.
+  bool   created    = 3;
 }
