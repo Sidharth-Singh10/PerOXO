@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tonic::transport::Server;
 use tonic_health::server::health_reporter;
 mod chat_services;
+mod conversation_isolation;
 mod errors;
 mod grpc_auth;
 mod queries;
@@ -21,6 +22,8 @@ pub mod chat_service {
 mod migrations;
 mod utils;
 
+#[cfg(test)]
+mod conversation_isolation_tests;
 #[cfg(test)]
 mod identity_integration_tests;
 #[cfg(test)]

@@ -5,6 +5,9 @@ use scylla::{
     statement::batch::{Batch, BatchType},
     value::{CqlTimestamp, CqlTimeuuid},
 };
+use crate::conversation_isolation::{
+    PairVerdict, StoredPair, canonical_pair, mint_conversation_id, verify_pair_mapping,
+};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use uuid::{Variant, Version};
@@ -57,6 +60,35 @@ pub async fn fetch_user_conversations(
     for row_result in typed_rows {
         let (conversation_id, last_message, last_message_id) = row_result?;
         let last_message_id = last_message_id.map(Uuid::from);
+
+        // A merged legacy conversation appears in both pairs' lists and its
+        // `last_message_id` may belong to the other pair. Do not expose it:
+        // only conversations that verify as this caller's exact pair are
+        // returned. Each kept row costs two point reads, bounded by LIMIT 50.
+        match verify_conversation_pair(session, project_id, &conversation_id, user_id).await {
+            Ok(verdict) if verdict.is_exact() => {}
+            Ok(verdict) => {
+                tracing::warn!(
+                    project_id,
+                    conversation_id,
+                    user_id,
+                    ?verdict,
+                    "hiding conversation from list: pair mapping is not exact"
+                );
+                continue;
+            }
+            Err(e) => {
+                // Fail closed for this row; do not fail the whole list.
+                tracing::error!(
+                    project_id,
+                    conversation_id,
+                    user_id,
+                    error = %e,
+                    "conversation pair verification failed; hiding row"
+                );
+                continue;
+            }
+        }
 
         conversations.push((
             conversation_id,
@@ -893,22 +925,6 @@ pub async fn fetch_conversation_members(
     Ok(members)
 }
 
-/// Returns true when `user_id` is one of the recorded participants.
-///
-/// Missing membership rows are treated as "not a participant": a conversation
-/// that predates the index must be backfilled
-/// (`BACKFILL_CONVERSATION_MEMBERS=1`) rather than silently readable by anyone
-/// who knows its id.
-pub async fn is_conversation_participant(
-    session: &Session,
-    project_id: &str,
-    conversation_id: &str,
-    user_id: &str,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let members = fetch_conversation_members(session, project_id, conversation_id).await?;
-    Ok(membership_contains(&members, user_id))
-}
-
 /// Pure helper, split out so the authorization rule is unit-testable without a
 /// database.
 pub fn membership_contains(members: &[String], user_id: &str) -> bool {
@@ -928,7 +944,9 @@ pub enum Membership {
     Other,
 }
 
-/// Classifies the caller against `conversation_members`.
+/// Classifies the caller against `conversation_members` **and** the exact-pair
+/// reverse mapping. `Participant` therefore means "provably one of the two
+/// owners of this id", not merely "a row exists in the shared partition".
 pub async fn conversation_membership(
     session: &Session,
     project_id: &str,
@@ -936,7 +954,27 @@ pub async fn conversation_membership(
     user_id: &str,
 ) -> Result<Membership, Box<dyn std::error::Error + Send + Sync>> {
     let members = fetch_conversation_members(session, project_id, conversation_id).await?;
-    Ok(classify_membership(&members, user_id))
+    match classify_membership(&members, user_id) {
+        Membership::Participant => {
+            // A member set with more than two rows, or a pair that maps to a
+            // different id, is not a legitimate conversation for this caller.
+            let verdict =
+                verify_conversation_pair(session, project_id, conversation_id, user_id).await?;
+            if verdict.is_exact() {
+                Ok(Membership::Participant)
+            } else {
+                tracing::warn!(
+                    project_id,
+                    conversation_id,
+                    user_id,
+                    ?verdict,
+                    "conversation membership is not an exact pair"
+                );
+                Ok(Membership::Other)
+            }
+        }
+        other => Ok(other),
+    }
 }
 
 /// Pure classification, split out so the three-state rule is unit-testable.
@@ -952,14 +990,97 @@ pub fn classify_membership(members: &[String], user_id: &str) -> Membership {
     }
 }
 
-/// Derives a conversation id from the (already sorted) user pair instead of
-/// a random UUID. Two callers racing between the SELECT and the INSERT for
-/// the same pair always converge on the same id, so a conversation can never
-/// be split across differently-id'd rows. Existing rows created with
-/// random ids are still returned by the SELECT, keeping them consistent.
+/// Derives a conversation id from the (already sorted) user pair instead of a
+/// random UUID. Two callers racing between the SELECT and the INSERT for the
+/// same pair always converge on the same id, so a conversation can never be
+/// split across differently-id'd rows. Existing rows created with random ids
+/// are still returned by the SELECT, keeping them consistent.
+///
+/// The derivation is the unambiguous v2 encoding (length-prefixed components
+/// under a separate namespace). The legacy `project|user1|user2` form is kept
+/// only in [`crate::conversation_isolation`] for classifying stored ids; it is
+/// unsafe to mint with because `|` is a legal id character and aliases
+/// distinct participant pairs onto one thread.
 fn deterministic_conversation_id(project_id: &str, user_id_1: &str, user_id_2: &str) -> String {
-    let key = format!("{}|{}|{}", project_id, user_id_1, user_id_2);
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
+    mint_conversation_id(project_id, user_id_1, user_id_2)
+}
+
+/// Reads the stored mapping for an exact participant pair, if any.
+pub async fn fetch_dm_lookup_for_pair(
+    session: &Session,
+    project_id: &str,
+    user_a: &str,
+    user_b: &str,
+) -> Result<Option<StoredPair>, Box<dyn std::error::Error + Send + Sync>> {
+    let (user_id_1, user_id_2) = canonical_pair(user_a, user_b);
+    let result = session
+        .query_unpaged(
+            "SELECT user_id_1, user_id_2, conversation_id \
+             FROM affinity.dm_lookup \
+             WHERE project_id = ? AND user_id_1 = ? AND user_id_2 = ?",
+            (project_id, user_id_1, user_id_2),
+        )
+        .await?;
+
+    let rows_result = result.into_rows_result()?;
+    let mut rows = rows_result.rows::<(String, String, String)>()?;
+
+    match rows.next() {
+        Some(row) => {
+            let (user_id_1, user_id_2, conversation_id) = row?;
+            Ok(Some(StoredPair {
+                user_id_1,
+                user_id_2,
+                conversation_id,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Containment check for a conversation id presented by a caller.
+///
+/// The legacy id is not trusted on its own: the caller must be one of exactly
+/// two recorded members and the exact pair must map back to the presented id.
+/// This refuses a merged legacy conversation (three or four members) even for
+/// a caller who legitimately owns one of the merged pairs, and it refuses an
+/// id that no pair maps to. Read paths, write paths and the conversation list
+/// all share this rule.
+pub async fn verify_conversation_pair(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    caller_user_id: &str,
+) -> Result<PairVerdict, Box<dyn std::error::Error + Send + Sync>> {
+    let members = fetch_conversation_members(session, project_id, conversation_id).await?;
+    let mut unique = members.clone();
+    unique.sort();
+    unique.dedup();
+
+    // Fail before the extra lookup when the member set cannot possibly be one
+    // pair; the pure function owns the exact verdict.
+    if unique.len() != 2 || !unique.iter().any(|member| member == caller_user_id) {
+        return Ok(verify_pair_mapping(
+            &members,
+            caller_user_id,
+            None,
+            conversation_id,
+        ));
+    }
+
+    let other = unique
+        .iter()
+        .find(|member| *member != caller_user_id)
+        .expect("two unique members and the caller is one of them")
+        .clone();
+
+    let mapping = fetch_dm_lookup_for_pair(session, project_id, caller_user_id, &other).await?;
+    Ok(verify_pair_mapping(
+        &members,
+        caller_user_id,
+        mapping.as_ref(),
+        conversation_id,
+    ))
 }
 
 // --- Message identity claims -------------------------------------------------

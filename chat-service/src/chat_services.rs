@@ -33,7 +33,7 @@ use crate::queries::fetch_paginated_room_messages;
 use crate::queries::fetch_read_cursors;
 use crate::queries::fetch_read_receipt_target;
 use crate::queries::getsert_conversation_id;
-use crate::queries::is_conversation_participant;
+use crate::queries::verify_conversation_pair;
 use crate::queries::message_write_timestamp;
 use crate::queries::write_direct_message;
 use crate::queries::write_room_message;
@@ -102,12 +102,28 @@ async fn authorize_conversation(
         return Err(Status::invalid_argument("caller_user_id is required"));
     }
 
-    match is_conversation_participant(session, project_id, conversation_id, caller_user_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Status::permission_denied(
-            "not a participant of this conversation",
+    // Containment, not just membership. A legacy delimiter collision can put
+    // two unrelated pairs in one `conversation_members` partition, so
+    // "the caller is a member" is not enough: the presented id must map back
+    // to exactly the caller's pair.
+    match verify_conversation_pair(session, project_id, conversation_id, caller_user_id).await {
+        Ok(verdict) if verdict.is_exact() => Ok(()),
+        Ok(verdict) => {
+            tracing::warn!(
+                project_id,
+                conversation_id,
+                caller_user_id,
+                ?verdict,
+                "refusing conversation access: pair mapping is not exact"
+            );
+            Err(Status::permission_denied(
+                "not a participant of this conversation",
+            ))
+        }
+        Err(e) => Err(backend_status(
+            "conversation pair verification failed",
+            &*e,
         )),
-        Err(e) => Err(backend_status("conversation membership lookup failed", &*e)),
     }
 }
 
@@ -538,6 +554,40 @@ impl ChatService for ChatServiceImpl {
         .await
         .map(|(conversation_id, _)| conversation_id)
         .map_err(|e| backend_status("failed to resolve conversation for write", &*e))?;
+
+        // A write must not land in a partition that is not provably this
+        // exact pair. `getsert` returns an existing row before it mints, so
+        // this is the only place that can stop a new message from joining a
+        // pre-existing merged thread. The identity claim above is already
+        // written (that is the claim's own semantics); no message row is.
+        match verify_conversation_pair(
+            &self.session,
+            &req.project_id,
+            &conversation_id,
+            &req.sender_id,
+        )
+        .await
+        {
+            Ok(verdict) if verdict.is_exact() => {}
+            Ok(verdict) => {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    conversation_id = %conversation_id,
+                    sender_id = %req.sender_id,
+                    ?verdict,
+                    "refusing DM write: conversation mapping is not an exact pair"
+                );
+                return Err(Status::failed_precondition(
+                    "conversation identity is ambiguous; message not written",
+                ));
+            }
+            Err(e) => {
+                return Err(backend_status(
+                    "conversation pair verification failed",
+                    &*e,
+                ));
+            }
+        }
 
         // 4. Construct the internal struct
         let message = crate::queries::DirectMessage {
