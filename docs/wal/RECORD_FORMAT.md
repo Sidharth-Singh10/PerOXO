@@ -56,10 +56,11 @@ are never public ids.
   copies an old `frame_lsn` or `byte_offset`. Descriptors carry `(generation_id, admission_seq,
   stream_key, stream_seq, server_message_id, payload_digest)`, never offsets. A locator is resolved
   and validated at read time (RECOVERY §4).
-- The public sync cursor is an opaque signed token scoped to one stream; it carries exactly
+- The public sync cursor is an opaque signed token scoped to one stream; its payload fields are
   `dataset_epoch`, `stream_kind`, the exact framed stream key, `bucket_encoding_version`, and
-  `stream_seq`. No bucket id is needed. It never carries `admission_seq`, a physical LSN, a message
-  id, or an ack. **No separate public ingestion ordinal is added.**
+  `stream_seq`, plus token version/signature framing. No bucket id is needed. It never carries
+  `admission_seq`, a physical LSN, a message id, or an ack. **No separate public ingestion ordinal
+  is added.**
 
 ## 3. Directory, manifest, and active/closed descriptors
 
@@ -369,8 +370,8 @@ renumber. Tests must crash before and after each repair append. Online client in
 | `DM_MAPPING_ALLOWANCE` | 464 B/stream | exact key + backend UUID + index overhead |
 | `MAX_FRAME_PAYLOAD` / `MAX_FRAME` | 16674 / 16710 | largest type in v1 |
 | `MAX_FRAME_RESERVE` | 32768 | conservative allocation/reserve ceiling |
-| `MANIFEST_FIXED` / max segment entry | 195 / 96 | active/sealed descriptor upper bound |
-| `MANIFEST_MAX` at 4,096 segments | 400,000 | `195 + 64` name + `4096*96`, rounded up |
+| `MANIFEST_FIXED` / max segment entry | 195 / 111 | SEALED entry bound: role1+name_len2+name64+first8+headerCRC4+valid_end8+physical_len8+last8+validCRC4+tailCRC4 |
+| `MANIFEST_MAX` at 4,096 segments | 454,915 | `195 + 64` name + `4096*111`, exact |
 | `SNAPSHOT_META` | 368 | 64 file header + `(160+36)` + `(72+36)` |
 | `SEGMENT_TARGET` | 64 MiB | 4,016 max-size frames; a frame never splits |
 | `MAX_STREAMS` | 262,144 | configured map/table cap; no eviction |

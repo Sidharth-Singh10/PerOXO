@@ -58,7 +58,7 @@ shutdown.
 | `Appended` | full frame written to the kernel (`write(2)` returned for every byte) | `LocallyAccepted` |
 | `Mirrored` | async create-or-verify matched the locally assigned id/time/fingerprint | none |
 | `Persisted` | Settle bits 0-1 (`MIRRORED`, `PERSISTED`): matching claim verified, canonical message write plus every required conversation/room/membership side effect durable; discovery may still lag and this state must not wait on per-stream publication or quarantine | `pendingPersisted` |
-| `ProjectionReady / READY` | Settle bits 0-2 (`+ PROJECTION_READY`): the message's sync projection row is written and locally evidenced; the stream prefix may still not cover it | none |
+| `ProjectionReady / READY` | Settle bits 0-2 (`+ PROJECTION_READY`): the message's sync projection row is acknowledged at the required write quorum and locally evidenced; the stream prefix may still not cover it | none |
 | `Published` | Settle bit 3 (`+ PUBLISHED`): the per-stream head covers the record and the publisher recorded local PUBLISHED confirmation | none |
 | `LiveNotified` | live fanout attempted; best-effort, never a completion condition | live frame, if it fit |
 | `Sealed` / `IdentityOnly` | `Sealed` after all four cumulative settle bits; a later verified replacement may drop payload and retain only the exact binding (`IdentityOnly`) | completed identity |
@@ -285,7 +285,7 @@ records, not the durability boundary.
   plus all required conversation/room/membership side effects are confirmed, the record has bits 0-1
   (`MIRRORED`, `PERSISTED`) and may acknowledge `pendingPersisted`; discovery may still lag, and this
   milestone must not wait on per-stream publication or quarantine. After the sync projection row is
-  confirmed, the writer appends a local `READY` proof, giving `PROJECTION_READY` (bit 2). The sole
+  acknowledged at the required write quorum, the writer appends a local `READY` proof, giving `PROJECTION_READY` (bit 2). The sole
   bounded publisher tracks contiguous READY positions separately per stream, conditionally advances
   that stream's database head (CAS from the verified previous value), and only then records local
   `PUBLISHED` confirmation (bit 3). Payload reclamation requires all four cumulative settle bits. A

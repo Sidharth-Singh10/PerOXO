@@ -194,7 +194,7 @@ are specified by the linked documents. They are review gates, not implementation
 | `LocallyAccepted` | Complete payload recoverable after same-kernel process termination under the selected filesystem assumptions |
 | Live notification | Best-effort routing attempt after local acceptance; not synchronization publication or recipient receipt |
 | `Persisted` | Existing database message write and required conversation/room/membership effects confirmed, with matching claim verified; sync projection may still be pending |
-| ProjectionReady / READY | That message's sync projection row is written and locally evidenced; the stream prefix may still not cover it |
+| ProjectionReady / READY | That message's sync projection row is acknowledged at the required write quorum and locally evidenced; the stream prefix may still not cover it |
 | Sync published | Projection readable under the chosen consistency contract, within that stream's proven contiguous completed prefix, confirmed back to the local journal |
 | Reclaimable payload | All required persistence, mirror and publication obligations completed; exact identity binding still retained |
 

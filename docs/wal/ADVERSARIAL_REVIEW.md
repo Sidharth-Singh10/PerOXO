@@ -129,8 +129,8 @@ record format and replacement selector remain pending until their final document
 - **Capacity example corrected twice:** the first `N_MAX` was not derivable from the stated RAM
   budgets, and the later pass still under-sized quarantine metadata. The authoritative worked
   example now uses `RAM_TOTAL = 2 GiB`, quarantine capacity equal to the admitted population, and
-  three bounded repair attempts: `N_MAX = 2,458,049`, `FULL_ARENA = 2,650,013,439 B`, peak
-  `6,085,987,275 B`, exact `Qmin = 4.874 GiB`. Benchmark numbers cite `RECOVERY` §8 and remain
+  three bounded repair attempts: `N_MAX = 2,458,049`, `FULL_ARENA = 2,650,123,269 B`, peak
+  `6,086,097,105 B`, exact `Qmin = 4.874 GiB`. Benchmark numbers cite `RECOVERY` §8 and remain
   provisioning inputs, not measured results.
 
 ## Residual approval gates

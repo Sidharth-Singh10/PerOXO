@@ -387,7 +387,7 @@ N_MAX = floor((RAM_TOTAL - M_stream_reserved - RAM_PENDING_BUDGET - RAM_SCAN_BUD
 `QUARANTINE_BYTES = MAX_QUARANTINE_COUNT*FRAME_QUARANTINE_MAX`; `REPAIR_BYTES =
 MAX_QUARANTINE_COUNT*MAX_REPAIR_ATTEMPTS*FRAME_REPAIR_MAX` (all three bounded attempts retained).
 `MAX_STREAMS_CONFIG` is the configured cap (262,144 in the
-example); `S_MAX` is the effective cap after RAM/disk fit. `MANIFEST_MAX=400,000`;
+example); `S_MAX` is the effective cap after RAM/disk fit. `MANIFEST_MAX=454,915`;
 `SNAPSHOT_META=368`. The RAM stream reservation is the full
 512 MiB budget, not the smaller actual 247,726,080 B state; the difference is headroom, not
 overcommit. The `ARENA` formula above uses the configured
@@ -400,8 +400,8 @@ reject **new** identities/streams before claim/append; known keys still resolve;
 Worked example: `Q=8 GiB`; `RAM_TOTAL=2,147,483,648 B` (2 GiB); `RAM_STREAM_BUDGET=536,870,912 B`
 (512 MiB); `RAM_PENDING_BUDGET=268,435,456 B` (256 MiB); `RAM_SCAN_BUDGET=82,246 B`. The identity
 budget is `1,342,095,034 B`; `N_MAX=2,458,049` (remainder 280 B), so `N_MAX*518 =
-1,273,269,382 B`. `ARENA = 2,396,308,214 B` (27.90% of Q); `RESERVE = 253,705,225 B` (2.95%);
-`FULL_ARENA = 2,650,013,439 B` (30.85%); `FULL_ARENA <= 0.50Q`; peak = `6,085,987,275 B` (70.85%).
+1,273,269,382 B`. `ARENA = 2,396,418,044 B` (27.90% of Q); `RESERVE = 253,705,225 B` (2.95%);
+`FULL_ARENA = 2,650,123,269 B` (30.85%); `FULL_ARENA <= 0.50Q`; peak = `6,086,097,105 B` (70.85%).
 The exact-pair/backend-UUID index is 121,634,816 B; actual stream state + index is 247,726,080 B
 (the 512 MiB budget leaves headroom); retained repair records are 508,035,072 B for all three bounded attempts.
 
@@ -416,7 +416,7 @@ manifest/directory/evidence and the 464 B/stream RAM index are excluded). At `N=
 | `N_MAX`, 2,256,047,606 B | 22.560 s | 4.512 s | 1.128 s |
 
 Under `FULL_ARENA <= 0.50Q` with `SAFETY = 1% of Q`, the equality point solves
-`0.98Q = 2*(ARENA + RESERVE - floor(1%*8GiB))`, giving `Qmin = 5,232,885,906 B = 4.874 GiB`.
+`0.98Q = 2*(ARENA + RESERVE - floor(1%*8GiB))`, giving `Qmin = 5,233,110,049 B = 4.874 GiB`.
 A rounded-up provisioning minimum of `5,300,026,878 B = 4.936 GiB` is conservative but not the
 equality point. Dividing the full `FULL_ARENA` measured at `Q=8 GiB` by the smaller `Qmin` mixes two
 budgets and produces a false violation; at its own quota the exact `Qmin` satisfies the bound.

@@ -197,7 +197,7 @@ not power loss. A host/VM power-cut test is required before claiming fsync durab
 | `IDENTITY_FIXED` / `IDENTITY_MAX` / `FRAME_IDENTITY_MAX` | 98 / 482 / 518 B | exact scope `3*128`; compact identity |
 | `FRAME_COMPLETE` / `FRAME_QUARANTINE_MAX` / `FRAME_REPAIR_MAX` / `FRAME_STREAM_MAX` | 96 / 306 / 646 / 481 B | current v1; `MAX_REPAIR_ATTEMPTS=3` |
 | `DM_MAPPING_ALLOWANCE` | 464 B/stream | allowance, not a measured frame |
-| `SNAPSHOT_META` / `MANIFEST_FIXED` / `MANIFEST_MAX` / `MAX_STREAMS` | 368 / 195 / 400,000 B / 262,144 | `368=64+(160+36)+(72+36)`; stream cap proposal, `S_MAX` may lower |
+| `SNAPSHOT_META` / `MANIFEST_FIXED` / `MANIFEST_MAX` / `MAX_STREAMS` | 368 / 195 / 454,915 B / 262,144 | `368=64+(160+36)+(72+36)`; stream cap proposal, `S_MAX` may lower |
 | `MAX_FRAME_RESERVE` | 32 KiB | actual `MAX_FRAME` 16,710 B, 16,058 B headroom |
 
 `B(rate,outage) = rate*outage*FRAME_ADMIT_MAX` is demand, **not** a promise to absorb the outage or the scheduler's 256 in-flight jobs. The pending cap is a finite configured window; admission stops at the window.
@@ -205,28 +205,28 @@ not power loss. A host/VM power-cut test is required before claiming fsync durab
 | rate | 1 h demand | 256 MiB window covers | `Q_min` at 256 MiB | `Q_min` if 1 h byte cap (count 262,144) |
 |---|---|---|---|---|
 | 100/s | 5.602 GiB | 160.6 s | 4.874 GiB | 15.797 GiB |
-| 1,000/s | 56.025 GiB | 16.1 s | 4.874 GiB | 118.699 GiB |
-| 10,000/s | 560.246 GiB | 1.6 s | 4.874 GiB | 1,147.723 GiB |
+| 1,000/s | 56.025 GiB | 16.1 s | 4.874 GiB | 118.700 GiB |
+| 10,000/s | 560.246 GiB | 1.6 s | 4.874 GiB | 1,147.724 GiB |
 
-The 32 KiB hard bound is 10.986 / 109.863 / 1,098.633 GiB/h. A one-hour byte cap is a product decision requiring 15.797 / 118.699 / 1,147.723 GiB usable, conditional on a provisioned disk; the 256 MiB proposal covers only 160.6 s at 100/s. Per-stream then per-project then global caps are admission policy; a per-stream cap must reserve at least `MAX_FRAME + FRAME_ADMIT_MAX` headroom, and a hot stream must reject only its own work. `MAX_STREAMS` is the proposed upper bound; RECOVERY's `S_MAX` may lower it, so ARENA can overcount but not undercount. One-message worst case: `MAX_STREAMS*(481+464)=247,726,080 B` of stream/map state; 256 MiB holds 16,065 max frames, so cycle distinct streams rather than assuming one pending message per stream.
+The 32 KiB hard bound is 10.986 / 109.863 / 1,098.633 GiB/h. A one-hour byte cap is a product decision requiring 15.797 / 118.700 / 1,147.724 GiB usable, conditional on a provisioned disk; the 256 MiB proposal covers only 160.6 s at 100/s. Per-stream then per-project then global caps are admission policy; a per-stream cap must reserve at least `MAX_FRAME + FRAME_ADMIT_MAX` headroom, and a hot stream must reject only its own work. `MAX_STREAMS` is the proposed upper bound; RECOVERY's `S_MAX` may lower it, so ARENA can overcount but not undercount. One-message worst case: `MAX_STREAMS*(481+464)=247,726,080 B` of stream/map state; 256 MiB holds 16,064 max frames, so cycle distinct streams rather than assuming one pending message per stream.
 
 Disk and RAM are separate formulas. Disk replacement capacity:
 
 ```text
 ARENA   = N_MAX*518 + MAX_PENDING_BYTES + MAX_STREAMS*481 + MAX_STREAMS*464
         + MAX_QUARANTINE_COUNT*306 + MAX_QUARANTINE_COUNT*3*646
-        + 368 + 2*400,000 + 16 MiB + 1 MiB
+        + 368 + 2*454,915 + 16 MiB + 1 MiB
 RESERVE = 4*MAX_PENDING_COUNT*96 + 32,768 + 306 + 646 + 64 MiB + floor(0.01*Q)
 FULL_ARENA = ARENA + RESERVE
 Q >= 2*FULL_ARENA; with SAFETY=0.01Q and R0=RESERVE-SAFETY, Q_min = 2*(ARENA+R0)/0.98
 FILESYSTEM_PROVISION = Q + reserved_blocks
 ```
 
-At `Q=8 GiB`, 256 MiB pending and 262,144 pending/quarantine caps: `ARENA=2,396,308,214` (27.90%), `RESERVE=253,705,225` (2.95%), `FULL_ARENA=2,650,013,439` (30.85%), peak `6,085,987,275` (70.85%). Exact `Q_min=5,232,885,906 B=4.874 GiB`; rounded `5,300,026,878 B=4.936 GiB` is conservative, not an equality or violation. `RESERVE` is completion/emergency space, not admission; admission needs `RESERVE+MAX_FRAME` free. Filesystem reserved blocks/host headroom are outside `Q`; snapshots/manifests are inside `ARENA` and not double-counted.
+At `Q=8 GiB`, 256 MiB pending and 262,144 pending/quarantine caps: `ARENA=2,396,418,044` (27.90%), `RESERVE=253,705,225` (2.95%), `FULL_ARENA=2,650,123,269` (30.85%), peak `6,086,097,105` (70.85%). Exact `Q_min=5,233,110,049 B=4.874 GiB`; rounded `5,300,026,878 B=4.936 GiB` is conservative, not an equality or violation. `RESERVE` is completion/emergency space, not admission; admission needs `RESERVE+MAX_FRAME` free. Filesystem reserved blocks/host headroom are outside `Q`; snapshots/manifests are inside `ARENA` and not double-counted.
 
-**Resolved/unresolved.** Quarantine/repair are fully reserved: `MAX_QUARANTINE_COUNT=MAX_PENDING_COUNT=262,144` (no independent quarantine admission cap), state `262,144*306=80,216,064 B`, and all three repair attempts `262,144*3*646=508,035,072 B`. Remaining allowances: `DM_MAPPING_ALLOWANCE` is 464 B/stream, not a measured frame, so it may under/overcount; `MANIFEST_MAX` is rounded up and overcounts; `MAX_STREAMS` is a proposal and `S_MAX` may lower it, so ARENA overcounts but does not undercount. Exact Qmin is 5,232,885,906 B; the rounded 5,300,026,878 B is conservative, not a violation.
+**Resolved/unresolved.** Quarantine/repair are fully reserved: `MAX_QUARANTINE_COUNT=MAX_PENDING_COUNT=262,144` (no independent quarantine admission cap), state `262,144*306=80,216,064 B`, and all three repair attempts `262,144*3*646=508,035,072 B`. Remaining allowances: `DM_MAPPING_ALLOWANCE` is 464 B/stream, not a measured frame, so it may under/overcount; `MANIFEST_MAX` is now the exact 454,915 B bound; `MAX_STREAMS` is a proposal and `S_MAX` may lower it, so ARENA overcounts but does not undercount. Exact Qmin is 5,233,110,049 B; the rounded 5,300,026,878 B is conservative, not a violation.
 
-RAM: `M_id=N*(482+64)`, `M_stream=S_MAX*(481+464)`, `M_pending=MAX_PENDING_BYTES`. `RAM_TOTAL=2 GiB`, stream budget 512 MiB, pending 256 MiB, scan 82,246 B; identity budget `1,342,095,034 B`, `N_MAX=2,458,049` (`N_MAX*518=1,273,269,382 B`); `S_MAX=262,144` (RAM allows 568,117, disk 3,350,210; proposed cap binds). Pause base `N*518 + 256 MiB + S_MAX*481 + 262,144*306 + 3*262,144*646 + 368` is 1,500,778,224 B at 1M (15.008/3.002/0.750 s) and 2,256,047,606 B at N_MAX (22.560/4.512/1.128 s) at 100/500/2000 MB/s; mapping and manifest/dir/evidence are excluded. Arithmetic, not measured.
+RAM: `M_id=N*(482+64)`, `M_stream=S_MAX*(481+464)`, `M_pending=MAX_PENDING_BYTES`. `RAM_TOTAL=2 GiB`, stream budget 512 MiB, pending 256 MiB, scan 82,246 B; identity budget `1,342,095,034 B`, `N_MAX=2,458,049` (`N_MAX*518=1,273,269,382 B`); `S_MAX=262,144` (RAM allows 568,117, disk 3,350,094; proposed cap binds). Pause base `N*518 + 256 MiB + S_MAX*481 + 262,144*306 + 3*262,144*646 + 368` is 1,500,778,224 B at 1M (15.008/3.002/0.750 s) and 2,256,047,606 B at N_MAX (22.560/4.512/1.128 s) at 100/500/2000 MB/s; mapping and manifest/dir/evidence are excluded. Arithmetic, not measured.
 
 ## 6. Alternatives: conceptual comparison
 

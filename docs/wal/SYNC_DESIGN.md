@@ -196,12 +196,12 @@ CREATE TABLE sync_state (
    Validate the cursor after authorization, so a forged or cross-scope cursor is rejected without
    revealing whether rows exist.
 2. Read this stream's `sync_state` for `H = published_seq` and the current dataset epoch;
-   H is captured once per call. Absent-head rules consult retained local stream state, not guesswork:
-   a cursor at `0` for a genuinely new stream with no local published positions returns `H=0` and an
-   empty page; a cursor at `0` or above for a stream whose retained local state records prior
-   published positions, or a cursor with `seq > 0`, fails closed on an absent remote head.
-   Bootstrap installs a zero head for every stream it knows, including streams with no messages, so
-   absence after bootstrap is never normal.
+   H is captured once per call. Absent-head rules consult retained local `STREAM` state, using the
+   same predicate as recovery: `H=0` and an empty page are valid **only** when
+   `next_stream_seq == 1`, `last_published_seq == 0`, and `cursor.seq == 0`. If
+   `last_published_seq > 0`, or `next_stream_seq > 1`, or `cursor.seq > 0`, an absent remote head
+   fails closed. Bootstrap installs a zero head for every stream it knows, including streams with no
+   messages, so absence after bootstrap is never normal.
 3. Query deterministic buckets in increasing order, starting with the bucket containing
    `cursor.seq + 1`, with `seq > cursor.seq AND seq <= H`, under bounded row and bucket budgets.
    A bucket is exhausted only after a successful query proves there are no remaining qualifying
@@ -228,7 +228,7 @@ An idle stream requires one head read; a backlog costs O(its own published rows/
 O(global traffic/K). H may conservatively lag actual readiness; that delays discovery without
 skipping. `H` is re-read across calls/restarts. The
 cursor is opaque, signed (HMAC, server-only key), and carries
-`v, dataset_epoch, project, stream_kind, exact_stream_key, bucket_encoding_version, seq`;
+a token version plus `dataset_epoch, stream_kind, exact_stream_key, bucket_encoding_version, stream_seq`; the exact stream key already contains the project;
 it is validated against the verified tenant, authorized exact stream, current dataset epoch and
 encoding version, and
 `0 <= seq <= H`, with any mismatch a `FailedPrecondition` rather than an empty page. It is **not** a
