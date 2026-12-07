@@ -392,10 +392,21 @@ pub fn audit_inventory(
         }
     }
 
-    // The legacy key of every `dm_lookup` pair is checked independently of the
-    // stored id: a row whose id was replaced would otherwise hide a pair whose
-    // derivation is still ambiguous.
+    // Only a row actually stored under the legacy derivation is exposed to
+    // the delimiter defect. A v2 row whose pair happens to contain '|' is
+    // unambiguous by construction and must not be reported: flagging it would
+    // make the inventory noisy for every healthy new conversation with a
+    // composite id.
     for row in dm_lookup {
+        let stored_under_legacy = derivation_scheme(
+            &row.project_id,
+            &row.conversation_id,
+            &row.user_id_1,
+            &row.user_id_2,
+        ) == DerivationScheme::LegacyV1;
+        if !stored_under_legacy {
+            continue;
+        }
         if let LegacyKeyClass::Ambiguous { .. } =
             classify_legacy_key(&row.project_id, &row.user_id_1, &row.user_id_2)
         {
@@ -781,6 +792,29 @@ mod tests {
             | InventoryFinding::AmbiguousLegacyKey { project_id, .. }
             | InventoryFinding::MessagePartyMismatch { project_id, .. } => project_id != "clean",
         }));
+    }
+
+    #[test]
+    fn inventory_does_not_flag_a_healthy_v2_pair_with_a_delimiter() {
+        let v2 = mint_conversation_id("p", "a", "b|c");
+        let dm = vec![lookup("p", "a", "b|c", &v2)];
+        let members = vec![member("p", &v2, "a"), member("p", &v2, "b|c")];
+        let messages = vec![message("p", &v2, "m", "a", "b|c")];
+        let report = audit_inventory(&dm, &members, &messages);
+        assert!(
+            report.is_clean(),
+            "a v2 row is unambiguous even when the pair contains '|': {:?}",
+            report.findings
+        );
+        // The same pair stored under the legacy derivation is reported.
+        let legacy = legacy_conversation_id("p", "a", "b|c");
+        let dm = vec![lookup("p", "a", "b|c", &legacy)];
+        let members = vec![member("p", &legacy, "a"), member("p", &legacy, "b|c")];
+        let report = audit_inventory(&dm, &members, &messages);
+        assert!(report.findings.iter().any(|finding| matches!(
+            finding,
+            InventoryFinding::AmbiguousLegacyKey { .. }
+        )));
     }
 
     #[test]
