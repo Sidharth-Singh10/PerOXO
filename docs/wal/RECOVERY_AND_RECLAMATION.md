@@ -197,7 +197,7 @@ idempotent). No completion is acknowledged from RAM. The snapshot uses the **dur
 Every checkpoint writes a complete replacement, not a delta:
 
 ```
-ARENA = all locally retained exact identity records (N_hot * FRAME_IDENTITY_MAX)
+ARENA = all locally retained exact identity records (N_hot; N_MAX is the full-index upper bound)
       + all pending payloads, incl. quarantined       (<= MAX_PENDING_BYTES)
       + all per-stream records                        (MAX_STREAMS * FRAME_STREAM_MAX)
       + exact-pair/backend-UUID mapping/index          (MAX_STREAMS * 464 B)
@@ -355,7 +355,7 @@ reason, prior mask, detail hash, id, or fingerprint fails closed.
 ## 8. Capacity, reserve, and I/O failure
 
 ```
-ARENA   = N_MAX*FRAME_IDENTITY_MAX + MAX_PENDING_BYTES
+ARENA   = N_MAX*FRAME_IDENTITY_MAX + MAX_PENDING_BYTES   # N_hot under tiering
         + MAX_STREAMS*FRAME_STREAM_MAX
         + MAX_STREAMS*464                         # exact-pair/backend-UUID index allowance
         + MAX_QUARANTINE_COUNT*FRAME_QUARANTINE_MAX
