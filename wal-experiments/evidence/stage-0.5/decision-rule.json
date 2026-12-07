@@ -1,0 +1,17 @@
+{
+  "pre_registered_from": "docs/wal/BENCHMARK_AND_FAULT_TEST_PLAN.md §3.7",
+  "required_rate_msg_per_s": 1000,
+  "saturation_rate_msg_per_s": 20000,
+  "latency_targets": {
+    "live_p50_ms": 1.0,
+    "live_p95_ms": 2.0,
+    "live_p99_ms": 5.0,
+    "accepted_p50_ms": 1.0
+  },
+  "sqlite_must_miss_by_factor": 1.5,
+  "throughput_ratio_min": 1.30,
+  "rss_ratio_max": 1.25,
+  "recovery_ratio_max": 1.00,
+  "oracle_violations_allowed": 0,
+  "note": "Rates, thresholds and the saturation step are fixed before the matrix run. Post-run revision invalidates the run."
+}

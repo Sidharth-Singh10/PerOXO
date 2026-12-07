@@ -1,0 +1,1 @@
+{"engine":"custom-journal","rate":64,"accepted":753,"duplicates":15,"conflicts":0,"latency_p50_ns":154027,"latency_p95_ns":275477,"latency_p99_ns":350638,"queue_p50_ns":122852,"queue_p95_ns":180858,"throughput_per_s":62.8,"rss_peak_kb":5732,"data_bytes":1382017,"stats":{"admits":753,"duplicates":15,"conflicts":0,"completed":753}}

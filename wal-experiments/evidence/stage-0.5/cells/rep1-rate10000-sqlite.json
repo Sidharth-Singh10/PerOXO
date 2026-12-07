@@ -1,0 +1,1 @@
+{"engine":"sqlite-wal-normal","rate":10000,"accepted":117600,"duplicates":2400,"conflicts":0,"latency_p50_ns":360348266,"latency_p95_ns":487982988,"latency_p99_ns":760389045,"queue_p50_ns":360287425,"queue_p95_ns":487920460,"throughput_per_s":9094.8,"rss_peak_kb":22264,"data_bytes":227393328,"stats":{"admits":117600,"duplicates":2400,"conflicts":0,"completed":117600}}

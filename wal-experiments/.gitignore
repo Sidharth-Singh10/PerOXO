@@ -1,0 +1,7 @@
+/target
+/bench-data
+/results
+/crash-results
+/*.db
+/*.db-wal
+/*.db-shm

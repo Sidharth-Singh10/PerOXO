@@ -1,0 +1,21 @@
+[package]
+name = "wal-experiments"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Isolated Stage 0.5 harness. Nothing here is a workspace member and no
+# production crate depends on it. No [[bin]] is installed into the service
+# image; the binaries are diagnostics only.
+[dependencies]
+crc32c = "0.6.9"
+libc = "0.2"
+rusqlite = { version = "0.41", features = ["bundled"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v1", "v4"] }
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1
+panic = "abort"

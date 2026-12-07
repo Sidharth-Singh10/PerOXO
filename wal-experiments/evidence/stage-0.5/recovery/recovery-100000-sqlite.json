@@ -1,0 +1,1 @@
+{"engine":"sqlite-wal-normal","mode":"recover-only","recovered_ns":38106516,"first_admit_ns":894467,"first_admit_accepted":true,"frames_recovered":196000,"admits_recovered":98000,"completes_recovered":98000,"torn_tail_bytes":0,"data_bytes":185589912,"stats":{"admits":98001,"duplicates":0,"conflicts":0,"completed":98000}}

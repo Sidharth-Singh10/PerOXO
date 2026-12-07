@@ -1,0 +1,1 @@
+{"engine":"custom-journal","mode":"recover-only","recovered_ns":494231101,"first_admit_ns":11912,"first_admit_accepted":true,"frames_recovered":490000,"admits_recovered":245000,"completes_recovered":245000,"torn_tail_bytes":0,"data_bytes":438520732,"stats":{"admits":245001,"duplicates":0,"conflicts":0,"completed":245000}}
