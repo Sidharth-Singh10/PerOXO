@@ -291,6 +291,147 @@ pub async fn write_direct_message(
     Ok(())
 }
 
+/// A participant's durable read cursor.
+pub struct ReadCursor {
+    pub user_id: String,
+    pub through_message_id: Uuid,
+    pub through_timestamp: CqlTimestamp,
+    pub read_at: CqlTimestamp,
+}
+
+/// The endpoints of the message a receipt points at.
+pub struct ReadReceiptTarget {
+    pub sender_id: String,
+    pub recipient_id: String,
+    pub created_at: CqlTimestamp,
+}
+
+/// Converts a timeuuid's embedded timestamp into the microsecond write
+/// timestamp Scylla needs for `USING TIMESTAMP`.
+///
+/// Returns `None` for identifiers that are not time-based (v4 and friends):
+/// those cannot be ordered as conversation cursors.
+pub fn message_write_timestamp(message_id: Uuid) -> Option<i64> {
+    let timestamp = message_id.get_timestamp()?;
+    let (seconds, nanos) = timestamp.to_unix();
+    Some(seconds as i64 * 1_000_000 + i64::from(nanos / 1_000))
+}
+
+/// Fetches the message a read receipt points at, scoped to its conversation.
+pub async fn fetch_read_receipt_target(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    message_id: Uuid,
+) -> Result<Option<ReadReceiptTarget>, Box<dyn std::error::Error + Send + Sync>> {
+    let result = session
+        .query_unpaged(
+            "SELECT sender_id, recipient_id, created_at FROM affinity.direct_messages \
+             WHERE project_id = ? AND conversation_id = ? AND message_id = ?",
+            (project_id, conversation_id, CqlTimeuuid::from(message_id)),
+        )
+        .await?;
+
+    let rows_result = result.into_rows_result()?;
+    let mut rows = rows_result.rows::<(String, String, CqlTimestamp)>()?;
+
+    match rows.next() {
+        Some(row) => {
+            let (sender_id, recipient_id, created_at) = row?;
+            Ok(Some(ReadReceiptTarget {
+                sender_id,
+                recipient_id,
+                created_at,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Advances a reader's cursor.
+///
+/// The write is timestamped from the message's own timeuuid, so Scylla's
+/// last-write-wins rule keeps the newest cursor: an older or duplicate
+/// receipt is a harmless no-op. That makes the update monotonic without a
+/// read-modify-write or a lightweight transaction.
+pub async fn advance_read_cursor(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    reader_id: &str,
+    through_message_id: Uuid,
+    through_timestamp: CqlTimestamp,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let write_timestamp = message_write_timestamp(through_message_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "through_message_id must be a timeuuid",
+        )
+    })?;
+
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.conversation_read_state \
+             (project_id, conversation_id, reader_id, through_message_id, through_timestamp, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) USING TIMESTAMP ?",
+            (
+                project_id,
+                conversation_id,
+                reader_id,
+                CqlTimeuuid::from(through_message_id),
+                through_timestamp,
+                CqlTimestamp(chrono::Utc::now().timestamp_millis()),
+                write_timestamp,
+            ),
+        )
+        .await?;
+
+    Ok(())
+}
+
+/// Returns every participant's durable cursor for a conversation.
+pub async fn fetch_read_cursors(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+) -> Result<Vec<ReadCursor>, Box<dyn std::error::Error + Send + Sync>> {
+    let result = session
+        .query_unpaged(
+            "SELECT reader_id, through_message_id, through_timestamp, updated_at \
+             FROM affinity.conversation_read_state \
+             WHERE project_id = ? AND conversation_id = ?",
+            (project_id, conversation_id),
+        )
+        .await?;
+
+    let rows_result = result.into_rows_result()?;
+    let rows = rows_result.rows::<(
+        String,
+        Option<Uuid>,
+        Option<CqlTimestamp>,
+        Option<CqlTimestamp>,
+    )>()?;
+
+    let mut cursors = Vec::new();
+    for row in rows {
+        let (user_id, through_message_id, through_timestamp, read_at) = row?;
+
+        // A row without a cursor means nothing is confirmed read, so skip it.
+        if let (Some(through_message_id), Some(through_timestamp)) =
+            (through_message_id, through_timestamp)
+        {
+            cursors.push(ReadCursor {
+                user_id,
+                through_message_id,
+                through_timestamp,
+                read_at: read_at.unwrap_or(through_timestamp),
+            });
+        }
+    }
+
+    Ok(cursors)
+}
+
 pub async fn write_room_message(
     session: &Session,
     message: DbRoomMessageEx,
@@ -505,6 +646,40 @@ mod tests {
         assert!(!membership_contains(&members, "carol"));
         assert!(!membership_contains(&members, ""));
         assert!(!membership_contains(&[], "alice"));
+    }
+
+    #[test]
+    fn cursor_write_timestamps_follow_message_order() {
+        let node = [1, 2, 3, 4, 5, 6];
+        let first = Uuid::now_v1(&node);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let second = Uuid::now_v1(&node);
+
+        let first_ts = message_write_timestamp(first).expect("v1 uuid has a timestamp");
+        let second_ts = message_write_timestamp(second).expect("v1 uuid has a timestamp");
+
+        // Ordering by write timestamp is what keeps the cursor monotonic; the
+        // byte order of a v1 uuid is not the same thing as its time order.
+        assert!(
+            second_ts > first_ts,
+            "later message must produce a later write timestamp"
+        );
+
+        // The conversion must be Unix-epoch microseconds, not 100ns since
+        // 1582 (the uuid epoch), or Scylla would store timestamps ~390 years
+        // in the future.
+        let now_micros = chrono::Utc::now().timestamp_micros();
+        assert!(
+            (now_micros - second_ts).abs() < 5_000_000,
+            "write timestamp must be Unix epoch microseconds"
+        );
+    }
+
+    #[test]
+    fn non_time_uuids_cannot_be_read_cursors() {
+        assert!(message_write_timestamp(Uuid::new_v4()).is_none());
     }
 }
 

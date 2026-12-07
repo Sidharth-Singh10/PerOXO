@@ -106,13 +106,13 @@ impl MessageRouter {
             oneshot::Sender<MessageAckResponse>,
         >,
     ) {
+        // One timestamp for the delivered copy, the stored row, and the ack.
+        // Read receipts are ordered by it, so all three views of the same
+        // message must carry exactly the same value.
+        let message_timestamp = chrono::Utc::now().timestamp_millis();
+
         #[cfg(any(feature = "mongo_db", feature = "persistence"))]
-        let (from_clone, to_clone, content_clone, timestamp) = (
-            from.clone(),
-            to.clone(),
-            content.clone(),
-            chrono::Utc::now().timestamp_millis(),
-        );
+        let (from_clone, to_clone, content_clone) = (from.clone(), to.clone(), content.clone());
 
         let delivery_outcome: Option<&'static str> = match self.users.get(&to).cloned() {
             Some(recipient_sender) => {
@@ -120,7 +120,7 @@ impl MessageRouter {
                     from,
                     content,
                     server_message_id: message_id,
-                    timestamp: chrono::Utc::now().timestamp_millis(),
+                    timestamp: message_timestamp,
                 };
 
                 match recipient_sender.try_send(message) {
@@ -165,7 +165,7 @@ impl MessageRouter {
                                 to_clone,
                                 content_clone,
                                 message_id,
-                                timestamp,
+                                message_timestamp,
                             )
                             .await;
 
@@ -183,7 +183,7 @@ impl MessageRouter {
 
                         let _ = responder.send(MessageAckResponse {
                             message_id,
-                            timestamp: chrono::Utc::now().timestamp_millis(),
+                            timestamp: message_timestamp,
                             status,
                         });
                     });
@@ -374,7 +374,7 @@ impl MessageRouter {
         caller_user_id: String,
         conversation_id: String,
         message_id: uuid::Uuid,
-        respond_to: oneshot::Sender<Result<Vec<crate::chat::ResponseDirectMessage>, String>>,
+        respond_to: oneshot::Sender<super::SyncMessagesResult>,
     ) {
         if let Some(persistence) = &self.persistence {
             let persistence = persistence.clone();
@@ -387,6 +387,109 @@ impl MessageRouter {
             });
         } else {
             let _ = respond_to.send(Err("Persistence not available".to_string()));
+        }
+    }
+
+    /// Runs the read-only receipt check off the router loop.
+    #[cfg(feature = "persistence")]
+    pub async fn handle_validate_read_receipt(
+        &self,
+        project_id: String,
+        conversation_id: String,
+        reader_user_id: String,
+        through_message_id: uuid::Uuid,
+        respond_to: oneshot::Sender<super::ReadReceiptResult<crate::chat::ValidatedReadReceipt>>,
+    ) {
+        if let Some(persistence) = &self.persistence {
+            let persistence = persistence.clone();
+
+            tokio::spawn(async move {
+                let result = persistence
+                    .handle_validate_read_receipt(
+                        project_id,
+                        conversation_id,
+                        reader_user_id,
+                        through_message_id,
+                    )
+                    .await;
+                let _ = respond_to.send(result);
+            });
+        } else {
+            let _ = respond_to.send(Err(crate::chat::ReadReceiptError::rejected(
+                "Persistence not available",
+            )));
+        }
+    }
+
+    /// Notifies the peer and persists the cursor concurrently.
+    ///
+    /// The notification is queued before the persistence task is spawned, so
+    /// the peer never waits on the database. Persistence still runs after
+    /// validation, and its result is what acknowledges the reader, so a
+    /// receipt the reader believes is durable really is.
+    #[cfg(feature = "persistence")]
+    pub async fn handle_commit_read_receipt(
+        &mut self,
+        notify_user: TenantUserId,
+        conversation_id: String,
+        reader: TenantUserId,
+        through_message_id: uuid::Uuid,
+        through_timestamp: i64,
+        respond_to: oneshot::Sender<super::ReadReceiptResult<uuid::Uuid>>,
+    ) {
+        let notification = ChatMessage::ConversationRead {
+            conversation_id: conversation_id.clone(),
+            reader: reader.clone(),
+            through_message_id,
+            through_timestamp,
+        };
+
+        match self.users.get(&notify_user).cloned() {
+            Some(sender) => match sender.try_send(notification) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!(
+                        "Read receipt recipient {} queue is full, dropping notification",
+                        notify_user
+                    );
+                    crate::metrics::Metrics::websocket_message_dropped("read_receipt_queue_full");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    debug!("Read receipt recipient {} channel is closed", notify_user);
+                    crate::metrics::Metrics::websocket_message_dropped(
+                        "read_receipt_channel_closed",
+                    );
+                    self.remove_user(&notify_user);
+                }
+            },
+            None => {
+                debug!("Read receipt recipient {} is offline", notify_user);
+                crate::metrics::Metrics::websocket_message_dropped(
+                    "read_receipt_recipient_offline",
+                );
+            }
+        }
+
+        if let Some(persistence) = &self.persistence {
+            let persistence = persistence.clone();
+            let project_id = reader.project_id.clone();
+            let reader_user_id = reader.user_id.clone();
+
+            tokio::spawn(async move {
+                let result = persistence
+                    .handle_mark_conversation_read(
+                        project_id,
+                        conversation_id,
+                        reader_user_id,
+                        through_message_id,
+                    )
+                    .await;
+                let _ = respond_to.send(result);
+            });
+        } else {
+            let _ = respond_to.send(Err(crate::chat::ReadReceiptError::rejected(
+                "Persistence not available",
+            )));
         }
     }
 }

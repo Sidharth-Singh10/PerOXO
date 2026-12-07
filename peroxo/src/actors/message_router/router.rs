@@ -148,6 +148,42 @@ impl MessageRouter {
                     )
                     .await;
                 }
+                #[cfg(feature = "persistence")]
+                RouterMessage::ValidateReadReceipt {
+                    project_id,
+                    conversation_id,
+                    reader_user_id,
+                    through_message_id,
+                    respond_to,
+                } => {
+                    self.handle_validate_read_receipt(
+                        project_id,
+                        conversation_id,
+                        reader_user_id,
+                        through_message_id,
+                        respond_to,
+                    )
+                    .await;
+                }
+                #[cfg(feature = "persistence")]
+                RouterMessage::CommitReadReceipt {
+                    notify_user,
+                    conversation_id,
+                    reader,
+                    through_message_id,
+                    through_timestamp,
+                    respond_to,
+                } => {
+                    self.handle_commit_read_receipt(
+                        notify_user,
+                        conversation_id,
+                        reader,
+                        through_message_id,
+                        through_timestamp,
+                        respond_to,
+                    )
+                    .await;
+                }
                         },
                         None => break,
                     }

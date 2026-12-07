@@ -9,15 +9,26 @@ use crate::chat_service::GetPaginatedRoomMessagesRequest;
 use crate::chat_service::GetPaginatedRoomMessagesResponse;
 use crate::chat_service::GetSertConversationRequest;
 use crate::chat_service::GetSertConversationResponse;
+use crate::chat_service::MarkConversationReadRequest;
+use crate::chat_service::MarkConversationReadResponse;
+use crate::chat_service::ReadCursor as ProtoReadCursor;
 use crate::chat_service::RoomMessage;
 use crate::chat_service::SyncMessagesRequest;
 use crate::chat_service::SyncMessagesResponse;
+use crate::chat_service::ValidateReadReceiptRequest;
+use crate::chat_service::ValidateReadReceiptResponse;
 use crate::chat_service::WriteRoomMessageRequest;
 use crate::chat_service::WriteRoomMessageResponse;
+use crate::queries::ReadCursor as StoredReadCursor;
+use crate::queries::ReadReceiptTarget;
+use crate::queries::advance_read_cursor;
 use crate::queries::fetch_messages_after;
 use crate::queries::fetch_paginated_room_messages;
+use crate::queries::fetch_read_cursors;
+use crate::queries::fetch_read_receipt_target;
 use crate::queries::getsert_conversation_id;
 use crate::queries::is_conversation_participant;
+use crate::queries::message_write_timestamp;
 use crate::queries::write_direct_message;
 use crate::queries::write_room_message;
 use crate::utils::DbRoomMessageEx;
@@ -87,6 +98,158 @@ async fn authorize_conversation(
         Err(e) => {
             tracing::error!("conversation membership lookup failed: {e}");
             Err("Internal error".to_string())
+        }
+    }
+}
+
+/// A read receipt that cannot be accepted, classified so the gateway knows
+/// whether retrying the same receipt could ever succeed.
+enum ReceiptRejection {
+    /// The request may succeed later (for example the message is still being
+    /// persisted, or the database is temporarily unavailable).
+    Retryable(String),
+    /// The request is invalid and retrying it changes nothing.
+    Rejected(String),
+}
+
+impl ReceiptRejection {
+    fn retryable(&self) -> bool {
+        matches!(self, ReceiptRejection::Retryable(_))
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            ReceiptRejection::Retryable(message) | ReceiptRejection::Rejected(message) => message,
+        }
+    }
+}
+
+/// Pure input checks for a read receipt, split out so they are testable
+/// without a database.
+fn parse_receipt_input(
+    project_id: &str,
+    conversation_id: &str,
+    reader_user_id: &str,
+    through_message_id: &str,
+) -> Result<Uuid, ReceiptRejection> {
+    if !within_id_bound(project_id) || !within_id_bound(reader_user_id) {
+        return Err(ReceiptRejection::Rejected(
+            "project_id and reader_user_id are required".to_string(),
+        ));
+    }
+
+    if !within_id_bound(conversation_id) {
+        return Err(ReceiptRejection::Rejected(
+            "conversation_id is required".to_string(),
+        ));
+    }
+
+    let message_id = Uuid::parse_str(through_message_id)
+        .map_err(|_| ReceiptRejection::Rejected("Invalid through_message_id".to_string()))?;
+
+    // A cursor is ordered by the uuid's embedded timestamp, so only a
+    // server-issued v1 message id can be one.
+    if message_write_timestamp(message_id).is_none() {
+        return Err(ReceiptRejection::Rejected(
+            "through_message_id must be a server message id".to_string(),
+        ));
+    }
+
+    Ok(message_id)
+}
+
+/// Returns the user to notify for a receipt pointing at `target`.
+///
+/// A cursor may point at either participant's message: reporting the newest
+/// displayed message is the natural client behaviour, and reading your own
+/// message still implies you read everything before it. The notification
+/// always goes to the *other* participant, never to whoever the reader picks.
+fn notification_recipient<'a>(
+    target: &'a ReadReceiptTarget,
+    reader_user_id: &str,
+) -> Result<&'a str, ReceiptRejection> {
+    if target.sender_id == reader_user_id && target.recipient_id != reader_user_id {
+        return Ok(&target.recipient_id);
+    }
+
+    if target.recipient_id == reader_user_id && target.sender_id != reader_user_id {
+        return Ok(&target.sender_id);
+    }
+
+    Err(ReceiptRejection::Rejected(
+        "message does not belong to this reader".to_string(),
+    ))
+}
+
+/// Validates a receipt without writing anything.
+///
+/// A receipt is only meaningful when the reader is a participant of the
+/// conversation and the cursor message is one of that conversation's two
+/// endpoints. A reader cannot acknowledge a message from another conversation
+/// or tenant, and cannot claim to have read a message they never received.
+async fn validate_read_target(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    reader_user_id: &str,
+    through_message_id: Uuid,
+) -> Result<ReadReceiptTarget, ReceiptRejection> {
+    match is_conversation_participant(session, project_id, conversation_id, reader_user_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ReceiptRejection::Rejected(
+                "Not a participant of this conversation".to_string(),
+            ));
+        }
+        Err(e) => {
+            tracing::error!("conversation membership lookup failed: {e}");
+            return Err(ReceiptRejection::Retryable("Internal error".to_string()));
+        }
+    }
+
+    match fetch_read_receipt_target(session, project_id, conversation_id, through_message_id).await
+    {
+        Ok(Some(target)) => {
+            // Loading the message and checking its endpoints in the same
+            // request keeps a guessed conversation id from vouching for a
+            // message that lives somewhere else.
+            notification_recipient(&target, reader_user_id)?;
+            Ok(target)
+        }
+        // The client can see a live message before its write is durable.
+        // Rejecting with a retryable error lets the client retry instead of
+        // losing the receipt.
+        Ok(None) => Err(ReceiptRejection::Retryable(
+            "message is not persisted yet".to_string(),
+        )),
+        Err(e) => {
+            tracing::error!("read receipt target lookup failed: {e}");
+            Err(ReceiptRejection::Retryable("Internal error".to_string()))
+        }
+    }
+}
+
+fn to_proto_cursor(cursor: StoredReadCursor) -> ProtoReadCursor {
+    ProtoReadCursor {
+        user_id: cursor.user_id,
+        through_message_id: cursor.through_message_id.to_string(),
+        through_timestamp: cursor.through_timestamp.0,
+        read_at: cursor.read_at.0,
+    }
+}
+
+/// Read state is secondary to the messages themselves: a failed lookup must
+/// not fail a history or sync request, so callers degrade to "nothing known".
+async fn read_state_or_empty(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+) -> Vec<ProtoReadCursor> {
+    match fetch_read_cursors(session, project_id, conversation_id).await {
+        Ok(cursors) => cursors.into_iter().map(to_proto_cursor).collect(),
+        Err(e) => {
+            tracing::error!("read cursor lookup failed: {e}");
+            Vec::new()
         }
     }
 }
@@ -385,6 +548,7 @@ impl ChatService for ChatServiceImpl {
                         error_message: "Invalid cursor_message_id".to_string(),
                         messages: Vec::new(),
                         next_cursor: String::new(),
+                        read_state: Vec::new(),
                     }));
                 }
             }
@@ -396,6 +560,7 @@ impl ChatService for ChatServiceImpl {
                 error_message: "project_id and conversation_id are required".to_string(),
                 messages: Vec::new(),
                 next_cursor: String::new(),
+                read_state: Vec::new(),
             }));
         }
 
@@ -412,8 +577,12 @@ impl ChatService for ChatServiceImpl {
                 error_message: reason,
                 messages: Vec::new(),
                 next_cursor: String::new(),
+                read_state: Vec::new(),
             }));
         }
+
+        let read_state =
+            read_state_or_empty(&self.session, &req.project_id, &req.conversation_id).await;
 
         match fetch_paginated_messages(&self.session, &req.project_id, &req.conversation_id, cursor)
             .await
@@ -443,6 +612,7 @@ impl ChatService for ChatServiceImpl {
                     error_message: String::new(),
                     messages,
                     next_cursor,
+                    read_state,
                 };
 
                 Ok(Response::new(response))
@@ -453,6 +623,7 @@ impl ChatService for ChatServiceImpl {
                     error_message: internal_error("get_paginated_messages failed", &e),
                     messages: Vec::new(),
                     next_cursor: String::new(),
+                    read_state: Vec::new(),
                 };
                 Ok(Response::new(response))
             }
@@ -603,6 +774,7 @@ impl ChatService for ChatServiceImpl {
                     success: false,
                     error_message: "Invalid last_message_id".to_string(),
                     messages: Vec::new(),
+                    read_state: Vec::new(),
                 }));
             }
         };
@@ -613,6 +785,7 @@ impl ChatService for ChatServiceImpl {
                 success: false,
                 error_message: "project_id and conversation_id are required".to_string(),
                 messages: Vec::new(),
+                read_state: Vec::new(),
             }));
         }
 
@@ -628,8 +801,15 @@ impl ChatService for ChatServiceImpl {
                 success: false,
                 error_message: reason,
                 messages: Vec::new(),
+                read_state: Vec::new(),
             }));
         }
+
+        // Read state is fetched for both participants, including when there
+        // are no new messages: that is how a sender restores seen ticks after
+        // missing the live notification.
+        let read_state =
+            read_state_or_empty(&self.session, &req.project_id, &req.conversation_id).await;
 
         // 3. Fetch Messages
         match fetch_messages_after(
@@ -658,6 +838,7 @@ impl ChatService for ChatServiceImpl {
                     success: true,
                     error_message: String::new(),
                     messages,
+                    read_state,
                 };
                 Ok(Response::new(response))
             }
@@ -666,8 +847,178 @@ impl ChatService for ChatServiceImpl {
                     success: false,
                     error_message: internal_error("sync_messages failed", &e),
                     messages: Vec::new(),
+                    read_state: Vec::new(),
                 };
                 Ok(Response::new(response))
+            }
+        }
+    }
+
+    async fn validate_read_receipt(
+        &self,
+        request: Request<ValidateReadReceiptRequest>,
+    ) -> Result<Response<ValidateReadReceiptResponse>, Status> {
+        let req = request.into_inner();
+
+        let message_id = match parse_receipt_input(
+            &req.project_id,
+            &req.conversation_id,
+            &req.reader_user_id,
+            &req.through_message_id,
+        ) {
+            Ok(message_id) => message_id,
+            Err(rejection) => {
+                return Ok(Response::new(ValidateReadReceiptResponse {
+                    success: false,
+                    error_message: rejection.message().to_string(),
+                    retryable: rejection.retryable(),
+                    notify_user_id: String::new(),
+                    through_message_id: String::new(),
+                    through_timestamp: 0,
+                }));
+            }
+        };
+
+        match validate_read_target(
+            &self.session,
+            &req.project_id,
+            &req.conversation_id,
+            &req.reader_user_id,
+            message_id,
+        )
+        .await
+        {
+            Ok(target) => {
+                let notify_user = notification_recipient(&target, &req.reader_user_id)
+                    .map_err(|rejection| rejection.message().to_string());
+
+                match notify_user {
+                    Ok(notify_user_id) => Ok(Response::new(ValidateReadReceiptResponse {
+                        success: true,
+                        error_message: String::new(),
+                        retryable: false,
+                        // Only the other participant may be told about the
+                        // read; the reader cannot choose the recipient.
+                        notify_user_id: notify_user_id.to_string(),
+                        through_message_id: message_id.to_string(),
+                        through_timestamp: target.created_at.0,
+                    })),
+                    Err(error_message) => Ok(Response::new(ValidateReadReceiptResponse {
+                        success: false,
+                        error_message,
+                        retryable: false,
+                        notify_user_id: String::new(),
+                        through_message_id: String::new(),
+                        through_timestamp: 0,
+                    })),
+                }
+            }
+            Err(rejection) => Ok(Response::new(ValidateReadReceiptResponse {
+                success: false,
+                error_message: rejection.message().to_string(),
+                retryable: rejection.retryable(),
+                notify_user_id: String::new(),
+                through_message_id: String::new(),
+                through_timestamp: 0,
+            })),
+        }
+    }
+
+    async fn mark_conversation_read(
+        &self,
+        request: Request<MarkConversationReadRequest>,
+    ) -> Result<Response<MarkConversationReadResponse>, Status> {
+        let req = request.into_inner();
+
+        let message_id = match parse_receipt_input(
+            &req.project_id,
+            &req.conversation_id,
+            &req.reader_user_id,
+            &req.through_message_id,
+        ) {
+            Ok(message_id) => message_id,
+            Err(rejection) => {
+                return Ok(Response::new(MarkConversationReadResponse {
+                    success: false,
+                    error_message: rejection.message().to_string(),
+                    retryable: rejection.retryable(),
+                    through_message_id: String::new(),
+                }));
+            }
+        };
+
+        // Validation is repeated here so that a direct gRPC call cannot write
+        // a cursor for a conversation or message the reader does not own.
+        let target = match validate_read_target(
+            &self.session,
+            &req.project_id,
+            &req.conversation_id,
+            &req.reader_user_id,
+            message_id,
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(rejection) => {
+                return Ok(Response::new(MarkConversationReadResponse {
+                    success: false,
+                    error_message: rejection.message().to_string(),
+                    retryable: rejection.retryable(),
+                    through_message_id: String::new(),
+                }));
+            }
+        };
+
+        if let Err(e) = advance_read_cursor(
+            &self.session,
+            &req.project_id,
+            &req.conversation_id,
+            &req.reader_user_id,
+            message_id,
+            target.created_at,
+        )
+        .await
+        {
+            tracing::error!("failed to advance read cursor: {e}");
+            return Ok(Response::new(MarkConversationReadResponse {
+                success: false,
+                error_message: "Internal error".to_string(),
+                retryable: true,
+                through_message_id: String::new(),
+            }));
+        }
+
+        // Acknowledge with the stored cursor, which can be ahead of this
+        // receipt when receipts arrive out of order.
+        match fetch_read_cursors(&self.session, &req.project_id, &req.conversation_id).await {
+            Ok(cursors) => {
+                let stored = cursors
+                    .into_iter()
+                    .find(|cursor| cursor.user_id == req.reader_user_id);
+
+                match stored {
+                    Some(cursor) => Ok(Response::new(MarkConversationReadResponse {
+                        success: true,
+                        error_message: String::new(),
+                        retryable: false,
+                        through_message_id: cursor.through_message_id.to_string(),
+                    })),
+                    None => Ok(Response::new(MarkConversationReadResponse {
+                        success: false,
+                        error_message: "read cursor is not visible yet".to_string(),
+                        retryable: true,
+                        through_message_id: String::new(),
+                    })),
+                }
+            }
+            Err(e) => {
+                tracing::error!("failed to read back cursor after write: {e}");
+                Ok(Response::new(MarkConversationReadResponse {
+                    success: false,
+                    error_message: "Internal error".to_string(),
+                    retryable: true,
+                    through_message_id: String::new(),
+                }))
             }
         }
     }
@@ -698,5 +1049,64 @@ mod tests {
         assert!(within_content_bound("hello"));
         assert!(within_content_bound(&"a".repeat(MAX_CONTENT_CHARS)));
         assert!(!within_content_bound(&"a".repeat(MAX_CONTENT_CHARS + 1)));
+    }
+
+    fn receipt_target(sender: &str, recipient: &str) -> ReadReceiptTarget {
+        ReadReceiptTarget {
+            sender_id: sender.to_string(),
+            recipient_id: recipient.to_string(),
+            created_at: CqlTimestamp(0),
+        }
+    }
+
+    #[test]
+    fn read_receipts_notify_the_other_participant() {
+        // Alice's message read by Bob: notify Alice.
+        let from_alice = receipt_target("alice", "bob");
+        assert_eq!(
+            notification_recipient(&from_alice, "bob").ok(),
+            Some("alice")
+        );
+
+        // Bob may report his own newest message as the cursor; Bob is still
+        // the reader, so Alice is the one notified.
+        assert_eq!(
+            notification_recipient(&from_alice, "alice").ok(),
+            Some("bob")
+        );
+
+        // Outsiders and self-conversations are invalid.
+        assert!(notification_recipient(&from_alice, "carol").is_err());
+        assert!(notification_recipient(&receipt_target("alice", "alice"), "alice").is_err());
+    }
+
+    #[test]
+    fn receipt_input_requires_ids_and_a_server_message_uuid() {
+        let node = [9, 8, 7, 6, 5, 4];
+        let message_id = Uuid::now_v1(&node).to_string();
+
+        assert!(parse_receipt_input("proj", "conv", "bob", &message_id).is_ok());
+
+        assert!(matches!(
+            parse_receipt_input("", "conv", "bob", &message_id),
+            Err(ReceiptRejection::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_receipt_input("proj", "", "bob", &message_id),
+            Err(ReceiptRejection::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_receipt_input("proj", "conv", "", &message_id),
+            Err(ReceiptRejection::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_receipt_input("proj", "conv", "bob", "not-a-uuid"),
+            Err(ReceiptRejection::Rejected(_))
+        ));
+        // A v4 id has no embedded time, so it cannot order a cursor.
+        assert!(matches!(
+            parse_receipt_input("proj", "conv", "bob", &Uuid::new_v4().to_string()),
+            Err(ReceiptRejection::Rejected(_))
+        ));
     }
 }

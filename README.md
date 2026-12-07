@@ -9,6 +9,7 @@ By employing a distributed microservices architecture (Auth Service, Chat Servic
 - **Full-duplex WebSocket support** using `axum` and `tokio-tungstenite`
 - **User session management** with deeply isolated actor-style components
 - **Direct messaging** with sub-millisecond routing latency
+- **Read receipts** (seen / blue ticks) for direct messages, stored as a monotonic per-conversation cursor ([details](docs/READ_RECEIPTS.md))
 - **Concurrency-safe** message processing strictly via `tokio::mpsc` and `oneshot` (No Mutexes)
 - **Clean modular microservices** (ConnectionManager, UserSession, MessageRouter, along with standalone Auth & User services)
 - **Asynchronous messaging** using RabbitMQ for offloaded, non-blocking background task processing

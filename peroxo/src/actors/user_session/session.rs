@@ -251,6 +251,54 @@ impl UserSession {
                             error!("Failed to handle direct message: {}", e);
                         }
                     }
+                    Ok(ChatMessage::MarkConversationRead {
+                        conversation_id,
+                        through_message_id,
+                    }) => {
+                        if crate::validate::validate_conversation_id(&conversation_id).is_err() {
+                            Metrics::websocket_message_dropped("invalid_input");
+                            let _ = ack_sender
+                                .send(ChatMessage::ReadReceiptAck {
+                                    conversation_id,
+                                    through_message_id,
+                                    status: crate::chat::ReadReceiptStatus::Failed(
+                                        "invalid conversation_id".to_string(),
+                                    ),
+                                })
+                                .await;
+                            continue;
+                        }
+
+                        #[cfg(feature = "persistence")]
+                        {
+                            if let Err(e) = handlers::handle_mark_conversation_read(
+                                tenant_user_id_clone.clone(),
+                                conversation_id,
+                                through_message_id,
+                                &router_sender_clone,
+                                &ack_sender,
+                            )
+                            .await
+                            {
+                                error!("Failed to handle read receipt: {}", e);
+                            }
+                        }
+
+                        // Read receipts are intentionally Scylla-only; saying
+                        // so is better than silently pretending they worked.
+                        #[cfg(not(feature = "persistence"))]
+                        {
+                            let _ = ack_sender
+                                .send(ChatMessage::ReadReceiptAck {
+                                    conversation_id,
+                                    through_message_id,
+                                    status: crate::chat::ReadReceiptStatus::Failed(
+                                        "read receipts require the persistence backend".to_string(),
+                                    ),
+                                })
+                                .await;
+                        }
+                    }
                     #[cfg(feature = "persistence")]
                     Ok(ChatMessage::GetPaginatedMessages {
                         project_id: _,
@@ -265,6 +313,7 @@ impl UserSession {
                                     messages: Vec::new(),
                                     has_more: false,
                                     next_cursor: None,
+                                    read_state: Vec::new(),
                                 })
                                 .await;
                             continue;
@@ -297,6 +346,7 @@ impl UserSession {
                                             next_cursor: paginated_response.next_cursor.and_then(
                                                 |cursor| uuid::Uuid::parse_str(&cursor).ok(),
                                             ),
+                                            read_state: paginated_response.read_state,
                                         };
                                         let _ = ack_sender_clone.send(response_msg).await;
                                     }
@@ -313,6 +363,7 @@ impl UserSession {
                                                 messages: Vec::new(),
                                                 has_more: false,
                                                 next_cursor: None,
+                                                read_state: Vec::new(),
                                             })
                                             .await;
                                     }
@@ -386,6 +437,7 @@ impl UserSession {
                             let _ = ack_sender
                                 .send(ChatMessage::SyncMessagesResponse {
                                     messages: Vec::new(),
+                                    read_state: Vec::new(),
                                 })
                                 .await;
                             continue;
@@ -411,9 +463,11 @@ impl UserSession {
                             let ack_sender_clone = ack_sender.clone();
                             tokio::spawn(async move {
                                 match tokio::time::timeout(QUERY_TIMEOUT, response).await {
-                                    Ok(Ok(Ok(messages))) => {
-                                        let response_msg =
-                                            ChatMessage::SyncMessagesResponse { messages };
+                                    Ok(Ok(Ok((messages, read_state)))) => {
+                                        let response_msg = ChatMessage::SyncMessagesResponse {
+                                            messages,
+                                            read_state,
+                                        };
                                         let _ = ack_sender_clone.send(response_msg).await;
                                     }
                                     Ok(Ok(Err(e))) => {
@@ -427,6 +481,7 @@ impl UserSession {
                                         let _ = ack_sender_clone
                                             .send(ChatMessage::SyncMessagesResponse {
                                                 messages: Vec::new(),
+                                                read_state: Vec::new(),
                                             })
                                             .await;
                                     }

@@ -32,6 +32,15 @@ service ChatService {
   rpc GetSertConversation(GetSertConversationRequest)
   returns (GetSertConversationResponse);
 
+  // Validate a read receipt before it is routed or persisted. Read-only:
+  // the gateway calls this first so a bogus receipt can never notify anyone.
+  rpc ValidateReadReceipt(ValidateReadReceiptRequest)
+  returns (ValidateReadReceiptResponse);
+
+  // Durably advance the reader's read cursor for a conversation.
+  rpc MarkConversationRead(MarkConversationReadRequest)
+  returns (MarkConversationReadResponse);
+
 }
 
 message WriteDMRequest {
@@ -108,6 +117,9 @@ message GetPaginatedMessagesResponse {
   string                 error_message = 2;
   repeated DirectMessage messages      = 3;
   string                 next_cursor   = 4;
+  // Durable read cursors for both participants, so a reconnecting sender can
+  // restore delivered/seen state without replaying live notifications.
+  repeated ReadCursor    read_state    = 5;
 }
 
 message DirectMessage {
@@ -166,6 +178,7 @@ message SyncMessagesResponse {
   bool                   success       = 1;
   string                 error_message = 2;
   repeated DirectMessage messages      = 3;
+  repeated ReadCursor    read_state    = 4;
 }
 
 message GetSertConversationRequest {
@@ -181,4 +194,54 @@ message GetSertConversationResponse {
   string error_message   = 2;
   string conversation_id = 3;
   bool   created_new     = 4; // Useful for UI to know if they should show an empty chat
+}
+
+// A participant's durable read cursor: "this user has read the conversation
+// through `through_message_id`". An empty cursor means nothing is confirmed
+// read yet.
+message ReadCursor {
+  string user_id            = 1;
+  string through_message_id = 2;
+  int64  read_at            = 3;
+  // Created-at of the cursor message, so clients can order their own
+  // outgoing messages against the cursor without parsing timeuuids.
+  int64  through_timestamp  = 4;
+}
+
+message ValidateReadReceiptRequest {
+  string project_id         = 1;
+  string conversation_id    = 2;
+  // Authenticated reader; must be the recipient of `through_message_id`.
+  string reader_user_id     = 3;
+  string through_message_id = 4;
+}
+
+message ValidateReadReceiptResponse {
+  bool   success            = 1;
+  string error_message      = 2;
+  // True when the caller may retry the same receipt later (for example the
+  // message is not persisted yet). False for permanently invalid receipts.
+  bool   retryable          = 3;
+  // Sender of `through_message_id`: the only user allowed to be notified.
+  string notify_user_id     = 4;
+  string through_message_id = 5;
+  // Created-at of `through_message_id`, used by the sender's client to place
+  // the cursor without parsing a timeuuid.
+  int64  through_timestamp  = 6;
+}
+
+message MarkConversationReadRequest {
+  string project_id         = 1;
+  string conversation_id    = 2;
+  // Authenticated reader; the server never trusts a client-supplied peer.
+  string reader_user_id     = 3;
+  string through_message_id = 4;
+}
+
+message MarkConversationReadResponse {
+  bool   success            = 1;
+  string error_message      = 2;
+  bool   retryable          = 3;
+  // Authoritative cursor after the write; never behind the stored cursor.
+  string through_message_id = 4;
 }

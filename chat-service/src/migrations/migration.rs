@@ -80,7 +80,36 @@ impl DatabaseMigrations {
         self.create_conversation_members_table().await?;
         self.create_room_messages_table().await?;
         self.create_project_rooms_table().await?;
+        self.create_conversation_read_state_table().await?;
 
+        Ok(())
+    }
+
+    /// Durable read receipts for one-to-one conversations.
+    ///
+    /// One row per `(conversation, reader)` rather than a flag on every
+    /// message: the value is the newest message the reader confirmed as seen,
+    /// so a read receipt is a cursor that only moves forward. Writes carry a
+    /// timestamp derived from the message's timeuuid (see `queries.rs`), which
+    /// makes an older receipt lose to a newer one under Scylla's last-write-
+    /// wins rule without a read-modify-write round trip.
+    async fn create_conversation_read_state_table(&self) -> Result<(), Box<dyn Error>> {
+        let query = r#"
+            CREATE TABLE IF NOT EXISTS conversation_read_state (
+                project_id text,
+                conversation_id text,
+                reader_id text,
+                through_message_id timeuuid,
+                through_timestamp timestamp,
+                updated_at timestamp,
+                PRIMARY KEY ((project_id, conversation_id), reader_id)
+            )
+        "#;
+
+        println!("Creating table 'conversation_read_state'...");
+        let prepared = self.session.prepare(query).await?;
+        self.session.execute_unpaged(&prepared, &[]).await?;
+        println!("Table 'conversation_read_state' created successfully");
         Ok(())
     }
 

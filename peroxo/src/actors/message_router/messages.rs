@@ -7,6 +7,20 @@ use crate::{
 
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(feature = "persistence")]
+pub type SyncMessagesResult = Result<
+    (
+        Vec<crate::chat::ResponseDirectMessage>,
+        Vec<crate::chat::ConversationReadCursor>,
+    ),
+    String,
+>;
+
+/// Read-receipt operations share one failure type so the router, session, and
+/// persistence layers all report retryability the same way.
+#[cfg(feature = "persistence")]
+pub type ReadReceiptResult<T> = Result<T, crate::chat::ReadReceiptError>;
+
 #[derive(Debug)]
 pub enum RouterMessage {
     RegisterUser {
@@ -63,6 +77,27 @@ pub enum RouterMessage {
         caller_user_id: String,
         conversation_id: String,
         message_id: uuid::Uuid,
-        respond_to: oneshot::Sender<Result<Vec<crate::chat::ResponseDirectMessage>, String>>,
+        respond_to: oneshot::Sender<SyncMessagesResult>,
+    },
+
+    // Read receipt path. Validation is a separate round trip on purpose: no
+    // notification and no write may happen until the receipt is known good.
+    #[cfg(feature = "persistence")]
+    ValidateReadReceipt {
+        project_id: String,
+        conversation_id: String,
+        reader_user_id: String,
+        through_message_id: uuid::Uuid,
+        respond_to: oneshot::Sender<ReadReceiptResult<crate::chat::ValidatedReadReceipt>>,
+    },
+    #[cfg(feature = "persistence")]
+    CommitReadReceipt {
+        /// The other participant: the only user notified about the read.
+        notify_user: TenantUserId,
+        conversation_id: String,
+        reader: TenantUserId,
+        through_message_id: uuid::Uuid,
+        through_timestamp: i64,
+        respond_to: oneshot::Sender<ReadReceiptResult<uuid::Uuid>>,
     },
 }

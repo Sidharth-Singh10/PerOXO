@@ -5,14 +5,149 @@ use super::actor::PersistenceService;
 
 const GRPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+use crate::chat::{ReadReceiptError, ValidatedReadReceipt};
 #[cfg(feature = "persistence")]
 use crate::{
-    WriteDmRequest, WriteDmResponse, WriteRoomMessageRequest, WriteRoomMessageResponse,
-    chat::{PaginatedMessagesResponse, ResponseDirectMessage},
+    MarkConversationReadRequest, ValidateReadReceiptRequest, WriteDmRequest, WriteDmResponse,
+    WriteRoomMessageRequest, WriteRoomMessageResponse,
+    chat::{ConversationReadCursor, PaginatedMessagesResponse, ResponseDirectMessage},
     tenant::TenantUserId,
 };
 
 impl PersistenceService {
+    /// Validates a read receipt without writing or notifying anyone.
+    ///
+    /// Runs before either side effect so a malformed or spoofed receipt can
+    /// never reach the peer or the database. Read receipts are only
+    /// implemented on the Scylla backend.
+    #[allow(unreachable_code, unused_variables)]
+    pub async fn handle_validate_read_receipt(
+        &self,
+        project_id: String,
+        conversation_id: String,
+        reader_user_id: String,
+        through_message_id: uuid::Uuid,
+    ) -> Result<ValidatedReadReceipt, ReadReceiptError> {
+        let _permit =
+            self.semaphore.clone().acquire_owned().await.map_err(|e| {
+                ReadReceiptError::retryable(format!("persistence queue closed: {e}"))
+            })?;
+
+        #[cfg(feature = "mongo_db")]
+        {
+            return Err(ReadReceiptError::rejected(
+                "read receipts require the Scylla persistence backend",
+            ));
+        }
+
+        #[cfg(feature = "persistence")]
+        {
+            use tonic::Request;
+
+            let mut client = self.chat_service_client.clone();
+            let request = Request::new(ValidateReadReceiptRequest {
+                project_id,
+                conversation_id,
+                reader_user_id,
+                through_message_id: through_message_id.to_string(),
+            });
+
+            match tokio::time::timeout(GRPC_TIMEOUT, client.validate_read_receipt(request)).await {
+                Ok(Ok(response)) => {
+                    let response = response.into_inner();
+
+                    if response.success {
+                        let cursor =
+                            uuid::Uuid::parse_str(&response.through_message_id).map_err(|_| {
+                                ReadReceiptError::retryable("invalid cursor returned by server")
+                            })?;
+
+                        Ok(ValidatedReadReceipt {
+                            notify_user_id: response.notify_user_id,
+                            through_message_id: cursor,
+                            through_timestamp: response.through_timestamp,
+                        })
+                    } else if response.retryable {
+                        Err(ReadReceiptError::retryable(response.error_message))
+                    } else {
+                        Err(ReadReceiptError::rejected(response.error_message))
+                    }
+                }
+                Ok(Err(e)) => {
+                    error!("ValidateReadReceipt gRPC call failed: {}", e);
+                    Err(ReadReceiptError::retryable(format!(
+                        "gRPC call failed: {e}"
+                    )))
+                }
+                Err(_) => {
+                    error!("ValidateReadReceipt gRPC call timed out");
+                    Err(ReadReceiptError::retryable("gRPC call timed out"))
+                }
+            }
+        }
+    }
+
+    /// Durably advances the reader's cursor and returns the stored cursor.
+    #[allow(unreachable_code, unused_variables)]
+    pub async fn handle_mark_conversation_read(
+        &self,
+        project_id: String,
+        conversation_id: String,
+        reader_user_id: String,
+        through_message_id: uuid::Uuid,
+    ) -> Result<uuid::Uuid, ReadReceiptError> {
+        let _permit =
+            self.semaphore.clone().acquire_owned().await.map_err(|e| {
+                ReadReceiptError::retryable(format!("persistence queue closed: {e}"))
+            })?;
+
+        #[cfg(feature = "mongo_db")]
+        {
+            return Err(ReadReceiptError::rejected(
+                "read receipts require the Scylla persistence backend",
+            ));
+        }
+
+        #[cfg(feature = "persistence")]
+        {
+            use tonic::Request;
+
+            let mut client = self.chat_service_client.clone();
+            let request = Request::new(MarkConversationReadRequest {
+                project_id,
+                conversation_id,
+                reader_user_id,
+                through_message_id: through_message_id.to_string(),
+            });
+
+            match tokio::time::timeout(GRPC_TIMEOUT, client.mark_conversation_read(request)).await {
+                Ok(Ok(response)) => {
+                    let response = response.into_inner();
+
+                    if response.success {
+                        uuid::Uuid::parse_str(&response.through_message_id).map_err(|_| {
+                            ReadReceiptError::retryable("invalid cursor returned by server")
+                        })
+                    } else if response.retryable {
+                        Err(ReadReceiptError::retryable(response.error_message))
+                    } else {
+                        Err(ReadReceiptError::rejected(response.error_message))
+                    }
+                }
+                Ok(Err(e)) => {
+                    error!("MarkConversationRead gRPC call failed: {}", e);
+                    Err(ReadReceiptError::retryable(format!(
+                        "gRPC call failed: {e}"
+                    )))
+                }
+                Err(_) => {
+                    error!("MarkConversationRead gRPC call timed out");
+                    Err(ReadReceiptError::retryable("gRPC call timed out"))
+                }
+            }
+        }
+    }
+
     #[allow(unreachable_code, unused_variables)]
     pub async fn handle_persist_direct_message(
         &self,
@@ -268,12 +403,14 @@ impl PersistenceService {
                         };
 
                         let has_more = next_cursor.is_some();
+                        let read_state = map_read_state(get_paginated_response.read_state);
 
                         debug!("Successfully fetched {} paginated messages", messages.len());
                         Ok(PaginatedMessagesResponse {
                             messages,
                             next_cursor,
                             has_more,
+                            read_state,
                         })
                     } else {
                         error!(
@@ -392,6 +529,7 @@ impl PersistenceService {
             messages,
             next_cursor,
             has_more,
+            read_state: Vec::new(),
         })
     }
 
@@ -450,6 +588,7 @@ impl PersistenceService {
                         has_more: next_cursor.is_some(),
                         messages,
                         next_cursor,
+                        read_state: Vec::new(),
                     })
                 } else {
                     error!("Failed to fetch room messages: {}", response.error_message);
@@ -567,7 +706,7 @@ impl PersistenceService {
         caller_user_id: String,
         conversation_id: String,
         message_id: uuid::Uuid,
-    ) -> Result<Vec<crate::chat::ResponseDirectMessage>, String> {
+    ) -> Result<(Vec<ResponseDirectMessage>, Vec<ConversationReadCursor>), String> {
         let _permit = self
             .semaphore
             .clone()
@@ -606,12 +745,14 @@ impl PersistenceService {
                         })
                         .collect();
 
+                    let read_state = map_read_state(sync_response.read_state);
+
                     debug!(
                         "Successfully synced {} messages for conversation {}",
                         messages.len(),
                         conversation_id
                     );
-                    Ok(messages)
+                    Ok((messages, read_state))
                 } else {
                     error!("Failed to sync messages: {}", sync_response.error_message);
                     Err(sync_response.error_message)
@@ -627,4 +768,22 @@ impl PersistenceService {
             }
         }
     }
+}
+
+/// Translates proto read cursors into the gateway's wire types.
+#[cfg(feature = "persistence")]
+fn map_read_state(cursors: Vec<crate::ReadCursor>) -> Vec<ConversationReadCursor> {
+    cursors
+        .into_iter()
+        .filter_map(|cursor| {
+            let through_message_id = uuid::Uuid::parse_str(&cursor.through_message_id).ok()?;
+
+            Some(ConversationReadCursor {
+                user_id: cursor.user_id,
+                through_message_id,
+                through_timestamp: cursor.through_timestamp,
+                read_at: cursor.read_at,
+            })
+        })
+        .collect()
 }
