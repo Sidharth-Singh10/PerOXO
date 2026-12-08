@@ -22,6 +22,7 @@ use crate::chat_service::ValidateReadReceiptRequest;
 use crate::chat_service::ValidateReadReceiptResponse;
 use crate::chat_service::WriteRoomMessageRequest;
 use crate::chat_service::WriteRoomMessageResponse;
+use crate::conversation_isolation::canonical_pair;
 use crate::errors::backend_status;
 use crate::queries::Membership;
 use crate::queries::ReadCursor as StoredReadCursor;
@@ -34,6 +35,7 @@ use crate::queries::fetch_read_cursors;
 use crate::queries::fetch_read_receipt_target;
 use crate::queries::getsert_conversation_id;
 use crate::queries::message_write_timestamp;
+use crate::queries::ms_from_timeuuid;
 use crate::queries::verify_conversation_pair;
 use crate::queries::write_direct_message;
 use crate::queries::write_room_message;
@@ -48,9 +50,7 @@ use crate::{
         FetchUserConversationsRequest, FetchUserConversationsResponse, UserConversation,
         WriteDmRequest, WriteDmResponse, chat_service_server::ChatService,
     },
-    queries::{
-        fetch_conversation_history, fetch_paginated_messages, fetch_user_conversations_after,
-    },
+    queries::{fetch_conversation_history, fetch_paginated_messages, fetch_user_conversation_page},
 };
 use scylla::value::CqlTimestamp;
 use uuid::Uuid;
@@ -64,12 +64,6 @@ impl ChatServiceImpl {
     pub fn new(session: Arc<Session>, queries: Arc<crate::Queries>) -> Self {
         Self { session, queries }
     }
-}
-
-/// Logs the real cause and returns a generic message for the caller.
-fn internal_error(context: &str, error: &dyn std::fmt::Display) -> String {
-    tracing::error!("{context}: {error}");
-    "Internal error".to_string()
 }
 
 /// Bounds enforced again here, not only at the gateway: a caller holding the
@@ -488,15 +482,133 @@ async fn read_state_or_empty(
     conversation_id: &str,
     scope: &PairScope,
 ) -> Vec<ProtoReadCursor> {
-    match fetch_read_cursors(session, project_id, conversation_id).await {
-        Ok(cursors) => cursors
-            .into_iter()
-            .filter(|cursor| scope.is_member(&cursor.user_id))
-            .map(to_proto_cursor)
-            .collect(),
+    let cursors = match fetch_read_cursors(session, project_id, conversation_id).await {
+        Ok(cursors) => cursors,
         Err(e) => {
             tracing::error!("read cursor lookup failed: {e}");
-            Vec::new()
+            return Vec::new();
+        }
+    };
+
+    let mut visible = Vec::new();
+    for cursor in cursors {
+        // A cursor row only records a reader. Its target must be proven to
+        // belong to the authorised exact pair before any id or timestamp is
+        // returned: a historical cursor for a member can point at a foreign
+        // message in the same corrupted partition, and the write-time receipt
+        // check never ran for that row.
+        if !scope.is_member(&cursor.user_id) {
+            continue;
+        }
+        match fetch_read_receipt_target(
+            session,
+            project_id,
+            conversation_id,
+            cursor.through_message_id,
+        )
+        .await
+        {
+            Ok(Some(target)) if scope.contains(&target.sender_id, &target.recipient_id) => {
+                visible.push(to_proto_cursor(cursor));
+            }
+            Ok(Some(target)) => {
+                tracing::warn!(
+                    project_id,
+                    conversation_id,
+                    reader_user_id = %cursor.user_id,
+                    through_message_id = %cursor.through_message_id,
+                    sender_id = %target.sender_id,
+                    recipient_id = %target.recipient_id,
+                    "withholding read cursor: target is outside the authorised pair"
+                );
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    project_id,
+                    conversation_id,
+                    reader_user_id = %cursor.user_id,
+                    through_message_id = %cursor.through_message_id,
+                    "withholding read cursor: target message is missing"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    project_id,
+                    conversation_id,
+                    reader_user_id = %cursor.user_id,
+                    through_message_id = %cursor.through_message_id,
+                    error = %e,
+                    "withholding read cursor: target lookup failed"
+                );
+            }
+        }
+    }
+    visible
+}
+
+/// Returns a conversation-list timestamp only when the stored
+/// `last_message_id` is a message of the exact authorised pair.
+///
+/// The legacy frozen `last_message` column has no message id, so its target
+/// cannot be proven; it is treated as an unknown projection and omitted (0)
+/// rather than exposed. A missing, foreign, non-timeuuid, or unreadable target
+/// is also omitted. This keeps a corrupted projection from leaking a foreign
+/// timestamp through an otherwise exact pair.
+async fn validated_list_timestamp(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    scope: &PairScope,
+    last_message_id: Option<Uuid>,
+) -> i64 {
+    let Some(last_message_id) = last_message_id else {
+        tracing::warn!(
+            project_id,
+            conversation_id,
+            "omitting list projection: legacy frozen timestamp has no target proof"
+        );
+        return 0;
+    };
+    let Some(millis) = ms_from_timeuuid(last_message_id) else {
+        tracing::warn!(
+            project_id,
+            conversation_id,
+            %last_message_id,
+            "omitting list projection: last_message_id is not a timeuuid"
+        );
+        return 0;
+    };
+    match fetch_read_receipt_target(session, project_id, conversation_id, last_message_id).await {
+        Ok(Some(target)) if scope.contains(&target.sender_id, &target.recipient_id) => millis,
+        Ok(Some(target)) => {
+            tracing::warn!(
+                project_id,
+                conversation_id,
+                %last_message_id,
+                sender_id = %target.sender_id,
+                recipient_id = %target.recipient_id,
+                "omitting list projection: target is outside the authorised pair"
+            );
+            0
+        }
+        Ok(None) => {
+            tracing::warn!(
+                project_id,
+                conversation_id,
+                %last_message_id,
+                "omitting list projection: target message is missing"
+            );
+            0
+        }
+        Err(e) => {
+            tracing::error!(
+                project_id,
+                conversation_id,
+                %last_message_id,
+                error = %e,
+                "omitting list projection: target lookup failed"
+            );
+            0
         }
     }
 }
@@ -557,12 +669,24 @@ impl ChatService for ChatServiceImpl {
                 conversation_id,
                 created_new,
             })),
-            Err(e) => Ok(Response::new(GetSertConversationResponse {
-                success: false,
-                error_message: internal_error("get_sert_conversation failed", &e),
-                conversation_id: String::new(),
-                created_new: false,
-            })),
+            Err(e) => {
+                // A conditional-create timeout is ambiguous: the mapping may
+                // or may not have been written. Surface it as the transient
+                // status so the caller retries and re-resolves the same key;
+                // never downgrade to an upsert. Other failures keep the
+                // business envelope.
+                let status = backend_status("get_sert_conversation failed", &*e);
+                if status.code() == tonic::Code::Unavailable {
+                    Err(status)
+                } else {
+                    Ok(Response::new(GetSertConversationResponse {
+                        success: false,
+                        error_message: status.message().to_string(),
+                        conversation_id: String::new(),
+                        created_new: false,
+                    }))
+                }
+            }
         }
     }
 
@@ -654,17 +778,23 @@ impl ChatService for ChatServiceImpl {
         )
         .await
         {
-            Ok((verdict, _)) if verdict.is_exact() => {}
-            Ok((verdict, _)) => {
+            // The verified peer must be the requested recipient. A corrupted
+            // shared id can resolve a mapping for (sender, receiver) whose
+            // member rows belong to (sender, victim); "some pair containing the
+            // sender" must never authorise a write to the receiver.
+            Ok((verdict, Some(other))) if verdict.is_exact() && other == req.receiver_id => {}
+            Ok((verdict, other)) => {
                 tracing::error!(
                     project_id = %req.project_id,
                     conversation_id = %conversation_id,
                     sender_id = %req.sender_id,
+                    receiver_id = %req.receiver_id,
                     ?verdict,
-                    "refusing DM write: conversation mapping is not an exact pair"
+                    ?other,
+                    "refusing DM write: verified peer is not the requested recipient"
                 );
                 return Err(Status::failed_precondition(
-                    "conversation identity is ambiguous; message not written",
+                    "conversation identity does not match the requested recipient; message not written",
                 ));
             }
             Err(e) => {
@@ -725,7 +855,7 @@ impl ChatService for ChatServiceImpl {
         let mut after: Option<String> = None;
         let mut truncated = false;
         for page_index in 0..LIST_MAX_PAGES {
-            let page = fetch_user_conversations_after(
+            let page = fetch_user_conversation_page(
                 &self.session,
                 &tenant_id.project_id,
                 &tenant_id.user_id,
@@ -739,8 +869,9 @@ impl ChatService for ChatServiceImpl {
             }
             let page_len = page.len();
             let mut consumed = 0usize;
-            for (conversation_id, last_message) in page {
+            for row in page {
                 consumed += 1;
+                let conversation_id = row.conversation_id;
                 after = Some(conversation_id.clone());
                 match verify_conversation_pair(
                     &self.session,
@@ -750,10 +881,22 @@ impl ChatService for ChatServiceImpl {
                 )
                 .await
                 {
-                    Ok((verdict, _)) if verdict.is_exact() => {
+                    Ok((verdict, Some(other))) if verdict.is_exact() => {
+                        let scope = PairScope {
+                            caller: tenant_id.user_id.clone(),
+                            other,
+                        };
+                        let last_message = validated_list_timestamp(
+                            &self.session,
+                            &tenant_id.project_id,
+                            &conversation_id,
+                            &scope,
+                            row.last_message_id,
+                        )
+                        .await;
                         conversations.push(UserConversation {
                             conversation_id,
-                            last_message: last_message.0,
+                            last_message,
                         });
                     }
                     Ok((verdict, _)) => {
@@ -1297,7 +1440,9 @@ impl ChatService for ChatServiceImpl {
         }
 
         // Acknowledge with the stored cursor, which can be ahead of this
-        // receipt when receipts arrive out of order.
+        // receipt when receipts arrive out of order. The stored cursor may be
+        // an older row that won last-write-wins; validate its target before
+        // returning the id, or a foreign historical cursor would leak here.
         match fetch_read_cursors(&self.session, &req.project_id, &req.conversation_id).await {
             Ok(cursors) => {
                 let stored = cursors
@@ -1305,12 +1450,58 @@ impl ChatService for ChatServiceImpl {
                     .find(|cursor| cursor.user_id == req.reader_user_id);
 
                 match stored {
-                    Some(cursor) => Ok(Response::new(MarkConversationReadResponse {
-                        success: true,
-                        error_message: String::new(),
-                        retryable: false,
-                        through_message_id: cursor.through_message_id.to_string(),
-                    })),
+                    Some(cursor) => {
+                        let expected_pair = canonical_pair(&target.sender_id, &target.recipient_id);
+                        let valid = match fetch_read_receipt_target(
+                            &self.session,
+                            &req.project_id,
+                            &req.conversation_id,
+                            cursor.through_message_id,
+                        )
+                        .await
+                        {
+                            Ok(Some(cursor_target)) => {
+                                canonical_pair(
+                                    &cursor_target.sender_id,
+                                    &cursor_target.recipient_id,
+                                ) == expected_pair
+                            }
+                            Ok(None) => false,
+                            Err(e) => {
+                                tracing::error!(
+                                    project_id = %req.project_id,
+                                    conversation_id = %req.conversation_id,
+                                    reader_user_id = %req.reader_user_id,
+                                    error = %e,
+                                    "read-back cursor target lookup failed"
+                                );
+                                false
+                            }
+                        };
+
+                        if valid {
+                            Ok(Response::new(MarkConversationReadResponse {
+                                success: true,
+                                error_message: String::new(),
+                                retryable: false,
+                                through_message_id: cursor.through_message_id.to_string(),
+                            }))
+                        } else {
+                            tracing::warn!(
+                                project_id = %req.project_id,
+                                conversation_id = %req.conversation_id,
+                                reader_user_id = %req.reader_user_id,
+                                through_message_id = %cursor.through_message_id,
+                                "withholding read-back cursor: target is not the authorised pair"
+                            );
+                            Ok(Response::new(MarkConversationReadResponse {
+                                success: false,
+                                error_message: "read cursor is not visible yet".to_string(),
+                                retryable: true,
+                                through_message_id: String::new(),
+                            }))
+                        }
+                    }
                     None => Ok(Response::new(MarkConversationReadResponse {
                         success: false,
                         error_message: "read cursor is not visible yet".to_string(),

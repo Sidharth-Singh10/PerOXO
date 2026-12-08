@@ -7,7 +7,8 @@ use crate::conversation_isolation::{
 use scylla::{
     client::session::Session,
     statement::batch::{Batch, BatchType},
-    value::{CqlTimestamp, CqlTimeuuid},
+    statement::{SerialConsistency, Statement},
+    value::{CqlTimestamp, CqlTimeuuid, CqlValue, Row},
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -32,6 +33,18 @@ pub struct DirectMessage {
     pub client_message_id: Option<Uuid>,
 }
 
+/// One user-conversation row's projection inputs.
+///
+/// The frozen `last_message` column has no message id and therefore cannot be
+/// proven to belong to the conversation; the RPC treats it as an unknown
+/// projection rather than exposing it. `last_message_id` can be validated
+/// against the exact pair before its timestamp is exposed.
+pub struct ConversationProjection {
+    pub conversation_id: String,
+    pub frozen_last_message: Option<CqlTimestamp>,
+    pub last_message_id: Option<Uuid>,
+}
+
 pub async fn fetch_user_conversations(
     session: &Session,
     project_id: &str,
@@ -40,17 +53,16 @@ pub async fn fetch_user_conversations(
     fetch_user_conversations_after(session, project_id, user_id, None, 50).await
 }
 
-/// One keyset page of a user's conversations. `after` is the last
-/// `conversation_id` already examined. Containment filtering happens in the RPC
-/// layer, so a hidden row must not consume the whole window: the caller pages
-/// until it has enough verified rows or the partition is exhausted.
-pub async fn fetch_user_conversations_after(
+/// One keyset page of raw projection inputs. Containment and projection
+/// validation happen in the RPC layer, so a hidden or unverifiable row cannot
+/// consume the whole window or leak a timestamp.
+pub async fn fetch_user_conversation_page(
     session: &Session,
     project_id: &str,
     user_id: &str,
     after: Option<&str>,
     limit: i32,
-) -> Result<Vec<(String, CqlTimestamp)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ConversationProjection>, Box<dyn std::error::Error>> {
     let query = "SELECT conversation_id, last_message, last_message_id \
                  FROM affinity.user_conversations \
                  WHERE project_id = ? AND user_id = ? AND conversation_id > ? LIMIT ?";
@@ -68,15 +80,38 @@ pub async fn fetch_user_conversations_after(
 
     let mut conversations = Vec::new();
     for row_result in typed_rows {
-        let (conversation_id, last_message, last_message_id) = row_result?;
-        let last_message_id = last_message_id.map(Uuid::from);
-        conversations.push((
+        let (conversation_id, frozen_last_message, last_message_id) = row_result?;
+        conversations.push(ConversationProjection {
             conversation_id,
-            CqlTimestamp(effective_last_message(last_message, last_message_id)),
-        ));
+            frozen_last_message,
+            last_message_id: last_message_id.map(Uuid::from),
+        });
     }
 
     Ok(conversations)
+}
+
+/// Storage-helper view used by existing tests and non-RPC readers. It keeps
+/// the historical `max(frozen, id)` behaviour; the RPC deliberately does not
+/// expose an unvalidated projection.
+pub async fn fetch_user_conversations_after(
+    session: &Session,
+    project_id: &str,
+    user_id: &str,
+    after: Option<&str>,
+    limit: i32,
+) -> Result<Vec<(String, CqlTimestamp)>, Box<dyn std::error::Error>> {
+    Ok(
+        fetch_user_conversation_page(session, project_id, user_id, after, limit)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let effective =
+                    effective_last_message(row.frozen_last_message, row.last_message_id);
+                (row.conversation_id, CqlTimestamp(effective))
+            })
+            .collect(),
+    )
 }
 
 pub async fn fetch_conversation_history(
@@ -660,6 +695,11 @@ pub async fn advance_read_cursor(
 }
 
 /// Returns every participant's durable cursor for a conversation.
+///
+/// Bounded to ten rows. A healthy conversation has two; the bound keeps a
+/// corrupted partition from materializing an unbounded reader set. A caller
+/// whose cursor falls outside the bound is withheld by the read path rather
+/// than served without target validation.
 pub async fn fetch_read_cursors(
     session: &Session,
     project_id: &str,
@@ -669,7 +709,7 @@ pub async fn fetch_read_cursors(
         .query_unpaged(
             "SELECT reader_id, through_message_id, through_timestamp, updated_at \
              FROM affinity.conversation_read_state \
-             WHERE project_id = ? AND conversation_id = ?",
+             WHERE project_id = ? AND conversation_id = ? LIMIT 10",
             (project_id, conversation_id),
         )
         .await?;
@@ -782,6 +822,38 @@ pub async fn write_room_message(
     Ok(())
 }
 
+/// Test-only failpoint: runs after the mapping SELECT misses and before the
+/// conditional create. Integration tests install a one-shot hook that inserts a
+/// legacy/operator mapping at exactly that point, making the differing-candidate
+/// race deterministic.
+#[cfg(test)]
+pub(crate) type BeforeCreateHook =
+    Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) static BEFORE_CREATE_HOOK: std::sync::Mutex<Option<(String, BeforeCreateHook)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn run_before_create_hook(project_id: &str) {
+    let hook = {
+        let mut guard = BEFORE_CREATE_HOOK.lock().expect("failpoint mutex");
+        match guard.as_ref() {
+            Some((hook_project, _)) if hook_project == project_id => {
+                guard.take().map(|(_, hook)| hook)
+            }
+            // A hook installed for another test's project must not fire here.
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+#[cfg(not(test))]
+async fn run_before_create_hook(_project_id: &str) {}
+
 pub async fn getsert_conversation_id(
     session: &Session,
     project_id: &str,
@@ -844,28 +916,75 @@ pub async fn getsert_conversation_id(
         .into());
     }
 
-    let insert_query = r#"
-        INSERT INTO affinity.dm_lookup (project_id, user_id_1, user_id_2, conversation_id, created_at)
-        VALUES (?, ?, ?, ?, toTimestamp(now()))
-    "#;
+    // Deterministic failpoint for the differing-candidate race test (test-only;
+    // a no-op in production builds).
+    run_before_create_hook(project_id).await;
 
-    session
+    // Creation-only mapping insert. A plain upsert here would let two racing
+    // candidates overwrite each other, and would let a concurrent legacy or
+    // operator mapping be replaced. `IF NOT EXISTS` makes the first row win;
+    // the loser resolves whatever is stored instead of reminting or rekeying.
+    //
+    // This is the only new LWT in this branch. Existing message-claim LWTs are
+    // unchanged. LocalSerial is correct for this single-datacenter deployment;
+    // the write consistency is the configured business consistency (LocalQuorum
+    // in production, One in the single-node test suite).
+    let mut create = Statement::new(
+        "INSERT INTO affinity.dm_lookup \
+         (project_id, user_id_1, user_id_2, conversation_id, created_at) \
+         VALUES (?, ?, ?, ?, toTimestamp(now())) IF NOT EXISTS"
+            .to_string(),
+    );
+    create.set_consistency(crate::utils::write_consistency());
+    create.set_serial_consistency(Some(SerialConsistency::LocalSerial));
+
+    let result = session
         .query_unpaged(
-            insert_query,
+            create,
             (project_id, user_id_1, user_id_2, &new_conversation_id),
         )
         .await?;
 
-    insert_conversation_members(
-        session,
-        project_id,
-        &new_conversation_id,
-        user_id_1,
-        user_id_2,
-    )
-    .await?;
+    // Read `[applied]` and ignore whatever columns follow it: ScyllaDB sends
+    // `[applied]` plus the existing row, Cassandra sends only `[applied]`.
+    // A decode failure is not "not applied"; fail closed rather than falling
+    // back to an upsert.
+    let rows = result.into_rows_result()?;
+    let row = rows.first_row::<Row>()?;
+    let applied = match row.columns.first() {
+        Some(Some(CqlValue::Boolean(applied))) => *applied,
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected conditional-insert result: {other:?}"),
+            )
+            .into());
+        }
+    };
 
-    Ok((new_conversation_id, true))
+    if applied {
+        insert_conversation_members(
+            session,
+            project_id,
+            &new_conversation_id,
+            user_id_1,
+            user_id_2,
+        )
+        .await?;
+        return Ok((new_conversation_id, true));
+    }
+
+    // Lost the conditional insert. The stored mapping is authoritative; it may
+    // be the same v2 candidate (another same-pair writer) or a legacy/operator
+    // id inserted between our SELECT and the LWT. Never overwrite it.
+    let stored = fetch_dm_lookup_for_pair(session, project_id, user_id_1, user_id_2)
+        .await?
+        .ok_or_else(|| {
+            std::io::Error::other(
+                "conditional mapping insert was not applied but no stored mapping is readable",
+            )
+        })?;
+    Ok((stored.conversation_id, false))
 }
 
 /// Records both participants for a conversation.
@@ -902,6 +1021,14 @@ async fn insert_conversation_members(
 }
 
 /// Returns the recorded participants for a conversation.
+///
+/// Bounded to three rows. `user_id` is the clustering key, so three rows prove
+/// "at least three" and exactly two rows prove exactly two; a larger
+/// partition can never make a three-member set look like a pair. This avoids
+/// materializing an unbounded corrupted partition just to count it. The query
+/// uses the session's default consistency (the same as the other point reads);
+/// in production that is the configured write consistency, and the test suite
+/// runs at `One`.
 pub async fn fetch_conversation_members(
     session: &Session,
     project_id: &str,
@@ -910,7 +1037,7 @@ pub async fn fetch_conversation_members(
     let result = session
         .query_unpaged(
             "SELECT user_id FROM affinity.conversation_members \
-             WHERE project_id = ? AND conversation_id = ?",
+             WHERE project_id = ? AND conversation_id = ? LIMIT 3",
             (project_id, conversation_id),
         )
         .await?;

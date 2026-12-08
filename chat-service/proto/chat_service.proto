@@ -92,7 +92,9 @@ message FetchUserConversationsResponse {
   // True when the server stopped scanning before it could prove the user's
   // conversation partition was exhausted. The returned list is a bounded,
   // verified prefix, not a guaranteed complete list: the caller must not treat
-  // `conversations.len() < 50` as "no more conversations".
+  // `conversations.len() < 50` as "no more conversations". A server that
+  // predates this field leaves it false, so false is not a proof of
+  // completeness.
   bool                      truncated     = 4;
 }
 

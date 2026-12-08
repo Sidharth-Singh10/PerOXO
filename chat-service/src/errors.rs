@@ -144,6 +144,15 @@ mod tests {
                 required: 2,
                 write_type: scylla::errors::WriteType::Simple,
             },
+            // A CAS/LWT timeout is ambiguous: the condition may have been
+            // applied. It must be retryable so the caller re-resolves the same
+            // key instead of falling back to an upsert.
+            DbError::WriteTimeout {
+                consistency: Consistency::LocalQuorum,
+                received: 1,
+                required: 2,
+                write_type: scylla::errors::WriteType::Cas,
+            },
         ] {
             let error = execution_error(db_error.clone());
             assert_eq!(classify(&error), Class::Transient, "{db_error:?}");

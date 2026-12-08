@@ -108,12 +108,17 @@ async fn seed_pair(
     user_b: &str,
     conversation: &str,
 ) {
+    let (user_id_1, user_id_2) = if user_a < user_b {
+        (user_a, user_b)
+    } else {
+        (user_b, user_a)
+    };
     session
         .query_unpaged(
             "INSERT INTO affinity.dm_lookup \
              (project_id, user_id_1, user_id_2, conversation_id, created_at) \
              VALUES (?, ?, ?, ?, toTimestamp(now()))",
-            (project, user_a, user_b, conversation),
+            (project, user_id_1, user_id_2, conversation),
         )
         .await
         .expect("seed dm_lookup");
@@ -140,6 +145,31 @@ async fn seed_list_row(session: &Session, project: &str, user: &str, conversatio
         )
         .await
         .expect("seed user conversation");
+}
+
+async fn seed_list_row_with_projection(
+    session: &Session,
+    project: &str,
+    user: &str,
+    conversation: &str,
+    last_message: Option<CqlTimestamp>,
+    last_message_id: Option<Uuid>,
+) {
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.user_conversations \
+             (project_id, user_id, conversation_id, last_message, last_message_id) \
+             VALUES (?, ?, ?, ?, ?)",
+            (
+                project,
+                user,
+                conversation,
+                last_message,
+                last_message_id.map(CqlTimeuuid::from),
+            ),
+        )
+        .await
+        .expect("seed user conversation projection");
 }
 
 async fn insert_message(
@@ -200,11 +230,16 @@ async fn seed_read_state(
 // --- exact-key cleanup ------------------------------------------------------
 
 async fn delete_pair(session: &Session, project: &str, user_a: &str, user_b: &str) {
+    let (user_id_1, user_id_2) = if user_a < user_b {
+        (user_a, user_b)
+    } else {
+        (user_b, user_a)
+    };
     session
         .query_unpaged(
             "DELETE FROM affinity.dm_lookup \
              WHERE project_id = ? AND user_id_1 = ? AND user_id_2 = ?",
-            (project, user_a, user_b),
+            (project, user_id_1, user_id_2),
         )
         .await
         .expect("delete dm_lookup row");
@@ -439,6 +474,27 @@ async fn count_messages(session: &Session, project: &str, conversation: &str) ->
         .count()
 }
 
+async fn count_user_conversations(
+    session: &Session,
+    project: &str,
+    user: &str,
+    conversation: &str,
+) -> usize {
+    let rows = session
+        .query_unpaged(
+            "SELECT conversation_id FROM affinity.user_conversations \
+             WHERE project_id = ? AND user_id = ? AND conversation_id = ?",
+            (project, user, conversation),
+        )
+        .await
+        .expect("count user conversations");
+    rows.into_rows_result()
+        .expect("user conversation rows")
+        .rows::<(String,)>()
+        .expect("typed rows")
+        .count()
+}
+
 /// A read receipt must point at a message whose parties are exactly the
 /// authorised pair. A corrupted partition could hold a row whose recipient is a
 /// third user; notifying that user would leak the read event across pairs.
@@ -482,6 +538,64 @@ async fn read_receipt_rejects_a_cursor_message_outside_the_pair() {
     assert!(!cursor.success);
     assert!(!cursor.retryable);
 
+    delete_messages(&session, &project, &conversation).await;
+    delete_member(&session, &project, &conversation, "alice").await;
+    delete_member(&session, &project, &conversation, "bob").await;
+    delete_pair(&session, &project, "alice", "bob").await;
+}
+
+/// A mark-read acknowledgement must not return an older foreign cursor that won
+/// last-write-wins. The stored cursor is target-validated before its id is
+/// serialized.
+#[tokio::test]
+#[ignore]
+async fn mark_read_withholds_a_foreign_stored_cursor() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let conversation = legacy_conversation_id(&project, "alice", "bob");
+    let own = v1_at(1_700_001_000_000, 0);
+    let foreign = v1_at(1_700_001_000_500, 0);
+
+    seed_pair(&session, &project, "alice", "bob", &conversation).await;
+    seed_member(&session, &project, &conversation, "alice").await;
+    seed_member(&session, &project, &conversation, "bob").await;
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        own,
+        "alice",
+        "bob",
+        "own",
+        1_700_001_000_000,
+    )
+    .await;
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        foreign,
+        "carol",
+        "dave",
+        "foreign",
+        1_700_001_000_500,
+    )
+    .await;
+
+    // Server-timestamped row: its write time is newer than the `USING
+    // TIMESTAMP` derived from `own`, so the valid advance loses.
+    seed_read_state(&session, &project, &conversation, "alice", foreign).await;
+
+    let response = mark_read(&service, &project, &conversation, "alice", own).await;
+    assert!(!response.success);
+    assert!(response.retryable);
+    assert!(
+        response.through_message_id.is_empty(),
+        "a foreign stored cursor id must not be returned"
+    );
+
+    delete_read_state(&session, &project, &conversation, "alice").await;
     delete_messages(&session, &project, &conversation).await;
     delete_member(&session, &project, &conversation, "alice").await;
     delete_member(&session, &project, &conversation, "bob").await;
@@ -566,8 +680,8 @@ async fn merged_legacy_conversation_is_denied_to_both_pairs() {
             .expect("verify merged pair");
         assert_eq!(
             verdict,
-            PairVerdict::MembershipCardinality { members: 4 },
-            "shared legacy id must fail closed for {caller}"
+            PairVerdict::MembershipCardinality { members: 3 },
+            "shared legacy id must fail closed for {caller} (bounded fetch reports at least three)"
         );
         let membership = conversation_membership(&session, &project, &merged, caller)
             .await
@@ -947,6 +1061,152 @@ async fn existing_row_resolution_does_not_write_membership() {
     delete_pair(&session, &project, "a", "b").await;
 }
 
+/// The differing-candidate race: a legacy/operator writer inserts a mapping for
+/// the same pair between `getsert`'s SELECT miss and its conditional create.
+/// The conditional create must lose without overwriting the legacy row, and
+/// the loser must return the stored mapping rather than reminting or rekeying.
+#[tokio::test]
+#[ignore]
+async fn concurrent_legacy_insert_during_getsert_preserves_the_stored_mapping() {
+    let session = Arc::new(test_session().await);
+    let project = project();
+    let legacy = legacy_conversation_id(&project, "race-a", "race-b");
+
+    {
+        let hook_session = Arc::clone(&session);
+        let hook_project = project.clone();
+        let hook_legacy = legacy.clone();
+        crate::queries::BEFORE_CREATE_HOOK
+            .lock()
+            .expect("failpoint mutex")
+            .replace((
+                project.clone(),
+                Box::new(move || {
+                    let session = Arc::clone(&hook_session);
+                    let project = hook_project.clone();
+                    let legacy = hook_legacy.clone();
+                    Box::pin(async move {
+                        session
+                            .query_unpaged(
+                                "INSERT INTO affinity.dm_lookup \
+                                 (project_id, user_id_1, user_id_2, conversation_id, created_at) \
+                                 VALUES (?, ?, ?, ?, toTimestamp(now()))",
+                                (&project, "race-a", "race-b", &legacy),
+                            )
+                            .await
+                            .expect("legacy mapping insert");
+                    })
+                }),
+            ));
+    }
+
+    let (resolved, created_new) = getsert_conversation_id(&session, &project, "race-a", "race-b")
+        .await
+        .expect("getsert under the race");
+
+    // If the SELECT had unexpectedly found a row, the hook would not fire;
+    // clear it so it cannot leak into another project's test.
+    let _ = crate::queries::BEFORE_CREATE_HOOK
+        .lock()
+        .expect("failpoint mutex")
+        .take();
+
+    assert_eq!(
+        resolved, legacy,
+        "the stored legacy mapping must be preserved, not replaced by the v2 candidate"
+    );
+    assert!(!created_new, "the conditional create must report a loss");
+    let stored = crate::queries::fetch_dm_lookup_for_pair(&session, &project, "race-a", "race-b")
+        .await
+        .expect("read mapping")
+        .expect("stored mapping");
+    assert_eq!(stored.conversation_id, legacy);
+    assert_eq!(
+        count_members(&session, &project, &legacy).await,
+        0,
+        "the loser must not write membership for an existing mapping"
+    );
+
+    delete_pair(&session, &project, "race-a", "race-b").await;
+}
+
+/// A corrupted shared random id can resolve a `dm_lookup` for (sender,
+/// receiver) while its member rows belong to (sender, victim). The write path
+/// must require the verified peer to be the requested receiver, not merely
+/// some pair containing the sender.
+#[tokio::test]
+#[ignore]
+async fn write_dm_rejects_a_shared_id_whose_verified_peer_is_not_the_receiver() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let shared = Uuid::new_v4().to_string();
+    let sender = "sender";
+    let receiver = "receiver";
+    let victim = "victim";
+
+    seed_pair(&session, &project, sender, victim, &shared).await;
+    seed_pair(&session, &project, sender, receiver, &shared).await;
+    seed_member(&session, &project, &shared, sender).await;
+    seed_member(&session, &project, &shared, victim).await;
+
+    let client_message_id = Uuid::new_v4();
+    let claimed = claim_identity(
+        &service,
+        &project,
+        sender,
+        receiver,
+        &client_message_id.to_string(),
+    )
+    .await;
+    assert!(claimed.created);
+
+    let error = ChatService::write_dm(
+        &service,
+        Request::new(WriteDmRequest {
+            project_id: project.clone(),
+            sender_id: sender.to_string(),
+            receiver_id: receiver.to_string(),
+            message: "isolation regression".to_string(),
+            message_id: claimed.message_id.clone(),
+            timestamp: claimed.timestamp,
+            client_message_id: client_message_id.to_string(),
+        }),
+    )
+    .await
+    .expect_err("a verified peer that is not the receiver must refuse the write");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
+    assert_eq!(
+        count_messages(&session, &project, &shared).await,
+        0,
+        "refused write must not add a message"
+    );
+    for user in [sender, receiver, victim] {
+        assert_eq!(
+            count_user_conversations(&session, &project, user, &shared).await,
+            0,
+            "refused write must not add a conversation-list row for {user}"
+        );
+    }
+
+    // The identity claim may remain; it is not a message row.
+    delete_claim(
+        &session,
+        &project,
+        sender,
+        KIND_DIRECT,
+        receiver,
+        client_message_id,
+    )
+    .await;
+    delete_messages(&session, &project, &shared).await;
+    delete_member(&session, &project, &shared, sender).await;
+    delete_member(&session, &project, &shared, victim).await;
+    delete_pair(&session, &project, sender, victim).await;
+    delete_pair(&session, &project, sender, receiver).await;
+}
+
 /// Concurrent `getsert` calls for one pair converge on one id and one mapping,
 /// and the member set is exactly the pair (no duplicate rows).
 #[tokio::test]
@@ -1163,4 +1423,205 @@ async fn read_state_excludes_a_foreign_reader() {
     delete_member(&session, &project, &conversation, "alice").await;
     delete_member(&session, &project, &conversation, "bob").await;
     delete_pair(&session, &project, "alice", "bob").await;
+}
+
+/// A historical cursor for a member can point at a foreign message that is
+/// older than the current page. The page itself contains only the pair's
+/// messages, so the foreign row is never seen by the page filter; without
+/// validating each cursor's target, its id and timestamp would leak through
+/// `read_state`. Seed 51 authorized messages so the newest 50-row page excludes
+/// the older foreign target.
+#[tokio::test]
+#[ignore]
+async fn historical_cursor_to_a_foreign_message_is_withheld() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let conversation = legacy_conversation_id(&project, "alice", "bob");
+    let base = 1_700_000_800_000_i64;
+    let foreign_created_at = base - 1_000;
+    let foreign_id = v1_at(foreign_created_at, 0);
+    let latest_id = v1_at(base + 50 * 100, 0);
+
+    seed_pair(&session, &project, "alice", "bob", &conversation).await;
+    seed_member(&session, &project, &conversation, "alice").await;
+    seed_member(&session, &project, &conversation, "bob").await;
+
+    // The corrupt historical cursor points at this foreign row.
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        foreign_id,
+        "carol",
+        "dave",
+        "foreign",
+        foreign_created_at,
+    )
+    .await;
+
+    // Newest 51 authorized messages; the 50-row page excludes foreign_id.
+    for index in 0..=50_i64 {
+        let created_at = base + index * 100;
+        insert_message(
+            &session,
+            &project,
+            &conversation,
+            v1_at(created_at, 0),
+            "alice",
+            "bob",
+            "own",
+            created_at,
+        )
+        .await;
+    }
+
+    seed_read_state(&session, &project, &conversation, "alice", foreign_id).await;
+    seed_read_state(&session, &project, &conversation, "bob", latest_id).await;
+
+    let page = fetch_page(&service, &project, &conversation, "alice")
+        .await
+        .expect("pagination page");
+    assert_eq!(page.messages.len(), 50);
+    // Alice's cursor is withheld; Bob's valid cursor remains.
+    assert!(
+        page.read_state
+            .iter()
+            .all(|cursor| cursor.user_id != "alice")
+    );
+    assert!(
+        page.read_state
+            .iter()
+            .all(|cursor| cursor.through_message_id != foreign_id.to_string())
+    );
+    assert!(
+        page.read_state
+            .iter()
+            .all(|cursor| cursor.through_timestamp != foreign_created_at)
+    );
+    assert!(page.read_state.iter().any(|cursor| cursor.user_id == "bob"));
+
+    // Sync from just above the foreign row returns only authorized messages,
+    // so the old cursor leak would be reachable here too.
+    let synced = sync(&service, &project, &conversation, "alice", foreign_id)
+        .await
+        .expect("sync page");
+    assert!(!synced.messages.is_empty());
+    assert!(
+        synced
+            .read_state
+            .iter()
+            .all(|cursor| cursor.user_id != "alice")
+    );
+    assert!(
+        synced
+            .read_state
+            .iter()
+            .all(|cursor| cursor.through_message_id != foreign_id.to_string())
+    );
+    assert!(
+        synced
+            .read_state
+            .iter()
+            .all(|cursor| cursor.through_timestamp != foreign_created_at)
+    );
+    assert!(
+        synced
+            .read_state
+            .iter()
+            .any(|cursor| cursor.user_id == "bob")
+    );
+
+    delete_read_state(&session, &project, &conversation, "alice").await;
+    delete_read_state(&session, &project, &conversation, "bob").await;
+    delete_messages(&session, &project, &conversation).await;
+    delete_member(&session, &project, &conversation, "alice").await;
+    delete_member(&session, &project, &conversation, "bob").await;
+    delete_pair(&session, &project, "alice", "bob").await;
+}
+
+/// A corrupted `user_conversations` projection can point at a foreign message
+/// in the same partition. The list must verify the projection target before
+/// exposing its timestamp, and must omit a legacy frozen timestamp it cannot
+/// prove.
+#[tokio::test]
+#[ignore]
+async fn list_omits_a_foreign_or_unprovable_last_message_projection() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let corrupted = legacy_conversation_id(&project, "alice", "bob");
+    let legacy = legacy_conversation_id(&project, "alice", "carol");
+
+    // Corrupted conversation: a foreign project target is stored as the
+    // newest projection even though the pair is exact.
+    seed_pair(&session, &project, "alice", "bob", &corrupted).await;
+    seed_member(&session, &project, &corrupted, "alice").await;
+    seed_member(&session, &project, &corrupted, "bob").await;
+    let foreign_id = v1_at(1_700_000_900_500, 0);
+    insert_message(
+        &session,
+        &project,
+        &corrupted,
+        foreign_id,
+        "carol",
+        "dave",
+        "foreign projection",
+        1_700_000_900_500,
+    )
+    .await;
+    seed_list_row_with_projection(
+        &session,
+        &project,
+        "alice",
+        &corrupted,
+        Some(CqlTimestamp(1_700_000_900_500)),
+        Some(foreign_id),
+    )
+    .await;
+
+    // Legacy conversation: only the frozen timestamp exists, with no target id
+    // that could prove it.
+    seed_pair(&session, &project, "alice", "carol", &legacy).await;
+    seed_member(&session, &project, &legacy, "alice").await;
+    seed_member(&session, &project, &legacy, "carol").await;
+    seed_list_row_with_projection(
+        &session,
+        &project,
+        "alice",
+        &legacy,
+        Some(CqlTimestamp(1_700_000_777_000)),
+        None,
+    )
+    .await;
+
+    let listed = fetch_list(&service, &project, "alice").await;
+    assert!(listed.success);
+    let corrupted_row = listed
+        .conversations
+        .iter()
+        .find(|conversation| conversation.conversation_id == corrupted)
+        .expect("exact pair remains listed");
+    assert_ne!(
+        corrupted_row.last_message, 1_700_000_900_500,
+        "a foreign projection timestamp must not be exposed"
+    );
+    assert_eq!(corrupted_row.last_message, 0);
+
+    let legacy_row = listed
+        .conversations
+        .iter()
+        .find(|conversation| conversation.conversation_id == legacy)
+        .expect("legacy pair remains listed");
+    assert_eq!(legacy_row.last_message, 0);
+
+    delete_list_row(&session, &project, "alice", &corrupted).await;
+    delete_list_row(&session, &project, "alice", &legacy).await;
+    delete_messages(&session, &project, &corrupted).await;
+    delete_member(&session, &project, &corrupted, "alice").await;
+    delete_member(&session, &project, &corrupted, "bob").await;
+    delete_pair(&session, &project, "alice", "bob").await;
+    delete_member(&session, &project, &legacy, "alice").await;
+    delete_member(&session, &project, &legacy, "carol").await;
+    delete_pair(&session, &project, "alice", "carol").await;
 }
