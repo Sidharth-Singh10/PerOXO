@@ -439,6 +439,55 @@ async fn count_messages(session: &Session, project: &str, conversation: &str) ->
         .count()
 }
 
+/// A read receipt must point at a message whose parties are exactly the
+/// authorised pair. A corrupted partition could hold a row whose recipient is a
+/// third user; notifying that user would leak the read event across pairs.
+#[tokio::test]
+#[ignore]
+async fn read_receipt_rejects_a_cursor_message_outside_the_pair() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let conversation = legacy_conversation_id(&project, "alice", "bob");
+    let foreign_message = v1_at(1_700_000_700_000, 0);
+
+    seed_pair(&session, &project, "alice", "bob", &conversation).await;
+    seed_member(&session, &project, &conversation, "alice").await;
+    seed_member(&session, &project, &conversation, "bob").await;
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        foreign_message,
+        "alice",
+        "eve",
+        "foreign",
+        1_700_000_700_000,
+    )
+    .await;
+
+    let receipt =
+        validate_receipt(&service, &project, &conversation, "alice", foreign_message).await;
+    assert!(
+        !receipt.success,
+        "a cursor message outside the pair must be refused"
+    );
+    assert!(!receipt.retryable);
+    assert!(
+        receipt.notify_user_id.is_empty(),
+        "no user outside the pair may be notified"
+    );
+
+    let cursor = mark_read(&service, &project, &conversation, "alice", foreign_message).await;
+    assert!(!cursor.success);
+    assert!(!cursor.retryable);
+
+    delete_messages(&session, &project, &conversation).await;
+    delete_member(&session, &project, &conversation, "alice").await;
+    delete_member(&session, &project, &conversation, "bob").await;
+    delete_pair(&session, &project, "alice", "bob").await;
+}
+
 // --- tests ------------------------------------------------------------------
 
 /// Two pairs that collide under the legacy delimiter encoding must receive

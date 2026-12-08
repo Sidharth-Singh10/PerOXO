@@ -147,8 +147,8 @@ being treated as "no mapping" and minting a second id.
 | `fetch_conversation_history` | `authorize_conversation`; rows outside the authorized pair are withheld (no cursor exists to strand, so withholding is safe) |
 | `get_paginated_messages` | `authorize_conversation`; a foreign row fails the whole page (see below); read cursors are filtered to the pair |
 | `sync_messages` | `authorize_conversation`; a foreign row fails the whole page; read cursors are filtered |
-| `mark_conversation_read` | `conversation_membership` requires the exact pair |
-| `validate_read_receipt` | same, via `validate_read_target` |
+| `mark_conversation_read` | `conversation_membership_pair` requires the exact pair; the cursor message's parties must be that pair |
+| `validate_read_receipt` | same, via `validate_read_target`; a cursor row from a third user is rejected, so no foreign user is notified |
 | `write_dm` | verifies the resolved id before writing; refuses an ambiguous partition, including an interrupted-backfill merged id |
 | `get_sert_conversation` | input-bounded and participant-checked; `getsert` refuses to rekey pre-index legacy history |
 | `fetch_user_conversations` | filters each row through `verify_conversation_pair` in the RPC, using bounded keyset pagination |
@@ -167,6 +167,12 @@ id. History has no cursor, so it withholds foreign rows and logs the count.
 
 Read cursors are filtered to the authorized pair in `read_state_or_empty`, so a
 foreign reader's cursor is never returned.
+
+Receipts additionally validate the cursor **message** against the exact pair:
+`conversation_membership_pair` returns the peer, and `validate_read_target`
+rejects a row whose sender/recipient are not that pair. Without this, a
+corrupted partition row addressed to a third user could make a receipt notify
+that user.
 
 ### 3.6 List filtering, keyset pagination, and explicit truncation
 
@@ -329,7 +335,7 @@ Covering:
 - list truncation is explicit (target mid-page, target at a full-page boundary,
   target at a short-page end, budget ending on a full page).
 
-### Integration (`#[ignore]`, disposable node): 42 passed
+### Integration (`#[ignore]`, disposable node): 43 passed
 
 Run with:
 
@@ -355,7 +361,9 @@ Covering:
   pre-index legacy conversation and leaves no new mapping;
 - concurrent `getsert` for one pair converges on one id and one mapping;
 - a foreign row fails pagination and sync closed without leaking its id, while
-  history withholds it; a foreign reader's cursor is not returned.
+  history withholds it; a foreign reader's cursor is not returned;
+- a receipt or cursor write pointing at a message whose parties are outside the
+  exact pair is rejected, with no notification to the foreign user.
 
 Test cleanup deletes only the exact partitions and keys each test created
 (`dm_lookup` by full pair, members by `(project, conversation, user)`, messages by

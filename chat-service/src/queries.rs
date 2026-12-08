@@ -948,21 +948,25 @@ pub enum Membership {
 /// Classifies the caller against `conversation_members` **and** the exact-pair
 /// reverse mapping. `Participant` therefore means "provably one of the two
 /// owners of this id", not merely "a row exists in the shared partition".
-pub async fn conversation_membership(
+///
+/// The `Participant` variant also carries the other owner, so callers that
+/// inspect a message row (read receipts) can require that the row's parties are
+/// exactly this pair instead of merely containing the reader.
+pub async fn conversation_membership_pair(
     session: &Session,
     project_id: &str,
     conversation_id: &str,
     user_id: &str,
-) -> Result<Membership, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Membership, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
     let members = fetch_conversation_members(session, project_id, conversation_id).await?;
     match classify_membership(&members, user_id) {
         Membership::Participant => {
             // A member set with more than two rows, or a pair that maps to a
             // different id, is not a legitimate conversation for this caller.
-            let (verdict, _) =
+            let (verdict, other) =
                 verify_conversation_pair(session, project_id, conversation_id, user_id).await?;
             if verdict.is_exact() {
-                Ok(Membership::Participant)
+                Ok((Membership::Participant, other))
             } else {
                 tracing::warn!(
                     project_id,
@@ -971,11 +975,25 @@ pub async fn conversation_membership(
                     ?verdict,
                     "conversation membership is not an exact pair"
                 );
-                Ok(Membership::Other)
+                Ok((Membership::Other, None))
             }
         }
-        other => Ok(other),
+        other => Ok((other, None)),
     }
+}
+
+/// Classification-only wrapper for callers that do not need the peer id.
+pub async fn conversation_membership(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    user_id: &str,
+) -> Result<Membership, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(
+        conversation_membership_pair(session, project_id, conversation_id, user_id)
+            .await?
+            .0,
+    )
 }
 
 /// Pure classification, split out so the three-state rule is unit-testable.

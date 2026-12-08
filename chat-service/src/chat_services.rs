@@ -27,7 +27,7 @@ use crate::queries::Membership;
 use crate::queries::ReadCursor as StoredReadCursor;
 use crate::queries::ReadReceiptTarget;
 use crate::queries::advance_read_cursor;
-use crate::queries::conversation_membership;
+use crate::queries::conversation_membership_pair;
 use crate::queries::fetch_messages_after;
 use crate::queries::fetch_paginated_room_messages;
 use crate::queries::fetch_read_cursors;
@@ -359,32 +359,65 @@ async fn validate_read_target(
     reader_user_id: &str,
     through_message_id: Uuid,
 ) -> Result<ReadReceiptTarget, ReceiptRejection> {
-    match conversation_membership(session, project_id, conversation_id, reader_user_id).await {
-        Ok(Membership::Participant) => {}
-        // No membership rows yet. A first message can be visible before its
-        // write has created the index, and a legacy conversation may not be
-        // backfilled. This is a pending state, not an authorization failure:
-        // the client retries. Nothing is authorized or notified here.
-        Ok(Membership::Unknown) => {
-            return Err(ReceiptRejection::Retryable(
-                "conversation membership is not available yet".to_string(),
-            ));
-        }
-        // The index exists and does not contain the reader: a real denial.
-        Ok(Membership::Other) => {
-            return Err(ReceiptRejection::Rejected(
-                "Not a participant of this conversation".to_string(),
-            ));
-        }
-        Err(e) => {
-            tracing::error!("conversation membership lookup failed: {e}");
-            return Err(ReceiptRejection::Retryable("Internal error".to_string()));
-        }
-    }
+    // Membership is not enough: the reader must be one of exactly two owners
+    // and the other owner is needed to check the cursor message's parties.
+    let other =
+        match conversation_membership_pair(session, project_id, conversation_id, reader_user_id)
+            .await
+        {
+            Ok((Membership::Participant, Some(other))) => other,
+            // An exact pair always yields the peer; treat anything else as a
+            // malformed mapping and fail closed.
+            Ok((Membership::Participant, None)) => {
+                return Err(ReceiptRejection::Rejected(
+                    "conversation mapping is incomplete".to_string(),
+                ));
+            }
+            // No membership rows yet. A first message can be visible before its
+            // write has created the index, and a legacy conversation may not be
+            // backfilled. This is a pending state, not an authorization failure:
+            // the client retries. Nothing is authorized or notified here.
+            Ok((Membership::Unknown, _)) => {
+                return Err(ReceiptRejection::Retryable(
+                    "conversation membership is not available yet".to_string(),
+                ));
+            }
+            // The index exists and does not represent this reader's exact pair: a
+            // real denial (including members without a mapping).
+            Ok((Membership::Other, _)) => {
+                return Err(ReceiptRejection::Rejected(
+                    "Not a participant of this conversation".to_string(),
+                ));
+            }
+            Err(e) => {
+                tracing::error!("conversation membership lookup failed: {e}");
+                return Err(ReceiptRejection::Retryable("Internal error".to_string()));
+            }
+        };
 
     match fetch_read_receipt_target(session, project_id, conversation_id, through_message_id).await
     {
         Ok(Some(target)) => {
+            // The cursor message must belong to the same exact pair as the
+            // authorised conversation. A corrupted partition could hold a row
+            // whose recipient is a third user; notifying that user would leak
+            // the read event across pairs, so fail closed instead.
+            let belongs_to_pair = (target.sender_id == reader_user_id
+                && target.recipient_id == other)
+                || (target.sender_id == other && target.recipient_id == reader_user_id);
+            if !belongs_to_pair {
+                tracing::error!(
+                    project_id,
+                    conversation_id,
+                    reader_user_id,
+                    message_id = %through_message_id,
+                    "refusing receipt: cursor message is outside the authorised pair"
+                );
+                return Err(ReceiptRejection::Rejected(
+                    "message does not belong to this conversation".to_string(),
+                ));
+            }
+
             // Loading the message and checking its endpoints in the same
             // request keeps a guessed conversation id from vouching for a
             // message that lives somewhere else.
