@@ -126,27 +126,52 @@ async fn last_message_for(session: &Session, project: &str, user: &str) -> Optio
 }
 
 async fn clean_conversation(session: &Session, project: &str, conversation: &str) {
-    let _ = session
+    session
         .query_unpaged(
             "DELETE FROM affinity.direct_messages WHERE project_id = ? AND conversation_id = ?",
             (project, conversation),
         )
-        .await;
+        .await
+        .expect("delete direct messages");
+
     for user in [SENDER, RECIPIENT] {
-        let _ = session
+        session
             .query_unpaged(
-                "DELETE FROM affinity.user_conversations WHERE project_id = ? AND user_id = ?",
-                (project, user),
+                "DELETE FROM affinity.user_conversations \
+                 WHERE project_id = ? AND user_id = ? AND conversation_id = ?",
+                (project, user, conversation),
             )
-            .await;
+            .await
+            .expect("delete user conversation row");
+        session
+            .query_unpaged(
+                "DELETE FROM affinity.conversation_members \
+                 WHERE project_id = ? AND conversation_id = ? AND user_id = ?",
+                (project, conversation, user),
+            )
+            .await
+            .expect("delete conversation member row");
     }
-    let _ = session
+
+    // The exact pair key, not the project alone: `dm_lookup` is partitioned by
+    // `(project_id, user_id_1, user_id_2)` and a project-only DELETE is invalid.
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.dm_lookup \
+             WHERE project_id = ? AND user_id_1 = ? AND user_id_2 = ?",
+            (project, SENDER, RECIPIENT),
+        )
+        .await
+        .expect("delete dm_lookup row");
+
+    session
         .query_unpaged(
             "DELETE FROM affinity.conversation_read_state \
              WHERE project_id = ? AND conversation_id = ?",
             (project, conversation),
         )
-        .await;
+        .await
+        .expect("delete read state partition");
 }
 
 #[tokio::test]
@@ -1056,18 +1081,20 @@ fn effective_room_activity(frozen: Option<CqlTimestamp>, id: Option<CqlTimeuuid>
 }
 
 async fn clean_room(session: &Session, project: &str, room: &str) {
-    let _ = session
+    session
         .query_unpaged(
             "DELETE FROM affinity.room_messages WHERE project_id = ? AND room_id = ?",
             (project, room),
         )
-        .await;
-    let _ = session
+        .await
+        .expect("delete room messages");
+    session
         .query_unpaged(
             "DELETE FROM affinity.project_rooms WHERE project_id = ? AND room_id = ?",
             (project, room),
         )
-        .await;
+        .await
+        .expect("delete project room row");
 }
 
 #[tokio::test]
@@ -1946,6 +1973,32 @@ async fn add_conversation_members(
     }
 }
 
+/// Seeds the exact-pair reverse mapping. Membership alone is not ownership:
+/// `conversation_membership` also requires this row to point at the presented
+/// id, so a test that only inserts members is exercising the quarantine path.
+async fn add_dm_lookup(
+    session: &Session,
+    project: &str,
+    user_a: &str,
+    user_b: &str,
+    conversation: &str,
+) {
+    let (user_id_1, user_id_2) = if user_a < user_b {
+        (user_a, user_b)
+    } else {
+        (user_b, user_a)
+    };
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.dm_lookup \
+             (project_id, user_id_1, user_id_2, conversation_id, created_at) \
+             VALUES (?, ?, ?, ?, toTimestamp(now()))",
+            (project, user_id_1, user_id_2, conversation),
+        )
+        .await
+        .expect("insert dm_lookup");
+}
+
 #[tokio::test]
 #[ignore = "requires SCYLLA_TEST_HOST pointing at a disposable Scylla node"]
 async fn read_receipt_is_retryable_until_membership_rows_exist() {
@@ -1974,13 +2027,29 @@ async fn read_receipt_is_retryable_until_membership_rows_exist() {
     assert!(pending.notify_user_id.is_empty());
     assert!(pending.through_message_id.is_empty());
 
-    // The index appears; the same receipt now succeeds and notifies the sender.
+    // Member rows without an exact-pair mapping are not ownership. The message
+    // and its member set look plausible, but no `dm_lookup` row proves that
+    // this id belongs to (alice, bob), so the receipt is permanently denied
+    // and sent to quarantine rather than retried forever.
     add_conversation_members(&session, &project, conversation, &[SENDER, RECIPIENT]).await;
+    let unmapped = validate_receipt(&service, &project, conversation, RECIPIENT, id).await;
+    assert!(
+        !unmapped.success,
+        "membership without a mapping must not authorize a receipt"
+    );
+    assert!(
+        !unmapped.retryable,
+        "a missing mapping is a permanent quarantine, not a pending state"
+    );
+
+    // The exact-pair mapping appears; the same receipt now succeeds and
+    // notifies the sender.
+    add_dm_lookup(&session, &project, SENDER, RECIPIENT, conversation).await;
 
     let accepted = validate_receipt(&service, &project, conversation, RECIPIENT, id).await;
     assert!(
         accepted.success,
-        "receipt should succeed once membership exists: {}",
+        "receipt should succeed once the exact mapping exists: {}",
         accepted.error_message
     );
     assert!(!accepted.retryable);

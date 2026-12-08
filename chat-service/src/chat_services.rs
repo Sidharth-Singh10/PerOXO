@@ -33,8 +33,8 @@ use crate::queries::fetch_paginated_room_messages;
 use crate::queries::fetch_read_cursors;
 use crate::queries::fetch_read_receipt_target;
 use crate::queries::getsert_conversation_id;
-use crate::queries::verify_conversation_pair;
 use crate::queries::message_write_timestamp;
+use crate::queries::verify_conversation_pair;
 use crate::queries::write_direct_message;
 use crate::queries::write_room_message;
 use crate::queries::{
@@ -48,7 +48,9 @@ use crate::{
         FetchUserConversationsRequest, FetchUserConversationsResponse, UserConversation,
         WriteDmRequest, WriteDmResponse, chat_service_server::ChatService,
     },
-    queries::{fetch_conversation_history, fetch_paginated_messages, fetch_user_conversations},
+    queries::{
+        fetch_conversation_history, fetch_paginated_messages, fetch_user_conversations_after,
+    },
 };
 use scylla::value::CqlTimestamp;
 use uuid::Uuid;
@@ -88,6 +90,49 @@ fn caller_is_participant(caller_user_id: &str, user_id_1: &str, user_id_2: &str)
     !caller_user_id.is_empty() && (caller_user_id == user_id_1 || caller_user_id == user_id_2)
 }
 
+/// The exact pair that owns an authorised conversation. Read paths filter
+/// every row and cursor against it, so a partition that somehow contains a
+/// foreign row cannot expose it even after authorization.
+struct PairScope {
+    caller: String,
+    other: String,
+}
+
+impl PairScope {
+    fn contains(&self, sender_id: &str, recipient_id: &str) -> bool {
+        (sender_id == self.caller && recipient_id == self.other)
+            || (sender_id == self.other && recipient_id == self.caller)
+    }
+
+    fn is_member(&self, user_id: &str) -> bool {
+        user_id == self.caller || user_id == self.other
+    }
+}
+
+/// Whether a conversation-list scan stopped while rows may still be unexamined.
+///
+/// This is what makes budget exhaustion explicit instead of a successful but
+/// silently partial list:
+///
+/// * if the 50-row target was reached, the scan is truncated when the current
+///   page had unexamined rows, or when the page was full (the next row may sit
+///   on the following page);
+/// * if the target was not reached, the scan is truncated only when the page
+///   budget ended on a full page.
+fn list_scan_truncated(
+    target_reached: bool,
+    consumed: usize,
+    page_len: usize,
+    page_size: usize,
+    last_allowed_page: bool,
+) -> bool {
+    if target_reached {
+        consumed < page_len || page_len == page_size
+    } else {
+        last_allowed_page && page_len == page_size
+    }
+}
+
 /// Rejects reads from callers who are not participants of the conversation.
 ///
 /// The gateway identifies the caller from the verified token; chat-service
@@ -97,7 +142,7 @@ async fn authorize_conversation(
     project_id: &str,
     conversation_id: &str,
     caller_user_id: &str,
-) -> Result<(), Status> {
+) -> Result<PairScope, Status> {
     if caller_user_id.is_empty() {
         return Err(Status::invalid_argument("caller_user_id is required"));
     }
@@ -107,8 +152,11 @@ async fn authorize_conversation(
     // "the caller is a member" is not enough: the presented id must map back
     // to exactly the caller's pair.
     match verify_conversation_pair(session, project_id, conversation_id, caller_user_id).await {
-        Ok(verdict) if verdict.is_exact() => Ok(()),
-        Ok(verdict) => {
+        Ok((verdict, Some(other))) if verdict.is_exact() => Ok(PairScope {
+            caller: caller_user_id.to_string(),
+            other,
+        }),
+        Ok((verdict, _)) => {
             tracing::warn!(
                 project_id,
                 conversation_id,
@@ -120,10 +168,7 @@ async fn authorize_conversation(
                 "not a participant of this conversation",
             ))
         }
-        Err(e) => Err(backend_status(
-            "conversation pair verification failed",
-            &*e,
-        )),
+        Err(e) => Err(backend_status("conversation pair verification failed", &*e)),
     }
 }
 
@@ -408,9 +453,14 @@ async fn read_state_or_empty(
     session: &Session,
     project_id: &str,
     conversation_id: &str,
+    scope: &PairScope,
 ) -> Vec<ProtoReadCursor> {
     match fetch_read_cursors(session, project_id, conversation_id).await {
-        Ok(cursors) => cursors.into_iter().map(to_proto_cursor).collect(),
+        Ok(cursors) => cursors
+            .into_iter()
+            .filter(|cursor| scope.is_member(&cursor.user_id))
+            .map(to_proto_cursor)
+            .collect(),
         Err(e) => {
             tracing::error!("read cursor lookup failed: {e}");
             Vec::new()
@@ -427,7 +477,10 @@ impl ChatService for ChatServiceImpl {
         let req = request.into_inner();
 
         // 1. Validation
-        if req.project_id.is_empty() || req.user_id_1.is_empty() || req.user_id_2.is_empty() {
+        if !within_id_bound(&req.project_id)
+            || !within_id_bound(&req.user_id_1)
+            || !within_id_bound(&req.user_id_2)
+        {
             return Ok(Response::new(GetSertConversationResponse {
                 success: false,
                 error_message: "project_id, user_id_1, and user_id_2 are required".to_string(),
@@ -568,8 +621,8 @@ impl ChatService for ChatServiceImpl {
         )
         .await
         {
-            Ok(verdict) if verdict.is_exact() => {}
-            Ok(verdict) => {
+            Ok((verdict, _)) if verdict.is_exact() => {}
+            Ok((verdict, _)) => {
                 tracing::error!(
                     project_id = %req.project_id,
                     conversation_id = %conversation_id,
@@ -582,10 +635,7 @@ impl ChatService for ChatServiceImpl {
                 ));
             }
             Err(e) => {
-                return Err(backend_status(
-                    "conversation pair verification failed",
-                    &*e,
-                ));
+                return Err(backend_status("conversation pair verification failed", &*e));
             }
         }
 
@@ -629,23 +679,96 @@ impl ChatService for ChatServiceImpl {
             ));
         }
 
-        let conversations_data =
-            fetch_user_conversations(&self.session, &tenant_id.project_id, &tenant_id.user_id)
-                .await
-                .map_err(|e| backend_status("fetch_user_conversations failed", &*e))?;
+        // One keyset page is 100 raw rows; a hidden (non-exact) row must not
+        // consume the whole window, so the loop pages until it has 50 verified
+        // conversations or the partition is exhausted. If the page budget runs
+        // out while the partition may still have rows, the response says so
+        // explicitly (`truncated`) instead of pretending the list is complete.
+        const LIST_PAGE_SIZE: i32 = 100;
+        const LIST_MAX_PAGES: usize = 5;
+        const LIST_TARGET: usize = 50;
 
-        let conversations: Vec<UserConversation> = conversations_data
-            .into_iter()
-            .map(|(conversation_id, last_message)| UserConversation {
-                conversation_id,
-                last_message: last_message.0,
-            })
-            .collect();
+        let mut conversations: Vec<UserConversation> = Vec::new();
+        let mut after: Option<String> = None;
+        let mut truncated = false;
+        for page_index in 0..LIST_MAX_PAGES {
+            let page = fetch_user_conversations_after(
+                &self.session,
+                &tenant_id.project_id,
+                &tenant_id.user_id,
+                after.as_deref(),
+                LIST_PAGE_SIZE,
+            )
+            .await
+            .map_err(|e| backend_status("fetch_user_conversations failed", &*e))?;
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            let mut consumed = 0usize;
+            for (conversation_id, last_message) in page {
+                consumed += 1;
+                after = Some(conversation_id.clone());
+                match verify_conversation_pair(
+                    &self.session,
+                    &tenant_id.project_id,
+                    &conversation_id,
+                    &tenant_id.user_id,
+                )
+                .await
+                {
+                    Ok((verdict, _)) if verdict.is_exact() => {
+                        conversations.push(UserConversation {
+                            conversation_id,
+                            last_message: last_message.0,
+                        });
+                    }
+                    Ok((verdict, _)) => {
+                        // Hidden, not failed: a merged or malformed row must
+                        // not appear in the list, but one bad row must not hide
+                        // the healthy rows behind it either.
+                        tracing::warn!(
+                            project_id = %tenant_id.project_id,
+                            user_id = %tenant_id.user_id,
+                            conversation_id = %conversation_id,
+                            ?verdict,
+                            "hiding conversation from list: pair mapping is not exact"
+                        );
+                    }
+                    Err(error) => {
+                        // A per-row lookup failure is never a silent truncation:
+                        // the whole list fails so the caller can retry.
+                        return Err(backend_status(
+                            "conversation pair verification failed",
+                            &*error,
+                        ));
+                    }
+                }
+                if conversations.len() >= LIST_TARGET {
+                    break;
+                }
+            }
+            if conversations.len() >= LIST_TARGET {
+                truncated =
+                    list_scan_truncated(true, consumed, page_len, LIST_PAGE_SIZE as usize, false);
+                break;
+            }
+            if page_len < LIST_PAGE_SIZE as usize {
+                // Short page: the partition is exhausted, not truncated.
+                break;
+            }
+            if page_index + 1 == LIST_MAX_PAGES {
+                // Full page on the last allowed iteration: more rows may exist.
+                truncated =
+                    list_scan_truncated(false, consumed, page_len, LIST_PAGE_SIZE as usize, true);
+            }
+        }
 
         Ok(Response::new(FetchUserConversationsResponse {
             success: true,
             error_message: String::new(),
             conversations,
+            truncated,
         }))
     }
 
@@ -669,7 +792,7 @@ impl ChatService for ChatServiceImpl {
             ));
         }
 
-        authorize_conversation(
+        let scope = authorize_conversation(
             &self.session,
             &req.project_id,
             &req.conversation_id,
@@ -677,10 +800,25 @@ impl ChatService for ChatServiceImpl {
         )
         .await?;
 
-        let messages_data =
+        let mut messages_data =
             fetch_conversation_history(&self.session, &req.project_id, &req.conversation_id)
                 .await
                 .map_err(|e| backend_status("fetch_conversation_history failed", &*e))?;
+        let fetched = messages_data.len();
+        messages_data.retain(|(_, _, sender_id, recipient_id, _, _)| {
+            scope.contains(sender_id, recipient_id)
+        });
+        if messages_data.len() != fetched {
+            // History has no cursor, so dropping a foreign row cannot strand a
+            // client. It is still evidence of a malformed partition and is
+            // logged for the inventory, never attributed to this pair.
+            tracing::warn!(
+                project_id = %req.project_id,
+                conversation_id = %req.conversation_id,
+                dropped = fetched - messages_data.len(),
+                "history partition holds rows outside the authorised pair; withheld"
+            );
+        }
 
         let messages: Vec<ConversationMessage> = messages_data
             .into_iter()
@@ -735,7 +873,7 @@ impl ChatService for ChatServiceImpl {
             ));
         }
 
-        authorize_conversation(
+        let scope = authorize_conversation(
             &self.session,
             &req.project_id,
             &req.conversation_id,
@@ -744,14 +882,35 @@ impl ChatService for ChatServiceImpl {
         .await?;
 
         let read_state =
-            read_state_or_empty(&self.session, &req.project_id, &req.conversation_id).await;
+            read_state_or_empty(&self.session, &req.project_id, &req.conversation_id, &scope).await;
 
         let messages_data =
             fetch_paginated_messages(&self.session, &req.project_id, &req.conversation_id, cursor)
                 .await
                 .map_err(|e| backend_status("get_paginated_messages failed", &*e))?;
 
-        // Get next cursor from last message
+        // Fail the whole page rather than filtering: the raw page's last id is
+        // the cursor, so a foreign row would either leak a message id or trap
+        // the client on a page it can never advance past. Authorization is
+        // already proven; a foreign row here means the partition is malformed
+        // and must go to quarantine, not be papered over.
+        if let Some(foreign) = messages_data
+            .iter()
+            .find(|message| !scope.contains(&message.sender_id, &message.recipient_id))
+        {
+            tracing::error!(
+                project_id = %req.project_id,
+                conversation_id = %req.conversation_id,
+                message_id = %foreign.message_id,
+                "refusing paginated read: partition holds a row outside the authorised pair"
+            );
+            return Err(Status::failed_precondition(
+                "conversation contains rows outside the authorised pair",
+            ));
+        }
+
+        // Get next cursor from last message. Every row is now known to belong
+        // to the authorised pair; a caller never sees another pair's id.
         let next_cursor = messages_data
             .last()
             .map(|m| m.message_id.to_string())
@@ -909,7 +1068,7 @@ impl ChatService for ChatServiceImpl {
             ));
         }
 
-        authorize_conversation(
+        let scope = authorize_conversation(
             &self.session,
             &req.project_id,
             &req.conversation_id,
@@ -921,7 +1080,7 @@ impl ChatService for ChatServiceImpl {
         // are no new messages: that is how a sender restores seen ticks after
         // missing the live notification.
         let read_state =
-            read_state_or_empty(&self.session, &req.project_id, &req.conversation_id).await;
+            read_state_or_empty(&self.session, &req.project_id, &req.conversation_id, &scope).await;
 
         // 3. Fetch Messages. One bounded page: the caller pages again while
         //    `has_more` is true rather than silently losing the truncation.
@@ -934,6 +1093,26 @@ impl ChatService for ChatServiceImpl {
         )
         .await
         .map_err(|e| backend_status("sync_messages failed", &*e))?;
+
+        // A foreign row above the cursor would be filtered out while
+        // `has_more` kept saying there is work left, so the client would poll
+        // the same window forever. Fail the whole page instead: no message id
+        // is returned and no partial catch-up is mistaken for a complete one.
+        if let Some(foreign) = page
+            .messages
+            .iter()
+            .find(|message| !scope.contains(&message.sender_id, &message.recipient_id))
+        {
+            tracing::error!(
+                project_id = %req.project_id,
+                conversation_id = %req.conversation_id,
+                message_id = %foreign.message_id,
+                "refusing sync page: partition holds a row outside the authorised pair"
+            );
+            return Err(Status::failed_precondition(
+                "conversation contains rows outside the authorised pair",
+            ));
+        }
 
         let messages: Vec<crate::chat_service::DirectMessage> = page
             .messages
@@ -1265,6 +1444,24 @@ mod tests {
     fn only_participants_may_resolve_a_conversation() {
         assert!(caller_is_participant("alice", "alice", "bob"));
         assert!(caller_is_participant("bob", "alice", "bob"));
+    }
+
+    #[test]
+    fn list_truncation_is_explicit_not_silent() {
+        const PAGE: usize = 100;
+        // Target reached with rows left in the page: definitely more.
+        assert!(list_scan_truncated(true, 50, PAGE, PAGE, false));
+        // Target reached on the last row of a full page: the next row may be
+        // on the following page, so the list is not provably complete.
+        assert!(list_scan_truncated(true, PAGE, PAGE, PAGE, false));
+        // Target reached on the last row of a short page: exhausted.
+        assert!(!list_scan_truncated(true, 40, 40, PAGE, false));
+        // Budget ended on a full page without reaching the target: truncated.
+        assert!(list_scan_truncated(false, PAGE, PAGE, PAGE, true));
+        // Budget ended on a short page without reaching the target: exhausted.
+        assert!(!list_scan_truncated(false, 40, 40, PAGE, true));
+        // A full page that is not the last allowed one is not itself truncation.
+        assert!(!list_scan_truncated(false, PAGE, PAGE, PAGE, false));
     }
 
     #[test]

@@ -5,9 +5,14 @@
 //! `SCYLLA_CONSISTENCY=One`.
 //!
 //! The unit tests in `conversation_isolation.rs` cover the algebra and the
-//! total containment decision. These tests exercise the database paths that
-//! the unit tests cannot: minting, the pair lookup, membership rows, and the
-//! exact-pair read gate.
+//! total containment decision. These tests exercise the RPC paths the unit
+//! tests cannot: minting, pair lookup, membership rows, the exact-pair read
+//! gate, list filtering, and the fail-closed behaviour on a malformed
+//! partition.
+//!
+//! Every test uses a unique project id and deletes only the exact partitions
+//! and keys it created. Cleanup failures are test failures, not ignored: an
+//! ignored delete is how stale rows survive from one run into the next.
 
 use std::sync::Arc;
 
@@ -15,19 +20,26 @@ use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::statement::Consistency;
-use uuid::Uuid;
+use scylla::value::{CqlTimestamp, CqlTimeuuid};
+use tonic::Request;
+use uuid::v1::Timestamp as V1Timestamp;
+use uuid::{ContextV1, Uuid};
 
-use crate::conversation_isolation::{
-    DmLookupRow, MemberRow, MessagePartyRow, PairVerdict, audit_inventory,
-    legacy_conversation_id,
+use crate::chat_service::{
+    ClaimMessageIdentityRequest, FetchConversationHistoryRequest, FetchUserConversationsRequest,
+    GetPaginatedMessagesRequest, MarkConversationReadRequest, MessageKind, SyncMessagesRequest,
+    TenantUserId, ValidateReadReceiptRequest, WriteDmRequest, chat_service_server::ChatService,
 };
+use crate::chat_services::ChatServiceImpl;
+use crate::conversation_isolation::{PairVerdict, legacy_conversation_id};
 use crate::queries::{
-    conversation_membership, fetch_user_conversations, getsert_conversation_id,
-    verify_conversation_pair,
+    KIND_DIRECT, conversation_membership, getsert_conversation_id, verify_conversation_pair,
 };
 
 static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SCHEMA_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+const NODE: [u8; 6] = [7, 7, 7, 7, 7, 7];
 
 fn host() -> String {
     std::env::var("SCYLLA_TEST_HOST").expect(
@@ -71,17 +83,363 @@ fn project() -> String {
     format!("proj_isolation_{}", Uuid::new_v4().simple())
 }
 
-async fn cleanup(session: &Session, project: &str) {
-    for statement in [
-        "DELETE FROM affinity.dm_lookup WHERE project_id = ?",
-        "DELETE FROM affinity.conversation_members WHERE project_id = ?",
-        "DELETE FROM affinity.direct_messages WHERE project_id = ?",
-        "DELETE FROM affinity.user_conversations WHERE project_id = ?",
-        "DELETE FROM affinity.conversation_read_state WHERE project_id = ?",
-    ] {
-        let _ = session.query_unpaged(statement, (project,)).await;
-    }
+/// A v1 uuid at `millis`, offset by `extra_100ns` inside the same millisecond.
+fn v1_at(millis: i64, extra_100ns: u32) -> Uuid {
+    assert!(extra_100ns < 1_000_000);
+    let context = ContextV1::new(0);
+    let seconds = (millis / 1_000) as u64;
+    let nanos = ((millis % 1_000) * 1_000_000) as u32 + extra_100ns;
+    Uuid::new_v1(V1Timestamp::from_unix(&context, seconds, nanos), &NODE)
 }
+
+async fn service(session: &Arc<Session>) -> ChatServiceImpl {
+    let queries = crate::prepare_queries(session)
+        .await
+        .expect("prepare queries");
+    ChatServiceImpl::new(Arc::clone(session), queries)
+}
+
+// --- exact-key seeding ------------------------------------------------------
+
+async fn seed_pair(
+    session: &Session,
+    project: &str,
+    user_a: &str,
+    user_b: &str,
+    conversation: &str,
+) {
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.dm_lookup \
+             (project_id, user_id_1, user_id_2, conversation_id, created_at) \
+             VALUES (?, ?, ?, ?, toTimestamp(now()))",
+            (project, user_a, user_b, conversation),
+        )
+        .await
+        .expect("seed dm_lookup");
+}
+
+async fn seed_member(session: &Session, project: &str, conversation: &str, user: &str) {
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.conversation_members \
+             (project_id, conversation_id, user_id) VALUES (?, ?, ?)",
+            (project, conversation, user),
+        )
+        .await
+        .expect("seed member");
+}
+
+async fn seed_list_row(session: &Session, project: &str, user: &str, conversation: &str) {
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.user_conversations \
+             (project_id, user_id, conversation_id, last_message, last_message_id) \
+             VALUES (?, ?, ?, null, null)",
+            (project, user, conversation),
+        )
+        .await
+        .expect("seed user conversation");
+}
+
+async fn insert_message(
+    session: &Session,
+    project: &str,
+    conversation: &str,
+    message_id: Uuid,
+    sender: &str,
+    recipient: &str,
+    text: &str,
+    created_at_ms: i64,
+) {
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.direct_messages \
+             (project_id, conversation_id, message_id, sender_id, recipient_id, \
+              message_text, created_at, client_message_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, null)",
+            (
+                project,
+                conversation,
+                CqlTimeuuid::from(message_id),
+                sender,
+                recipient,
+                text,
+                CqlTimestamp(created_at_ms),
+            ),
+        )
+        .await
+        .expect("seed direct message");
+}
+
+async fn seed_read_state(
+    session: &Session,
+    project: &str,
+    conversation: &str,
+    reader: &str,
+    through: Uuid,
+) {
+    session
+        .query_unpaged(
+            "INSERT INTO affinity.conversation_read_state \
+             (project_id, conversation_id, reader_id, through_message_id, \
+              through_timestamp, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                project,
+                conversation,
+                reader,
+                CqlTimeuuid::from(through),
+                CqlTimestamp(1_700_000_000_000),
+                CqlTimestamp(1_700_000_000_000),
+            ),
+        )
+        .await
+        .expect("seed read state");
+}
+
+// --- exact-key cleanup ------------------------------------------------------
+
+async fn delete_pair(session: &Session, project: &str, user_a: &str, user_b: &str) {
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.dm_lookup \
+             WHERE project_id = ? AND user_id_1 = ? AND user_id_2 = ?",
+            (project, user_a, user_b),
+        )
+        .await
+        .expect("delete dm_lookup row");
+}
+
+async fn delete_member(session: &Session, project: &str, conversation: &str, user: &str) {
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.conversation_members \
+             WHERE project_id = ? AND conversation_id = ? AND user_id = ?",
+            (project, conversation, user),
+        )
+        .await
+        .expect("delete member row");
+}
+
+async fn delete_messages(session: &Session, project: &str, conversation: &str) {
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.direct_messages \
+             WHERE project_id = ? AND conversation_id = ?",
+            (project, conversation),
+        )
+        .await
+        .expect("delete message partition");
+}
+
+async fn delete_list_row(session: &Session, project: &str, user: &str, conversation: &str) {
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.user_conversations \
+             WHERE project_id = ? AND user_id = ? AND conversation_id = ?",
+            (project, user, conversation),
+        )
+        .await
+        .expect("delete user conversation row");
+}
+
+async fn delete_read_state(session: &Session, project: &str, conversation: &str, reader: &str) {
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.conversation_read_state \
+             WHERE project_id = ? AND conversation_id = ? AND reader_id = ?",
+            (project, conversation, reader),
+        )
+        .await
+        .expect("delete read state row");
+}
+
+async fn delete_claim(
+    session: &Session,
+    project: &str,
+    sender: &str,
+    kind: i8,
+    destination: &str,
+    client_message_id: Uuid,
+) {
+    session
+        .query_unpaged(
+            "DELETE FROM affinity.message_identity \
+             WHERE project_id = ? AND sender_id = ? AND kind = ? \
+             AND destination_id = ? AND client_message_id = ?",
+            (project, sender, kind, destination, client_message_id),
+        )
+        .await
+        .expect("delete message identity row");
+}
+
+// --- RPC helpers ------------------------------------------------------------
+
+async fn fetch_list(
+    service: &ChatServiceImpl,
+    project: &str,
+    user: &str,
+) -> crate::chat_service::FetchUserConversationsResponse {
+    ChatService::fetch_user_conversations(
+        service,
+        Request::new(FetchUserConversationsRequest {
+            tenant_user_id: Some(TenantUserId {
+                project_id: project.to_string(),
+                user_id: user.to_string(),
+            }),
+        }),
+    )
+    .await
+    .expect("FetchUserConversations RPC")
+    .into_inner()
+}
+
+async fn fetch_history(
+    service: &ChatServiceImpl,
+    project: &str,
+    conversation: &str,
+    caller: &str,
+) -> Result<crate::chat_service::FetchConversationHistoryResponse, tonic::Status> {
+    ChatService::fetch_conversation_history(
+        service,
+        Request::new(FetchConversationHistoryRequest {
+            project_id: project.to_string(),
+            conversation_id: conversation.to_string(),
+            caller_user_id: caller.to_string(),
+        }),
+    )
+    .await
+    .map(|response| response.into_inner())
+}
+
+async fn fetch_page(
+    service: &ChatServiceImpl,
+    project: &str,
+    conversation: &str,
+    caller: &str,
+) -> Result<crate::chat_service::GetPaginatedMessagesResponse, tonic::Status> {
+    ChatService::get_paginated_messages(
+        service,
+        Request::new(GetPaginatedMessagesRequest {
+            project_id: project.to_string(),
+            conversation_id: conversation.to_string(),
+            cursor_message_id: String::new(),
+            caller_user_id: caller.to_string(),
+        }),
+    )
+    .await
+    .map(|response| response.into_inner())
+}
+
+async fn sync(
+    service: &ChatServiceImpl,
+    project: &str,
+    conversation: &str,
+    caller: &str,
+    last_message_id: Uuid,
+) -> Result<crate::chat_service::SyncMessagesResponse, tonic::Status> {
+    ChatService::sync_messages(
+        service,
+        Request::new(SyncMessagesRequest {
+            project_id: project.to_string(),
+            conversation_id: conversation.to_string(),
+            last_message_id: last_message_id.to_string(),
+            caller_user_id: caller.to_string(),
+        }),
+    )
+    .await
+    .map(|response| response.into_inner())
+}
+
+async fn validate_receipt(
+    service: &ChatServiceImpl,
+    project: &str,
+    conversation: &str,
+    reader: &str,
+    through: Uuid,
+) -> crate::chat_service::ValidateReadReceiptResponse {
+    ChatService::validate_read_receipt(
+        service,
+        Request::new(ValidateReadReceiptRequest {
+            project_id: project.to_string(),
+            conversation_id: conversation.to_string(),
+            reader_user_id: reader.to_string(),
+            through_message_id: through.to_string(),
+        }),
+    )
+    .await
+    .expect("ValidateReadReceipt RPC")
+    .into_inner()
+}
+
+async fn mark_read(
+    service: &ChatServiceImpl,
+    project: &str,
+    conversation: &str,
+    reader: &str,
+    through: Uuid,
+) -> crate::chat_service::MarkConversationReadResponse {
+    ChatService::mark_conversation_read(
+        service,
+        Request::new(MarkConversationReadRequest {
+            project_id: project.to_string(),
+            conversation_id: conversation.to_string(),
+            reader_user_id: reader.to_string(),
+            through_message_id: through.to_string(),
+        }),
+    )
+    .await
+    .expect("MarkConversationRead RPC")
+    .into_inner()
+}
+
+async fn claim_identity(
+    service: &ChatServiceImpl,
+    project: &str,
+    sender: &str,
+    destination: &str,
+    client_message_id: &str,
+) -> crate::chat_service::ClaimMessageIdentityResponse {
+    ChatService::claim_message_identity(
+        service,
+        Request::new(ClaimMessageIdentityRequest {
+            project_id: project.to_string(),
+            sender_id: sender.to_string(),
+            kind: MessageKind::Direct as i32,
+            destination_id: destination.to_string(),
+            client_message_id: client_message_id.to_string(),
+            content: "isolation regression".to_string(),
+        }),
+    )
+    .await
+    .expect("ClaimMessageIdentity RPC")
+    .into_inner()
+}
+
+async fn count_members(session: &Session, project: &str, conversation: &str) -> usize {
+    crate::queries::fetch_conversation_members(session, project, conversation)
+        .await
+        .expect("fetch members")
+        .len()
+}
+
+async fn count_messages(session: &Session, project: &str, conversation: &str) -> usize {
+    let rows = session
+        .query_unpaged(
+            "SELECT message_id FROM affinity.direct_messages \
+             WHERE project_id = ? AND conversation_id = ?",
+            (project, conversation),
+        )
+        .await
+        .expect("count messages");
+    rows.into_rows_result()
+        .expect("message rows")
+        .rows::<(CqlTimeuuid,)>()
+        .expect("typed rows")
+        .count()
+}
+
+// --- tests ------------------------------------------------------------------
 
 /// Two pairs that collide under the legacy delimiter encoding must receive
 /// different ids, separate `dm_lookup` rows, and separate membership pairs.
@@ -91,14 +449,12 @@ async fn colliding_pairs_get_distinct_canonical_ids() {
     let session = Arc::new(test_session().await);
     let project = project();
 
-    let (first, created_first) =
-        getsert_conversation_id(&session, &project, "a", "b|c")
-            .await
-            .expect("mint first pair");
-    let (second, created_second) =
-        getsert_conversation_id(&session, &project, "a|b", "c")
-            .await
-            .expect("mint second pair");
+    let (first, created_first) = getsert_conversation_id(&session, &project, "a", "b|c")
+        .await
+        .expect("mint first pair");
+    let (second, created_second) = getsert_conversation_id(&session, &project, "a|b", "c")
+        .await
+        .expect("mint second pair");
 
     assert!(created_first && created_second);
     assert_ne!(
@@ -107,71 +463,56 @@ async fn colliding_pairs_get_distinct_canonical_ids() {
     );
     assert_ne!(first, legacy_conversation_id(&project, "a", "b|c"));
 
+    assert_eq!(count_members(&session, &project, &first).await, 2);
+    assert_eq!(count_members(&session, &project, &second).await, 2);
+
     let first_members = crate::queries::fetch_conversation_members(&session, &project, &first)
         .await
         .expect("members of first");
-    let second_members = crate::queries::fetch_conversation_members(&session, &project, &second)
-        .await
-        .expect("members of second");
-    assert_eq!(first_members.len(), 2);
-    assert_eq!(second_members.len(), 2);
     assert!(!first_members.contains(&"a|b".to_string()));
 
     for (pair, id) in [("a", first.as_str()), ("a|b", second.as_str())] {
-        let caller = pair;
-        let verdict = verify_conversation_pair(&session, &project, id, caller)
+        let (verdict, _) = verify_conversation_pair(&session, &project, id, pair)
             .await
             .expect("verify pair");
-        assert!(verdict.is_exact(), "legitimate pair must verify: {verdict:?}");
+        assert!(
+            verdict.is_exact(),
+            "legitimate pair must verify: {verdict:?}"
+        );
     }
 
-    cleanup(&session, &project).await;
+    delete_pair(&session, &project, "a", "b|c").await;
+    delete_pair(&session, &project, "a|b", "c").await;
+    for (conversation, members) in [(&first, ["a", "b|c"]), (&second, ["a|b", "c"])] {
+        for member in members {
+            delete_member(&session, &project, conversation, member).await;
+        }
+    }
 }
 
 /// A conversation that already contains a legacy merged id keeps its rows, but
-/// every read, write-adjacent verification and list entry fails closed for
-/// both pairs. This is the containment property that protects history.
+/// every read and list entry fails closed for both pairs. This is the
+/// containment property that protects history when all four member rows are
+/// still present.
 #[tokio::test]
 #[ignore]
 async fn merged_legacy_conversation_is_denied_to_both_pairs() {
     let session = Arc::new(test_session().await);
+    let service = service(&session).await;
     let project = project();
     let merged = legacy_conversation_id(&project, "a", "b|c");
     assert_eq!(merged, legacy_conversation_id(&project, "a|b", "c"));
 
     for (user_id_1, user_id_2) in [("a", "b|c"), ("a|b", "c")] {
-        session
-            .query_unpaged(
-                "INSERT INTO affinity.dm_lookup \
-                 (project_id, user_id_1, user_id_2, conversation_id, created_at) \
-                 VALUES (?, ?, ?, ?, toTimestamp(now()))",
-                (&project, user_id_1, user_id_2, &merged),
-            )
-            .await
-            .expect("seed dm_lookup");
+        seed_pair(&session, &project, user_id_1, user_id_2, &merged).await;
     }
     for member in ["a", "b|c", "a|b", "c"] {
-        session
-            .query_unpaged(
-                "INSERT INTO affinity.conversation_members \
-                 (project_id, conversation_id, user_id) VALUES (?, ?, ?)",
-                (&project, &merged, member),
-            )
-            .await
-            .expect("seed member");
+        seed_member(&session, &project, &merged, member).await;
     }
-    session
-        .query_unpaged(
-            "INSERT INTO affinity.user_conversations \
-             (project_id, user_id, conversation_id, last_message, last_message_id) \
-             VALUES (?, ?, ?, null, null)",
-            (&project, "a", &merged),
-        )
-        .await
-        .expect("seed user conversation");
+    seed_list_row(&session, &project, "a", &merged).await;
 
     for caller in ["a", "b|c", "a|b", "c"] {
-        let verdict = verify_conversation_pair(&session, &project, &merged, caller)
+        let (verdict, _) = verify_conversation_pair(&session, &project, &merged, caller)
             .await
             .expect("verify merged pair");
         assert_eq!(
@@ -189,54 +530,253 @@ async fn merged_legacy_conversation_is_denied_to_both_pairs() {
         );
     }
 
-    let listed = fetch_user_conversations(&session, &project, "a")
-        .await
-        .expect("list conversations");
-    assert!(
-        listed.iter().all(|(id, _)| id != &merged),
-        "merged conversation must not appear in a user's conversation list"
-    );
-
-    cleanup(&session, &project).await;
-}
-
-/// A legacy **random** id is not collateral damage: one pair maps to it, the
-/// member set is exactly that pair, and reads keep working.
-#[tokio::test]
-#[ignore]
-async fn legitimate_legacy_conversation_still_verifies() {
-    let session = Arc::new(test_session().await);
-    let project = project();
-    let legacy_random = Uuid::new_v4().to_string();
-
-    session
-        .query_unpaged(
-            "INSERT INTO affinity.dm_lookup \
-             (project_id, user_id_1, user_id_2, conversation_id, created_at) \
-             VALUES (?, ?, ?, ?, toTimestamp(now()))",
-            (&project, "carol", "dave", &legacy_random),
-        )
-        .await
-        .expect("seed dm_lookup");
-    for member in ["carol", "dave"] {
-        session
-            .query_unpaged(
-                "INSERT INTO affinity.conversation_members \
-                 (project_id, conversation_id, user_id) VALUES (?, ?, ?)",
-                (&project, &legacy_random, member),
-            )
-            .await
-            .expect("seed member");
+    // The list RPC, not the raw storage helper, owns list filtering.
+    for user in ["a", "a|b"] {
+        let listed = fetch_list(&service, &project, user).await;
+        assert!(listed.success);
+        assert!(
+            listed
+                .conversations
+                .iter()
+                .all(|conversation| conversation.conversation_id != merged),
+            "merged conversation must not appear in {user}'s list"
+        );
+        assert!(!listed.truncated);
     }
 
-    let verdict = verify_conversation_pair(&session, &project, &legacy_random, "carol")
+    delete_messages(&session, &project, &merged).await;
+    delete_list_row(&session, &project, "a", &merged).await;
+    for member in ["a", "b|c", "a|b", "c"] {
+        delete_member(&session, &project, &merged, member).await;
+    }
+    delete_pair(&session, &project, "a", "b|c").await;
+    delete_pair(&session, &project, "a|b", "c").await;
+}
+
+/// The counterexample that cardinality alone cannot catch: an interrupted
+/// backfill left only one pair's member rows, so the member set looks exactly
+/// like a healthy pair, yet the presented id is the ambiguous legacy derivation
+/// and the partition may contain the other pair's messages. The derivation must
+/// deny on its own, at every RPC, and a rejected resolution must not mutate
+/// membership.
+#[tokio::test]
+#[ignore]
+async fn interrupted_backfill_merged_legacy_id_is_denied_at_every_rpc() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let merged = legacy_conversation_id(&project, "a", "b|c");
+    assert_eq!(merged, legacy_conversation_id(&project, "a|b", "c"));
+
+    // Both pairs are mapped to the merged id, but only the (a, b|c) member rows
+    // survived. The partition holds messages from both pairs.
+    seed_pair(&session, &project, "a", "b|c", &merged).await;
+    seed_pair(&session, &project, "a|b", "c", &merged).await;
+    seed_member(&session, &project, &merged, "a").await;
+    seed_member(&session, &project, &merged, "b|c").await;
+    seed_list_row(&session, &project, "a", &merged).await;
+    seed_list_row(&session, &project, "a|b", &merged).await;
+
+    let own_message = v1_at(1_700_000_100_000, 0);
+    let foreign_message = v1_at(1_700_000_100_500, 0);
+    insert_message(
+        &session,
+        &project,
+        &merged,
+        own_message,
+        "a",
+        "b|c",
+        "own",
+        1_700_000_100_000,
+    )
+    .await;
+    insert_message(
+        &session,
+        &project,
+        &merged,
+        foreign_message,
+        "a|b",
+        "c",
+        "foreign",
+        1_700_000_100_500,
+    )
+    .await;
+
+    // Both pairs are denied, and the two surviving members are denied by the
+    // legacy-derivation rule (not merely by member cardinality).
+    for caller in ["a", "b|c"] {
+        let (verdict, _) = verify_conversation_pair(&session, &project, &merged, caller)
+            .await
+            .expect("verify interrupted pair");
+        assert_eq!(verdict, PairVerdict::AmbiguousLegacyPair, "caller {caller}");
+        assert!(verdict.requires_operator_quarantine());
+        assert_eq!(
+            conversation_membership(&session, &project, &merged, caller)
+                .await
+                .expect("membership"),
+            crate::queries::Membership::Other
+        );
+    }
+    for caller in ["a|b", "c"] {
+        let (verdict, _) = verify_conversation_pair(&session, &project, &merged, caller)
+            .await
+            .expect("verify missing caller");
+        assert!(!verdict.is_exact());
+    }
+
+    // History, pagination, and sync all refuse the id.
+    for caller in ["a", "b|c"] {
+        let history = fetch_history(&service, &project, &merged, caller)
+            .await
+            .expect_err("history must be denied");
+        assert_eq!(history.code(), tonic::Code::PermissionDenied);
+
+        let page = fetch_page(&service, &project, &merged, caller)
+            .await
+            .expect_err("pagination must be denied");
+        assert_eq!(page.code(), tonic::Code::PermissionDenied);
+
+        let sync = sync(
+            &service,
+            &project,
+            &merged,
+            caller,
+            v1_at(1_700_000_000_000, 0),
+        )
+        .await
+        .expect_err("sync must be denied");
+        assert_eq!(sync.code(), tonic::Code::PermissionDenied);
+    }
+
+    // Receipts and cursors are refused permanently (the data is not pending).
+    let receipt = validate_receipt(&service, &project, &merged, "a", own_message).await;
+    assert!(!receipt.success);
+    assert!(
+        !receipt.retryable,
+        "a malformed mapping is a permanent quarantine, not a retryable gap"
+    );
+    let cursor = mark_read(&service, &project, &merged, "a", own_message).await;
+    assert!(!cursor.success);
+    assert!(!cursor.retryable);
+
+    // List RPC hides the merged id for both listed users.
+    for user in ["a", "a|b"] {
+        let listed = fetch_list(&service, &project, user).await;
+        assert!(listed.success);
+        assert!(
+            listed
+                .conversations
+                .iter()
+                .all(|conversation| conversation.conversation_id != merged),
+            "merged id must not be listed for {user}"
+        );
+    }
+
+    // A write is refused after resolution. The identity claim exists (that is
+    // the claim's own semantics) but no message row is written.
+    let client_message_id = Uuid::new_v4();
+    let claimed = claim_identity(
+        &service,
+        &project,
+        "a",
+        "b|c",
+        &client_message_id.to_string(),
+    )
+    .await;
+    assert!(claimed.created);
+    let write = ChatService::write_dm(
+        &service,
+        Request::new(WriteDmRequest {
+            project_id: project.clone(),
+            sender_id: "a".to_string(),
+            receiver_id: "b|c".to_string(),
+            message: "isolation regression".to_string(),
+            message_id: claimed.message_id.clone(),
+            timestamp: claimed.timestamp,
+            client_message_id: client_message_id.to_string(),
+        }),
+    )
+    .await
+    .expect_err("write into an ambiguous legacy id must be refused");
+    assert_eq!(write.code(), tonic::Code::FailedPrecondition);
+
+    // Existing-row resolution must not add membership or messages.
+    let (resolved, created_new) = getsert_conversation_id(&session, &project, "a", "b|c")
+        .await
+        .expect("resolve existing row");
+    assert_eq!(resolved, merged);
+    assert!(!created_new);
+    assert_eq!(
+        count_members(&session, &project, &merged).await,
+        2,
+        "rejected resolution must not write membership"
+    );
+    assert_eq!(
+        count_messages(&session, &project, &merged).await,
+        2,
+        "rejected write must not add a message"
+    );
+
+    delete_claim(
+        &session,
+        &project,
+        "a",
+        KIND_DIRECT,
+        "b|c",
+        client_message_id,
+    )
+    .await;
+    delete_messages(&session, &project, &merged).await;
+    delete_list_row(&session, &project, "a", &merged).await;
+    delete_list_row(&session, &project, "a|b", &merged).await;
+    delete_member(&session, &project, &merged, "a").await;
+    delete_member(&session, &project, &merged, "b|c").await;
+    delete_pair(&session, &project, "a", "b|c").await;
+    delete_pair(&session, &project, "a|b", "c").await;
+}
+
+/// A unique legacy id with two members and a correct pair row is not collateral
+/// damage: it verifies and its history is readable over the RPC.
+#[tokio::test]
+#[ignore]
+async fn legitimate_unique_legacy_conversation_still_verifies_and_reads() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let unique = legacy_conversation_id(&project, "carol", "dave");
+    let message_id = v1_at(1_700_000_200_000, 0);
+
+    seed_pair(&session, &project, "carol", "dave", &unique).await;
+    seed_member(&session, &project, &unique, "carol").await;
+    seed_member(&session, &project, &unique, "dave").await;
+    insert_message(
+        &session,
+        &project,
+        &unique,
+        message_id,
+        "carol",
+        "dave",
+        "hello",
+        1_700_000_200_000,
+    )
+    .await;
+
+    let (verdict, other) = verify_conversation_pair(&session, &project, &unique, "carol")
         .await
         .expect("verify");
     assert_eq!(verdict, PairVerdict::Exact);
+    assert_eq!(other.as_deref(), Some("dave"));
+
+    let history = fetch_history(&service, &project, &unique, "carol")
+        .await
+        .expect("history must be allowed");
+    assert!(history.success);
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].message_id, message_id.to_string());
 
     // The reverse-mapping check is not satisfied by a different id.
     let forged = Uuid::new_v4().to_string();
-    let wrong_id = verify_conversation_pair(&session, &project, &forged, "carol")
+    let (wrong_id, _) = verify_conversation_pair(&session, &project, &forged, "carol")
         .await
         .expect("verify forged");
     assert_eq!(
@@ -245,7 +785,69 @@ async fn legitimate_legacy_conversation_still_verifies() {
         "an id with no members is not this pair's conversation"
     );
 
-    cleanup(&session, &project).await;
+    delete_messages(&session, &project, &unique).await;
+    delete_member(&session, &project, &unique, "carol").await;
+    delete_member(&session, &project, &unique, "dave").await;
+    delete_pair(&session, &project, "carol", "dave").await;
+}
+
+/// The canonical v2 id for a pair is unaffected by the legacy containment
+/// rules, including a pair whose ids contain `|`.
+#[tokio::test]
+#[ignore]
+async fn canonical_v2_conversation_reads_succeed() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let (conversation, created) = getsert_conversation_id(&session, &project, "v2|a", "v2b")
+        .await
+        .expect("mint v2");
+    assert!(created);
+    let message_id = v1_at(1_700_000_300_000, 0);
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        message_id,
+        "v2|a",
+        "v2b",
+        "canonical",
+        1_700_000_300_000,
+    )
+    .await;
+
+    let (verdict, _) = verify_conversation_pair(&session, &project, &conversation, "v2|a")
+        .await
+        .expect("verify v2");
+    assert_eq!(verdict, PairVerdict::Exact);
+
+    let history = fetch_history(&service, &project, &conversation, "v2|a")
+        .await
+        .expect("v2 history");
+    assert_eq!(history.messages.len(), 1);
+
+    let page = fetch_page(&service, &project, &conversation, "v2|a")
+        .await
+        .expect("v2 page");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.next_cursor, message_id.to_string());
+
+    let synced = sync(
+        &service,
+        &project,
+        &conversation,
+        "v2|a",
+        v1_at(1_700_000_000_000, 0),
+    )
+    .await
+    .expect("v2 sync");
+    assert_eq!(synced.messages.len(), 1);
+    assert!(!synced.has_more);
+
+    delete_messages(&session, &project, &conversation).await;
+    delete_member(&session, &project, &conversation, "v2|a").await;
+    delete_member(&session, &project, &conversation, "v2b").await;
+    delete_pair(&session, &project, "v2|a", "v2b").await;
 }
 
 /// Tenant isolation: the same pair and id string in a different project must
@@ -260,118 +862,256 @@ async fn pair_verification_is_tenant_scoped() {
     let (id, _) = getsert_conversation_id(&session, &project_a, "erin", "frank")
         .await
         .expect("mint");
-    let verdict = verify_conversation_pair(&session, &project_b, &id, "erin")
+    let (verdict, _) = verify_conversation_pair(&session, &project_b, &id, "erin")
         .await
         .expect("verify in other tenant");
     assert_eq!(verdict, PairVerdict::MembershipCardinality { members: 0 });
 
-    cleanup(&session, &project_a).await;
-    cleanup(&session, &project_b).await;
+    delete_pair(&session, &project_a, "erin", "frank").await;
+    delete_member(&session, &project_a, &id, "erin").await;
+    delete_member(&session, &project_a, &id, "frank").await;
 }
 
-/// Read-only inventory over whatever `SCYLLA_TEST_HOST` points at. It must be
-/// run against a snapshot or a disposable copy, never a live cluster, and it
-/// performs SELECTs only. Use `PROJECT_FILTER` to bound the scan to one
-/// project; without it the four tables are scanned in full and the boundary
-/// must be recorded in the report.
-///
-/// ```text
-/// SCYLLA_TEST_HOST=127.0.0.1:19043 SCYLLA_CONSISTENCY=One PROJECT_FILTER=peroxo_pj_x \
-///   cargo test inventory_snapshot_reports_findings -- --ignored --nocapture
-/// ```
+/// Existing-row resolution must not write membership. A pair whose `dm_lookup`
+/// row points at an id with no member rows (a malformed or half-backfilled
+/// conversation) stays exactly that way until an operator backfills it.
 #[tokio::test]
 #[ignore]
-async fn inventory_snapshot_reports_findings() {
+async fn existing_row_resolution_does_not_write_membership() {
     let session = Arc::new(test_session().await);
-    let filter = std::env::var("PROJECT_FILTER").ok();
+    let project = project();
+    let stored = Uuid::new_v4().to_string();
 
-    let mut dm_lookup = Vec::new();
-    let dm_rows = session
-        .query_unpaged(
-            "SELECT project_id, user_id_1, user_id_2, conversation_id FROM affinity.dm_lookup",
-            (),
-        )
+    seed_pair(&session, &project, "a", "b", &stored).await;
+
+    let (resolved, created_new) = getsert_conversation_id(&session, &project, "a", "b")
         .await
-        .expect("read dm_lookup");
-    for row in dm_rows
-        .into_rows_result()
-        .expect("dm_lookup rows")
-        .rows::<(String, String, String, String)>()
-        .expect("dm_lookup typed rows")
-    {
-        let (project_id, user_id_1, user_id_2, conversation_id) = row.expect("row");
-        if filter.as_ref().map(|value| value == &project_id).unwrap_or(true) {
-            dm_lookup.push(DmLookupRow {
-                project_id,
-                user_id_1,
-                user_id_2,
-                conversation_id,
-            });
-        }
-    }
-
-    let mut members = Vec::new();
-    let member_rows = session
-        .query_unpaged(
-            "SELECT project_id, conversation_id, user_id FROM affinity.conversation_members",
-            (),
-        )
-        .await
-        .expect("read members");
-    for row in member_rows
-        .into_rows_result()
-        .expect("member rows")
-        .rows::<(String, String, String)>()
-        .expect("member typed rows")
-    {
-        let (project_id, conversation_id, user_id) = row.expect("row");
-        if filter.as_ref().map(|value| value == &project_id).unwrap_or(true) {
-            members.push(MemberRow {
-                project_id,
-                conversation_id,
-                user_id,
-            });
-        }
-    }
-
-    let mut messages = Vec::new();
-    let message_rows = session
-        .query_unpaged(
-            "SELECT project_id, conversation_id, message_id, sender_id, recipient_id \
-             FROM affinity.direct_messages",
-            (),
-        )
-        .await
-        .expect("read message parties");
-    for row in message_rows
-        .into_rows_result()
-        .expect("message rows")
-        .rows::<(String, String, scylla::value::CqlTimeuuid, String, String)>()
-        .expect("message typed rows")
-    {
-        let (project_id, conversation_id, message_id, sender_id, recipient_id) =
-            row.expect("row");
-        if filter.as_ref().map(|value| value == &project_id).unwrap_or(true) {
-            messages.push(MessagePartyRow {
-                project_id,
-                conversation_id,
-                message_id: uuid::Uuid::from(message_id).to_string(),
-                sender_id,
-                recipient_id,
-            });
-        }
-    }
-
-    let report = audit_inventory(&dm_lookup, &members, &messages);
-    println!(
-        "inventory boundary: project_filter={:?} dm_lookup={} members={} messages={} findings={}",
-        filter,
-        report.dm_lookup_rows,
-        report.member_rows,
-        report.message_rows,
-        report.findings.len()
+        .expect("resolve existing");
+    assert_eq!(resolved, stored);
+    assert!(!created_new);
+    assert_eq!(
+        count_members(&session, &project, &stored).await,
+        0,
+        "resolving an existing row must not create membership"
     );
-    for finding in &report.findings {
-        println!("FINDING {finding:?}");
+
+    delete_pair(&session, &project, "a", "b").await;
+}
+
+/// Concurrent `getsert` calls for one pair converge on one id and one mapping,
+/// and the member set is exactly the pair (no duplicate rows).
+#[tokio::test]
+#[ignore]
+async fn concurrent_getsert_for_one_pair_converges() {
+    let session = Arc::new(test_session().await);
+    let project = project();
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let session = Arc::clone(&session);
+        let project = project.clone();
+        handles.push(tokio::spawn(async move {
+            getsert_conversation_id(&session, &project, "concurrent-a", "concurrent-b")
+                .await
+                .expect("concurrent getsert")
+                .0
+        }));
     }
+
+    let mut ids = Vec::new();
+    for handle in handles {
+        ids.push(handle.await.expect("join getsert"));
+    }
+    let first = ids[0].clone();
+    assert!(
+        ids.iter().all(|id| id == &first),
+        "concurrent getsert must converge on one id: {ids:?}"
+    );
+    assert_eq!(count_members(&session, &project, &first).await, 2);
+
+    let mapping = crate::queries::fetch_dm_lookup_for_pair(
+        &session,
+        &project,
+        "concurrent-a",
+        "concurrent-b",
+    )
+    .await
+    .expect("read mapping")
+    .expect("mapping exists");
+    assert_eq!(mapping.conversation_id, first);
+
+    delete_member(&session, &project, &first, "concurrent-a").await;
+    delete_member(&session, &project, &first, "concurrent-b").await;
+    delete_pair(&session, &project, "concurrent-a", "concurrent-b").await;
+}
+
+/// A pair with **no** mapping but a legacy partition that already holds
+/// messages must not be rekeyed. `getsert` fails closed instead of minting a
+/// second, empty v2 thread and abandoning the history.
+#[tokio::test]
+#[ignore]
+async fn getsert_does_not_rekey_a_pre_index_legacy_conversation() {
+    let session = Arc::new(test_session().await);
+    let project = project();
+    let legacy = legacy_conversation_id(&project, "old", "pair");
+    let message_id = v1_at(1_700_000_600_000, 0);
+
+    insert_message(
+        &session,
+        &project,
+        &legacy,
+        message_id,
+        "old",
+        "pair",
+        "pre-index",
+        1_700_000_600_000,
+    )
+    .await;
+
+    let error = getsert_conversation_id(&session, &project, "old", "pair")
+        .await
+        .expect_err("a pre-index conversation must not be silently rekeyed");
+    assert!(
+        error.to_string().contains("backfill"),
+        "the failure must name the operator action: {error}"
+    );
+
+    // No v2 mapping was written for the pair.
+    assert!(
+        crate::queries::fetch_dm_lookup_for_pair(&session, &project, "old", "pair")
+            .await
+            .expect("read mapping")
+            .is_none(),
+        "refused rekey must not create a dm_lookup row"
+    );
+
+    delete_messages(&session, &project, &legacy).await;
+}
+
+/// A foreign row in an otherwise authorised partition must fail the whole page
+/// rather than be filtered: filtering would either leak the raw last id as
+/// `next_cursor` or trap the client on a page it can never advance past. History
+/// may withhold the row (it has no cursor), and the withheld id must not appear.
+#[tokio::test]
+#[ignore]
+async fn pagination_and_sync_fail_closed_on_a_foreign_row() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let conversation = legacy_conversation_id(&project, "alice", "bob");
+    let own_message = v1_at(1_700_000_400_000, 0);
+    let foreign_message = v1_at(1_700_000_400_500, 0);
+
+    seed_pair(&session, &project, "alice", "bob", &conversation).await;
+    seed_member(&session, &project, &conversation, "alice").await;
+    seed_member(&session, &project, &conversation, "bob").await;
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        own_message,
+        "alice",
+        "bob",
+        "own",
+        1_700_000_400_000,
+    )
+    .await;
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        foreign_message,
+        "mallory",
+        "alice",
+        "foreign",
+        1_700_000_400_500,
+    )
+    .await;
+
+    let page = fetch_page(&service, &project, &conversation, "alice")
+        .await
+        .expect_err("pagination must fail closed on a foreign row");
+    assert_eq!(page.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        !page.message().contains(&foreign_message.to_string()),
+        "the error must not leak a foreign message id"
+    );
+
+    let sync = sync(
+        &service,
+        &project,
+        &conversation,
+        "alice",
+        v1_at(1_700_000_000_000, 0),
+    )
+    .await
+    .expect_err("sync must fail closed on a foreign row");
+    assert_eq!(sync.code(), tonic::Code::FailedPrecondition);
+
+    // History has no cursor, so it withholds the foreign row instead of
+    // failing. The caller sees only its own pair's message.
+    let history = fetch_history(&service, &project, &conversation, "alice")
+        .await
+        .expect("history");
+    assert!(history.success);
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].message_id, own_message.to_string());
+    assert!(
+        !history
+            .messages
+            .iter()
+            .any(|message| message.message_id == foreign_message.to_string())
+    );
+
+    delete_messages(&session, &project, &conversation).await;
+    delete_member(&session, &project, &conversation, "alice").await;
+    delete_member(&session, &project, &conversation, "bob").await;
+    delete_pair(&session, &project, "alice", "bob").await;
+}
+
+/// Read cursors are filtered to the authorised pair. A cursor row for a foreign
+/// reader must not be returned, even when it exists in the partition.
+#[tokio::test]
+#[ignore]
+async fn read_state_excludes_a_foreign_reader() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let conversation = legacy_conversation_id(&project, "alice", "bob");
+    let message_id = v1_at(1_700_000_500_000, 0);
+
+    seed_pair(&session, &project, "alice", "bob", &conversation).await;
+    seed_member(&session, &project, &conversation, "alice").await;
+    seed_member(&session, &project, &conversation, "bob").await;
+    insert_message(
+        &session,
+        &project,
+        &conversation,
+        message_id,
+        "alice",
+        "bob",
+        "hello",
+        1_700_000_500_000,
+    )
+    .await;
+    seed_read_state(&session, &project, &conversation, "alice", message_id).await;
+    seed_read_state(&session, &project, &conversation, "eve", message_id).await;
+
+    let page = fetch_page(&service, &project, &conversation, "alice")
+        .await
+        .expect("page");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.read_state.len(), 1);
+    assert_eq!(page.read_state[0].user_id, "alice");
+    assert!(
+        page.read_state.iter().all(|cursor| cursor.user_id != "eve"),
+        "a foreign reader's cursor must not be returned"
+    );
+
+    delete_read_state(&session, &project, &conversation, "alice").await;
+    delete_read_state(&session, &project, &conversation, "eve").await;
+    delete_messages(&session, &project, &conversation).await;
+    delete_member(&session, &project, &conversation, "alice").await;
+    delete_member(&session, &project, &conversation, "bob").await;
+    delete_pair(&session, &project, "alice", "bob").await;
 }

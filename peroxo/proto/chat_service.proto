@@ -89,6 +89,11 @@ message FetchUserConversationsResponse {
   bool                      success       = 1;
   string                    error_message = 2;
   repeated UserConversation conversations = 3;
+  // True when the server stopped scanning before it could prove the user's
+  // conversation partition was exhausted. The returned list is a bounded,
+  // verified prefix, not a guaranteed complete list: the caller must not treat
+  // `conversations.len() < 50` as "no more conversations".
+  bool                      truncated     = 4;
 }
 
 message UserConversation {

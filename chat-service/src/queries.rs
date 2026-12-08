@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
+use crate::conversation_isolation::{
+    PairVerdict, StoredPair, canonical_pair, legacy_conversation_id, mint_conversation_id,
+    verify_pair_mapping,
+};
 use scylla::{
     client::session::Session,
     statement::batch::{Batch, BatchType},
     value::{CqlTimestamp, CqlTimeuuid},
-};
-use crate::conversation_isolation::{
-    PairVerdict, StoredPair, canonical_pair, mint_conversation_id, verify_pair_mapping,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -36,20 +37,29 @@ pub async fn fetch_user_conversations(
     project_id: &str,
     user_id: &str,
 ) -> Result<Vec<(String, CqlTimestamp)>, Box<dyn std::error::Error>> {
-    // Bounded: a user with thousands of conversations must not force the
-    // whole list into memory. Keyset pagination (conversation_id > cursor)
-    // can be added to the RPC later if needed.
-    //
-    // `last_message` is frozen: this version no longer writes it (see
-    // `write_direct_message`), because it was stored with coordinator-assigned
-    // write timestamps and one straggling replay could move it backwards with
-    // no way to notice afterwards. `last_message_id` is the authoritative,
-    // event-timestamped cell; the effective value is the later of the two.
+    fetch_user_conversations_after(session, project_id, user_id, None, 50).await
+}
+
+/// One keyset page of a user's conversations. `after` is the last
+/// `conversation_id` already examined. Containment filtering happens in the RPC
+/// layer, so a hidden row must not consume the whole window: the caller pages
+/// until it has enough verified rows or the partition is exhausted.
+pub async fn fetch_user_conversations_after(
+    session: &Session,
+    project_id: &str,
+    user_id: &str,
+    after: Option<&str>,
+    limit: i32,
+) -> Result<Vec<(String, CqlTimestamp)>, Box<dyn std::error::Error>> {
     let query = "SELECT conversation_id, last_message, last_message_id \
                  FROM affinity.user_conversations \
-                 WHERE project_id = ? AND user_id = ? LIMIT 50";
+                 WHERE project_id = ? AND user_id = ? AND conversation_id > ? LIMIT ?";
+    let after = after.unwrap_or("");
+    let limit = limit.clamp(1, 200);
 
-    let result = session.query_unpaged(query, (project_id, user_id)).await?;
+    let result = session
+        .query_unpaged(query, (project_id, user_id, after, limit))
+        .await?;
 
     let rows_result = result.into_rows_result()?;
     // `timeuuid` must be read as `CqlTimeuuid`: the driver's `Uuid` impl is a
@@ -60,36 +70,6 @@ pub async fn fetch_user_conversations(
     for row_result in typed_rows {
         let (conversation_id, last_message, last_message_id) = row_result?;
         let last_message_id = last_message_id.map(Uuid::from);
-
-        // A merged legacy conversation appears in both pairs' lists and its
-        // `last_message_id` may belong to the other pair. Do not expose it:
-        // only conversations that verify as this caller's exact pair are
-        // returned. Each kept row costs two point reads, bounded by LIMIT 50.
-        match verify_conversation_pair(session, project_id, &conversation_id, user_id).await {
-            Ok(verdict) if verdict.is_exact() => {}
-            Ok(verdict) => {
-                tracing::warn!(
-                    project_id,
-                    conversation_id,
-                    user_id,
-                    ?verdict,
-                    "hiding conversation from list: pair mapping is not exact"
-                );
-                continue;
-            }
-            Err(e) => {
-                // Fail closed for this row; do not fail the whole list.
-                tracing::error!(
-                    project_id,
-                    conversation_id,
-                    user_id,
-                    error = %e,
-                    "conversation pair verification failed; hiding row"
-                );
-                continue;
-            }
-        }
-
         conversations.push((
             conversation_id,
             CqlTimestamp(effective_last_message(last_message, last_message_id)),
@@ -111,7 +91,7 @@ pub async fn fetch_conversation_history(
     // Cap at 100 rows; clients should use the paginated RPC for more.
     let query = r#"
         SELECT message_id, message_text, sender_id, recipient_id, created_at, client_message_id
-        FROM direct_messages 
+        FROM affinity.direct_messages 
         WHERE project_id = ? AND conversation_id = ?
         LIMIT 100
     "#;
@@ -162,7 +142,7 @@ pub async fn fetch_paginated_messages(
     let query_without_cursor = r#"
         SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at,
                client_message_id
-        FROM direct_messages 
+        FROM affinity.direct_messages 
         WHERE project_id = ? AND conversation_id = ? 
         ORDER BY message_id DESC 
         LIMIT 50
@@ -173,7 +153,7 @@ pub async fn fetch_paginated_messages(
     let query_with_cursor = r#"
         SELECT conversation_id, message_id, sender_id, recipient_id, message_text, created_at,
                client_message_id
-        FROM direct_messages 
+        FROM affinity.direct_messages 
         WHERE project_id = ? AND conversation_id = ? AND message_id < ? 
         ORDER BY message_id DESC 
         LIMIT 50
@@ -235,7 +215,7 @@ pub async fn fetch_paginated_room_messages(
     // Filter by project_id AND room_id
     let query_without_cursor = r#"
         SELECT room_id, message_id, sender_id, content, created_at, client_message_id
-        FROM room_messages 
+        FROM affinity.room_messages 
         WHERE project_id = ? AND room_id = ? 
         ORDER BY message_id DESC 
         LIMIT 50
@@ -245,7 +225,7 @@ pub async fn fetch_paginated_room_messages(
     // Filter by project_id AND room_id AND message_id < cursor
     let query_with_cursor = r#"
         SELECT room_id, message_id, sender_id, content, created_at, client_message_id
-        FROM room_messages 
+        FROM affinity.room_messages 
         WHERE project_id = ? AND room_id = ? AND message_id < ? 
         ORDER BY message_id DESC 
         LIMIT 50
@@ -824,24 +804,45 @@ pub async fn getsert_conversation_id(
         .query_unpaged(select_query, (project_id, user_id_1, user_id_2))
         .await?;
 
-    if let Ok(rows_result) = result.into_rows_result() {
-        let mut typed_rows = rows_result.rows::<(String,)>()?;
+    // A lookup that cannot be decoded is not "no mapping": treating it as one
+    // would mint a second id over a malformed row. Fail closed instead.
+    let rows_result = result.into_rows_result()?;
+    let mut typed_rows = rows_result.rows::<(String,)>()?;
 
-        if let Some(row_result) = typed_rows.next() {
-            let (existing_conv_id,) = row_result?;
-            insert_conversation_members(
-                session,
-                project_id,
-                &existing_conv_id,
-                user_id_1,
-                user_id_2,
-            )
-            .await?;
-            return Ok((existing_conv_id, false));
-        }
+    if let Some(row_result) = typed_rows.next() {
+        let (existing_conv_id,) = row_result?;
+        // Do NOT insert membership here. An existing row may be a merged
+        // legacy conversation; inserting this pair's members before the
+        // containment check mutates the shared partition and can revoke
+        // another participant's access. Membership is written exactly once
+        // when the conversation is created; a conversation that predates
+        // the index is repaired by the explicit backfill, not by a read.
+        return Ok((existing_conv_id, false));
     }
 
     let new_conversation_id = deterministic_conversation_id(project_id, user_id_1, user_id_2);
+
+    // Do not silently rekey a pre-index conversation. If either derivation the
+    // pair can own already holds messages, minting/rewriting a mapping here
+    // would create a second thread or repair data behind the operator's back.
+    // Fail closed and leave it for an explicit backfill; this path never
+    // rewrites an existing partition.
+    //
+    // The legacy check covers a pre-index id. The canonical check covers a v2
+    // partition whose mapping row was lost: even though the id is
+    // deterministic, recreating the row is a repair and is not done on a read.
+    // A randomly minted legacy id cannot be discovered from the pair, so that
+    // older shape remains a documented backfill gap rather than being guessed
+    // at here.
+    let legacy_id = legacy_conversation_id(project_id, user_id_1, user_id_2);
+    if conversation_has_messages(session, project_id, &legacy_id).await?
+        || conversation_has_messages(session, project_id, &new_conversation_id).await?
+    {
+        return Err(std::io::Error::other(
+            "a pre-index conversation exists for this pair; operator backfill required",
+        )
+        .into());
+    }
 
     let insert_query = r#"
         INSERT INTO affinity.dm_lookup (project_id, user_id_1, user_id_2, conversation_id, created_at)
@@ -958,7 +959,7 @@ pub async fn conversation_membership(
         Membership::Participant => {
             // A member set with more than two rows, or a pair that maps to a
             // different id, is not a legitimate conversation for this caller.
-            let verdict =
+            let (verdict, _) =
                 verify_conversation_pair(session, project_id, conversation_id, user_id).await?;
             if verdict.is_exact() {
                 Ok(Membership::Participant)
@@ -988,6 +989,28 @@ pub fn classify_membership(members: &[String], user_id: &str) -> Membership {
     } else {
         Membership::Other
     }
+}
+
+/// Whether a conversation partition already holds at least one message.
+///
+/// Used only on the mint path, to refuse rekeying a pre-index legacy
+/// conversation. One bounded point read on an existing primary key; no scan,
+/// no `ALLOW FILTERING`.
+async fn conversation_has_messages(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let result = session
+        .query_unpaged(
+            "SELECT message_id FROM affinity.direct_messages \
+             WHERE project_id = ? AND conversation_id = ? LIMIT 1",
+            (project_id, conversation_id),
+        )
+        .await?;
+    let rows = result.into_rows_result()?;
+    let mut rows = rows.rows::<(CqlTimeuuid,)>()?;
+    Ok(rows.next().is_some())
 }
 
 /// Derives a conversation id from the (already sorted) user pair instead of a
@@ -1051,7 +1074,7 @@ pub async fn verify_conversation_pair(
     project_id: &str,
     conversation_id: &str,
     caller_user_id: &str,
-) -> Result<PairVerdict, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(PairVerdict, Option<String>), Box<dyn std::error::Error + Send + Sync>> {
     let members = fetch_conversation_members(session, project_id, conversation_id).await?;
     let mut unique = members.clone();
     unique.sort();
@@ -1060,11 +1083,9 @@ pub async fn verify_conversation_pair(
     // Fail before the extra lookup when the member set cannot possibly be one
     // pair; the pure function owns the exact verdict.
     if unique.len() != 2 || !unique.iter().any(|member| member == caller_user_id) {
-        return Ok(verify_pair_mapping(
-            &members,
-            caller_user_id,
+        return Ok((
+            verify_pair_mapping(project_id, &members, caller_user_id, None, conversation_id),
             None,
-            conversation_id,
         ));
     }
 
@@ -1075,12 +1096,14 @@ pub async fn verify_conversation_pair(
         .clone();
 
     let mapping = fetch_dm_lookup_for_pair(session, project_id, caller_user_id, &other).await?;
-    Ok(verify_pair_mapping(
+    let verdict = verify_pair_mapping(
+        project_id,
         &members,
         caller_user_id,
         mapping.as_ref(),
         conversation_id,
-    ))
+    );
+    Ok((verdict, Some(other)))
 }
 
 // --- Message identity claims -------------------------------------------------

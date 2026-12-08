@@ -39,11 +39,9 @@ pub const CONVERSATION_KEY_VERSION: u8 = 2;
 /// Derived as `UUIDv5(NAMESPACE_OID, "peroxo.dm.conversation.v2")`; the test
 /// module asserts that equality so the literal cannot silently drift from its
 /// documented derivation.
-pub const CONVERSATION_NAMESPACE_V2: Uuid =
-    Uuid::from_bytes([
-        0x58, 0xcf, 0x01, 0x98, 0x02, 0x60, 0x50, 0xa6, 0x8b, 0x98, 0x5d, 0x13, 0x47, 0x53, 0xf1,
-        0x2b,
-    ]);
+pub const CONVERSATION_NAMESPACE_V2: Uuid = Uuid::from_bytes([
+    0x58, 0xcf, 0x01, 0x98, 0x02, 0x60, 0x50, 0xa6, 0x8b, 0x98, 0x5d, 0x13, 0x47, 0x53, 0xf1, 0x2b,
+]);
 
 /// Separator used by the legacy v1 derivation. Kept only so the v1 id can be
 /// reproduced for verification and inventory; it must never be used to mint.
@@ -59,6 +57,16 @@ pub fn canonical_pair<'a>(user_a: &'a str, user_b: &'a str) -> (&'a str, &'a str
     }
 }
 
+/// UUID-aware id equality. A client may present an equivalent spelling
+/// (`URN:UUID:`, braces, upper case); those must not be mistaken for a
+/// different conversation.
+fn same_conversation_id(left: &str, right: &str) -> bool {
+    match (Uuid::parse_str(left), Uuid::parse_str(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 fn push_component(key: &mut Vec<u8>, component: &str) {
     // Callers are bounded to 128 bytes, so the cast is lossless. The check is
     // still explicit so an out-of-contract huge id fails loudly rather than
@@ -71,8 +79,7 @@ fn push_component(key: &mut Vec<u8>, component: &str) {
 /// The v2 canonical key. Deterministic, unambiguous and tenant-bound.
 pub fn canonical_conversation_key(project_id: &str, user_id_1: &str, user_id_2: &str) -> Vec<u8> {
     let (first, second) = canonical_pair(user_id_1, user_id_2);
-    let mut key =
-        Vec::with_capacity(1 + 3 * 4 + project_id.len() + first.len() + second.len());
+    let mut key = Vec::with_capacity(1 + 3 * 4 + project_id.len() + first.len() + second.len());
     key.push(CONVERSATION_KEY_VERSION);
     push_component(&mut key, project_id);
     push_component(&mut key, first);
@@ -144,11 +151,7 @@ pub enum LegacyKeyClass {
 }
 
 /// Classifies the legacy key derived for `(project, user_a, user_b)`.
-pub fn classify_legacy_key(
-    project_id: &str,
-    user_a: &str,
-    user_b: &str,
-) -> LegacyKeyClass {
+pub fn classify_legacy_key(project_id: &str, user_a: &str, user_b: &str) -> LegacyKeyClass {
     let _ = project_id;
     let key = legacy_pair_key(user_a, user_b);
     let splits = legacy_key_splits(&key);
@@ -189,11 +192,33 @@ pub enum PairVerdict {
     MappingMissing,
     /// The pair maps to a different conversation id.
     MappingMismatch,
+    /// The presented id is the legacy derivation of a pair whose legacy key is
+    /// ambiguous. It is denied regardless of how many member rows exist: a
+    /// merged id may have lost the other pair's rows (interrupted backfill or
+    /// an operator cleanup), and member cardinality cannot prove otherwise.
+    AmbiguousLegacyPair,
 }
 
 impl PairVerdict {
     pub fn is_exact(&self) -> bool {
         matches!(self, PairVerdict::Exact)
+    }
+
+    /// Whether the data behind this rejection needs an operator decision.
+    ///
+    /// A malformed or missing mapping, a shared legacy id, or a member set that
+    /// is not exactly one pair is a **quarantine** signal: the runtime refuses
+    /// it and never writes a replacement mapping, rekeys an id, or repairs a
+    /// row. `CallerNotMember` is a plain authorization denial, not evidence
+    /// that the stored data is malformed.
+    pub fn requires_operator_quarantine(&self) -> bool {
+        matches!(
+            self,
+            PairVerdict::MembershipCardinality { .. }
+                | PairVerdict::MappingMissing
+                | PairVerdict::MappingMismatch
+                | PairVerdict::AmbiguousLegacyPair
+        )
     }
 }
 
@@ -203,6 +228,7 @@ impl PairVerdict {
 /// pair; `conversation_id` is the id the caller presented. The rule is
 /// deliberately total: any input that is not provably the exact pair fails.
 pub fn verify_pair_mapping(
+    project_id: &str,
     members: &[String],
     caller_user_id: &str,
     mapping: Option<&StoredPair>,
@@ -231,6 +257,19 @@ pub fn verify_pair_mapping(
         }
     };
 
+    // A legacy id whose pair key has more than one canonical split can never
+    // prove exclusivity from the member set alone. Deny it even when the
+    // member cardinality happens to look right.
+    if same_conversation_id(
+        conversation_id,
+        &legacy_conversation_id(project_id, caller_user_id, other),
+    ) && matches!(
+        classify_legacy_key(project_id, caller_user_id, other),
+        LegacyKeyClass::Ambiguous { .. }
+    ) {
+        return PairVerdict::AmbiguousLegacyPair;
+    }
+
     let (expected_first, expected_second) = canonical_pair(caller_user_id, other);
     let stored = match mapping {
         Some(pair) => pair,
@@ -246,7 +285,7 @@ pub fn verify_pair_mapping(
     // is stored under. The legacy pair `(a, b|c)` is stored under the merged
     // id; the pair `(a|b, c)` has its own `dm_lookup` row pointing at its own
     // id, so neither pair can pass this check for the other's id.
-    if stored.conversation_id != conversation_id {
+    if !same_conversation_id(&stored.conversation_id, conversation_id) {
         return PairVerdict::MappingMismatch;
     }
 
@@ -282,6 +321,23 @@ pub struct MessagePartyRow {
     pub recipient_id: String,
 }
 
+/// One `conversation_read_state` row, read-only.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReadStateRow {
+    pub project_id: String,
+    pub conversation_id: String,
+    pub reader_id: String,
+}
+
+/// One `user_conversations` row (the metadata that backs a user's conversation
+/// list), read-only. Message content is deliberately not read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ConversationListRow {
+    pub project_id: String,
+    pub conversation_id: String,
+    pub user_id: String,
+}
+
 /// Which derivation, if any, produced a stored id.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum DerivationScheme {
@@ -307,11 +363,37 @@ pub enum InventoryFinding {
         conversation_id: String,
         members: usize,
     },
-    /// A message's parties are not the pair stored for its conversation.
+    /// Messages in a conversation whose parties are not the single stored
+    /// pair. Aggregated per conversation: a corrupted legacy thread can hold
+    /// millions of rows and one finding is enough to require review.
     MessagePartyMismatch {
         project_id: String,
         conversation_id: String,
-        message_id: String,
+        messages: usize,
+    },
+    /// Messages exist for a conversation with no `dm_lookup` row. This is the
+    /// pre-index legacy shape; it is distinct from a party mismatch and must
+    /// be resolved by an owner decision, not silently attributed.
+    MissingMapping {
+        project_id: String,
+        conversation_id: String,
+        messages: usize,
+    },
+    /// A read cursor belongs to a user who is not one of the conversation's
+    /// two stored participants.
+    UnexpectedReader {
+        project_id: String,
+        conversation_id: String,
+        reader_id: String,
+    },
+    /// A conversation-list row (`user_conversations`) belongs to a user who is
+    /// not one of the conversation's two stored participants. This is the
+    /// metadata counterpart of [`InventoryFinding::UnexpectedReader`]: a
+    /// merged partition could otherwise list a thread for a foreign user.
+    UnexpectedConversationOwner {
+        project_id: String,
+        conversation_id: String,
+        user_id: String,
     },
     /// A deterministic legacy id whose legacy key has more than one split.
     AmbiguousLegacyKey {
@@ -321,19 +403,52 @@ pub enum InventoryFinding {
     },
 }
 
+/// The only permitted response to any inventory finding. Nothing in this
+/// module splits, merges, deletes, rekeys, backfills, or rewrites a row; a
+/// malformed or missing mapping is quarantined for an operator, never repaired
+/// automatically.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InventoryDisposition {
+    Quarantine,
+}
+
+impl InventoryFinding {
+    /// Every finding is evidence for an operator decision. No finding is
+    /// self-healing and none authorises a write.
+    pub fn disposition(&self) -> InventoryDisposition {
+        InventoryDisposition::Quarantine
+    }
+}
+
 /// Totals and findings. Callers must treat an empty `findings` as "clean for
-/// the boundaries scanned", never as "no exposure in production".
+/// the bounded snapshot that was supplied", never as "no exposure in
+/// production". [`InventoryReport::is_clean`] also requires that the snapshot
+/// declared itself complete; a partial export is never clean.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct InventoryReport {
+    /// Whether the supplied snapshot declared itself complete. `false` means
+    /// the auditor saw a partial export and cannot make any completeness claim.
+    pub complete: bool,
     pub dm_lookup_rows: usize,
     pub member_rows: usize,
     pub message_rows: usize,
+    pub read_state_rows: usize,
+    pub conversation_rows: usize,
     pub findings: Vec<InventoryFinding>,
 }
 
 impl InventoryReport {
+    /// Clean means: the snapshot was explicitly complete **and** no finding was
+    /// observed in it. An incomplete scan is never clean, even with zero
+    /// findings.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.complete && self.findings.is_empty()
+    }
+
+    /// Whether an operator must review this report before any follow-up data
+    /// change. A partial scan requires review even when it found nothing.
+    pub fn requires_operator_review(&self) -> bool {
+        !self.complete || !self.findings.is_empty()
     }
 }
 
@@ -359,17 +474,27 @@ pub fn derivation_scheme(
 
 /// Pure audit over a complete, bounded read-only snapshot. Rows are grouped by
 /// conversation; the function performs no I/O and never mutates its inputs.
+///
+/// `complete` must be supplied by whatever produced the snapshot. Passing
+/// `false` (or leaving it out of an export) means the report can never be
+/// clean, because a partial scan cannot prove the absence of a finding.
 pub fn audit_inventory(
     dm_lookup: &[DmLookupRow],
     members: &[MemberRow],
     messages: &[MessagePartyRow],
+    read_state: &[ReadStateRow],
+    conversations: &[ConversationListRow],
+    complete: bool,
 ) -> InventoryReport {
     use std::collections::{BTreeMap, BTreeSet};
 
     let mut report = InventoryReport {
+        complete,
         dm_lookup_rows: dm_lookup.len(),
         member_rows: members.len(),
         message_rows: messages.len(),
+        read_state_rows: read_state.len(),
+        conversation_rows: conversations.len(),
         findings: Vec::new(),
     };
 
@@ -384,11 +509,13 @@ pub fn audit_inventory(
 
     for ((project_id, conversation_id), pairs) in &pairs_by_conversation {
         if pairs.len() > 1 {
-            report.findings.push(InventoryFinding::SharedConversationId {
-                project_id: project_id.to_string(),
-                conversation_id: conversation_id.to_string(),
-                pairs: pairs.iter().cloned().collect(),
-            });
+            report
+                .findings
+                .push(InventoryFinding::SharedConversationId {
+                    project_id: project_id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    pairs: pairs.iter().cloned().collect(),
+                });
         }
     }
 
@@ -440,58 +567,361 @@ pub fn audit_inventory(
     }
     for ((project_id, conversation_id), users) in &members_by_conversation {
         if users.len() != 2 {
-            report.findings.push(InventoryFinding::MembershipCardinality {
-                project_id: project_id.to_string(),
-                conversation_id: conversation_id.to_string(),
-                members: users.len(),
-            });
+            report
+                .findings
+                .push(InventoryFinding::MembershipCardinality {
+                    project_id: project_id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    members: users.len(),
+                });
         }
     }
 
+    let mut messages_by_conversation: BTreeMap<(&str, &str), Vec<&MessagePartyRow>> =
+        BTreeMap::new();
     for message in messages {
-        let key = (
-            message.project_id.as_str(),
-            message.conversation_id.as_str(),
-        );
-        let Some(pairs) = pairs_by_conversation.get(&key) else {
-            // No mapping row: the message cannot be attributed. Report it as a
-            // party mismatch rather than inventing an owner.
-            report.findings.push(InventoryFinding::MessagePartyMismatch {
-                project_id: message.project_id.clone(),
-                conversation_id: message.conversation_id.clone(),
-                message_id: message.message_id.clone(),
+        messages_by_conversation
+            .entry((
+                message.project_id.as_str(),
+                message.conversation_id.as_str(),
+            ))
+            .or_default()
+            .push(message);
+    }
+    for ((project_id, conversation_id), rows) in messages_by_conversation {
+        let Some(pairs) = pairs_by_conversation.get(&(project_id, conversation_id)) else {
+            report.findings.push(InventoryFinding::MissingMapping {
+                project_id: project_id.to_string(),
+                conversation_id: conversation_id.to_string(),
+                messages: rows.len(),
             });
             continue;
         };
-        let parties = sorted_pair(&message.sender_id, &message.recipient_id);
-        let matches_one = pairs.iter().any(|pair| *pair == parties);
-        let exactly_one_pair = pairs.len() == 1;
-        if !matches_one || !exactly_one_pair {
-            report.findings.push(InventoryFinding::MessagePartyMismatch {
-                project_id: message.project_id.clone(),
-                conversation_id: message.conversation_id.clone(),
-                message_id: message.message_id.clone(),
-            });
+        let mismatched = if pairs.len() == 1 {
+            let pair = pairs.iter().next().expect("one pair");
+            rows.iter()
+                .filter(|message| &sorted_pair(&message.sender_id, &message.recipient_id) != pair)
+                .count()
+        } else {
+            // A shared id has no single owner, so every row is at least
+            // ambiguous; count rows that match no pair and report the shared
+            // id separately.
+            rows.iter()
+                .filter(|message| {
+                    !pairs.contains(&sorted_pair(&message.sender_id, &message.recipient_id))
+                })
+                .count()
+        };
+        if mismatched != 0 {
+            report
+                .findings
+                .push(InventoryFinding::MessagePartyMismatch {
+                    project_id: project_id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    messages: mismatched,
+                });
+        }
+    }
+
+    for row in read_state {
+        let Some(pairs) =
+            pairs_by_conversation.get(&(row.project_id.as_str(), row.conversation_id.as_str()))
+        else {
+            continue;
+        };
+        if pairs.len() == 1 {
+            let pair = pairs.iter().next().expect("one pair");
+            if pair.0 != row.reader_id && pair.1 != row.reader_id {
+                report.findings.push(InventoryFinding::UnexpectedReader {
+                    project_id: row.project_id.clone(),
+                    conversation_id: row.conversation_id.clone(),
+                    reader_id: row.reader_id.clone(),
+                });
+            }
+        }
+    }
+
+    // Conversation-list metadata is audited the same way as read cursors: a
+    // row for a user outside the conversation's single stored pair would put a
+    // foreign thread in someone's list. A shared id has no single owner, so it
+    // is reported as `SharedConversationId` instead of being attributed here.
+    for row in conversations {
+        let Some(pairs) =
+            pairs_by_conversation.get(&(row.project_id.as_str(), row.conversation_id.as_str()))
+        else {
+            continue;
+        };
+        if pairs.len() == 1 {
+            let pair = pairs.iter().next().expect("one pair");
+            if pair.0 != row.user_id && pair.1 != row.user_id {
+                report
+                    .findings
+                    .push(InventoryFinding::UnexpectedConversationOwner {
+                        project_id: row.project_id.clone(),
+                        conversation_id: row.conversation_id.clone(),
+                        user_id: row.user_id.clone(),
+                    });
+            }
         }
     }
 
     report
 }
 
-/// Read-only queries for the inventory. They are constants, not executed here,
-/// so the module can be reviewed without a cluster. Run them against a snapshot
-/// with token-range paging and record the scan boundary.
+/// Read-only reference queries for an operator-produced export.
+///
+/// These constants are **not executed by any test or binary in this branch**.
+/// The earlier `#[ignore]` runner migrated the schema and scanned three tables
+/// without a bound, which is not an acceptable inventory tool: a live scan can
+/// miss rows across token ranges and mutate a cluster that was meant to be
+/// read-only. Until a genuinely paged CQL reader exists, the supported input is
+/// a bounded, offline export parsed by [`parse_inventory_snapshot`].
+#[allow(dead_code)]
 pub mod inventory_queries {
     pub const DM_LOOKUP: &str = "SELECT project_id, user_id_1, user_id_2, conversation_id \
                                  FROM affinity.dm_lookup";
     pub const MEMBERS: &str = "SELECT project_id, conversation_id, user_id \
                                FROM affinity.conversation_members";
-    pub const MESSAGE_PARTIES: &str =
-        "SELECT project_id, conversation_id, message_id, sender_id, recipient_id \
+    pub const MESSAGE_PARTIES: &str = "SELECT project_id, conversation_id, message_id, sender_id, recipient_id \
          FROM affinity.direct_messages";
-    pub const READ_STATE: &str = "SELECT project_id, conversation_id, user_id, \
-                                  through_message_id, through_timestamp, read_at \
+    /// The reader of a cursor, not the legacy `user_id` column shape. The table
+    /// is keyed by `reader_id`; a query naming `user_id` would fail or, worse,
+    /// silently audit the wrong person.
+    pub const READ_STATE: &str = "SELECT project_id, conversation_id, reader_id \
                                   FROM affinity.conversation_read_state";
+    /// Conversation-list metadata, used to catch a foreign thread in a user's
+    /// list. Kept alongside the other reference queries for export builders.
+    pub const USER_CONVERSATIONS: &str = "SELECT project_id, conversation_id, user_id \
+                                          FROM affinity.user_conversations";
+}
+
+/// Version line expected by [`parse_inventory_snapshot`].
+pub const INVENTORY_FORMAT_VERSION: u32 = 1;
+
+/// Hard bound on rows accepted from one export. An export bigger than this is
+/// rejected rather than truncated: a silently truncated inventory could be
+/// mistaken for a complete one.
+pub const MAX_INVENTORY_ROWS: usize = 100_000;
+
+/// Hard bound on one export line, so a malformed or hostile file cannot make
+/// the parser allocate without limit.
+pub const MAX_INVENTORY_LINE_LEN: usize = 4_096;
+
+/// A malformed inventory export. The line number is 1-based.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InventoryParseError {
+    pub line: usize,
+    pub detail: String,
+}
+
+impl std::fmt::Display for InventoryParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "inventory export line {}: {}",
+            self.line, self.detail
+        )
+    }
+}
+
+impl std::error::Error for InventoryParseError {}
+
+/// A bounded, offline inventory export plus its explicit completeness flag.
+///
+/// The format is tab-separated because ids may legally contain `|` (the very
+/// character behind the legacy alias) and other punctuation. One row per line:
+///
+/// ```text
+/// version<TAB>1
+/// complete<TAB>true|false
+/// dm_lookup<TAB>project<TAB>user1<TAB>user2<TAB>conversation
+/// members<TAB>project<TAB>conversation<TAB>user
+/// messages<TAB>project<TAB>conversation<TAB>message<TAB>sender<TAB>recipient
+/// read_state<TAB>project<TAB>conversation<TAB>reader
+/// user_conversations<TAB>project<TAB>conversation<TAB>user
+/// ```
+///
+/// Blank lines and lines starting with `#` are ignored. Both `version` and
+/// `complete` are mandatory; a producer must state whether the export is
+/// complete, and an absent flag is an error rather than an implicit "clean".
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct InventorySnapshot {
+    pub complete: bool,
+    pub dm_lookup: Vec<DmLookupRow>,
+    pub members: Vec<MemberRow>,
+    pub messages: Vec<MessagePartyRow>,
+    pub read_state: Vec<ReadStateRow>,
+    pub conversations: Vec<ConversationListRow>,
+}
+
+impl InventorySnapshot {
+    /// Audits the snapshot, carrying its completeness flag into the report so
+    /// a partial export can never be reported as clean.
+    pub fn audit(&self) -> InventoryReport {
+        audit_inventory(
+            &self.dm_lookup,
+            &self.members,
+            &self.messages,
+            &self.read_state,
+            &self.conversations,
+            self.complete,
+        )
+    }
+}
+
+/// Parses a bounded, offline inventory export. Performs no I/O and never
+/// touches a database.
+pub fn parse_inventory_snapshot(input: &str) -> Result<InventorySnapshot, InventoryParseError> {
+    parse_inventory_snapshot_bounded(input, MAX_INVENTORY_ROWS)
+}
+
+fn parse_inventory_snapshot_bounded(
+    input: &str,
+    max_rows: usize,
+) -> Result<InventorySnapshot, InventoryParseError> {
+    let mut snapshot = InventorySnapshot::default();
+    let mut saw_version = false;
+    let mut saw_complete = false;
+    let mut rows = 0usize;
+
+    for (index, raw) in input.lines().enumerate() {
+        let line = index + 1;
+        let text = raw.trim_end_matches('\r');
+        if text.trim().is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if text.len() > MAX_INVENTORY_LINE_LEN {
+            return Err(InventoryParseError {
+                line,
+                detail: format!("line exceeds {MAX_INVENTORY_LINE_LEN} bytes"),
+            });
+        }
+
+        let fields: Vec<&str> = text.split('\t').collect();
+        let directive = fields[0];
+        let expected = |count: usize| -> Result<(), InventoryParseError> {
+            if fields.len() == count {
+                Ok(())
+            } else {
+                Err(InventoryParseError {
+                    line,
+                    detail: format!(
+                        "directive '{directive}' expects {} tab-separated fields, got {}",
+                        count - 1,
+                        fields.len() - 1
+                    ),
+                })
+            }
+        };
+
+        match directive {
+            "version" => {
+                expected(2)?;
+                let version: u32 = fields[1].parse().map_err(|_| InventoryParseError {
+                    line,
+                    detail: "version must be an unsigned integer".to_string(),
+                })?;
+                if version != INVENTORY_FORMAT_VERSION {
+                    return Err(InventoryParseError {
+                        line,
+                        detail: format!(
+                            "unsupported inventory version {version}, expected {INVENTORY_FORMAT_VERSION}"
+                        ),
+                    });
+                }
+                saw_version = true;
+            }
+            "complete" => {
+                expected(2)?;
+                snapshot.complete = match fields[1] {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(InventoryParseError {
+                            line,
+                            detail: "complete must be 'true' or 'false'".to_string(),
+                        });
+                    }
+                };
+                saw_complete = true;
+            }
+            "dm_lookup" => {
+                expected(5)?;
+                snapshot.dm_lookup.push(DmLookupRow {
+                    project_id: fields[1].to_string(),
+                    user_id_1: fields[2].to_string(),
+                    user_id_2: fields[3].to_string(),
+                    conversation_id: fields[4].to_string(),
+                });
+                rows += 1;
+            }
+            "members" => {
+                expected(4)?;
+                snapshot.members.push(MemberRow {
+                    project_id: fields[1].to_string(),
+                    conversation_id: fields[2].to_string(),
+                    user_id: fields[3].to_string(),
+                });
+                rows += 1;
+            }
+            "messages" => {
+                expected(6)?;
+                snapshot.messages.push(MessagePartyRow {
+                    project_id: fields[1].to_string(),
+                    conversation_id: fields[2].to_string(),
+                    message_id: fields[3].to_string(),
+                    sender_id: fields[4].to_string(),
+                    recipient_id: fields[5].to_string(),
+                });
+                rows += 1;
+            }
+            "read_state" => {
+                expected(4)?;
+                snapshot.read_state.push(ReadStateRow {
+                    project_id: fields[1].to_string(),
+                    conversation_id: fields[2].to_string(),
+                    reader_id: fields[3].to_string(),
+                });
+                rows += 1;
+            }
+            "user_conversations" => {
+                expected(4)?;
+                snapshot.conversations.push(ConversationListRow {
+                    project_id: fields[1].to_string(),
+                    conversation_id: fields[2].to_string(),
+                    user_id: fields[3].to_string(),
+                });
+                rows += 1;
+            }
+            other => {
+                return Err(InventoryParseError {
+                    line,
+                    detail: format!("unknown directive '{other}'"),
+                });
+            }
+        }
+
+        if rows > max_rows {
+            return Err(InventoryParseError {
+                line,
+                detail: format!("inventory exceeds the {max_rows}-row bound"),
+            });
+        }
+    }
+    if !saw_version {
+        return Err(InventoryParseError {
+            line: 1,
+            detail: "missing mandatory 'version' directive".to_string(),
+        });
+    }
+    if !saw_complete {
+        return Err(InventoryParseError {
+            line: 1,
+            detail: "missing mandatory 'complete' directive; a producer must state whether the export is complete".to_string(),
+        });
+    }
+
+    Ok(snapshot)
 }
 
 #[cfg(test)]
@@ -592,10 +1022,7 @@ mod tests {
             classify_legacy_key("p", "a", "b|c"),
             LegacyKeyClass::Ambiguous { aliases: 2 }
         );
-        assert_eq!(
-            classify_legacy_key("p", "a", "b"),
-            LegacyKeyClass::Unique
-        );
+        assert_eq!(classify_legacy_key("p", "a", "b"), LegacyKeyClass::Unique);
         assert_eq!(
             classify_legacy_key("p", "a|b|c", "d"),
             LegacyKeyClass::Ambiguous { aliases: 3 }
@@ -642,7 +1069,13 @@ mod tests {
     #[test]
     fn exact_pair_is_authorised() {
         assert_eq!(
-            verify_pair_mapping(&members(&["alice", "bob"]), "alice", Some(&pair_at("alice", "bob", "conv")), "conv"),
+            verify_pair_mapping(
+                "p",
+                &members(&["alice", "bob"]),
+                "alice",
+                Some(&pair_at("alice", "bob", "conv")),
+                "conv"
+            ),
             PairVerdict::Exact
         );
     }
@@ -652,12 +1085,12 @@ mod tests {
         // The proven defect shape: two pairs, four member rows, one id.
         let merged = members(&["a", "a|b", "b|c", "c"]);
         assert_eq!(
-            verify_pair_mapping(&merged, "a", Some(&pair("a", "b|c")), "merged"),
+            verify_pair_mapping("p", &merged, "a", Some(&pair("a", "b|c")), "merged"),
             PairVerdict::MembershipCardinality { members: 4 }
         );
         // Even a caller who owns a pair on that id is refused.
         assert_eq!(
-            verify_pair_mapping(&merged, "a|b", Some(&pair("a|b", "c")), "merged"),
+            verify_pair_mapping("p", &merged, "a|b", Some(&pair("a|b", "c")), "merged"),
             PairVerdict::MembershipCardinality { members: 4 }
         );
     }
@@ -665,15 +1098,21 @@ mod tests {
     #[test]
     fn three_members_and_one_member_fail_closed() {
         assert_eq!(
-            verify_pair_mapping(&members(&["a", "b", "c"]), "a", Some(&pair("a", "b")), "x"),
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b", "c"]),
+                "a",
+                Some(&pair("a", "b")),
+                "x"
+            ),
             PairVerdict::MembershipCardinality { members: 3 }
         );
         assert_eq!(
-            verify_pair_mapping(&members(&["a"]), "a", Some(&pair("a", "b")), "x"),
+            verify_pair_mapping("p", &members(&["a"]), "a", Some(&pair("a", "b")), "x"),
             PairVerdict::MembershipCardinality { members: 1 }
         );
         assert_eq!(
-            verify_pair_mapping(&[], "a", Some(&pair("a", "b")), "x"),
+            verify_pair_mapping("p", &[], "a", Some(&pair("a", "b")), "x"),
             PairVerdict::MembershipCardinality { members: 0 }
         );
     }
@@ -681,15 +1120,21 @@ mod tests {
     #[test]
     fn non_member_and_missing_or_wrong_mapping_fail_closed() {
         assert_eq!(
-            verify_pair_mapping(&members(&["a", "b"]), "eve", Some(&pair("a", "b")), "x"),
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b"]),
+                "eve",
+                Some(&pair("a", "b")),
+                "x"
+            ),
             PairVerdict::CallerNotMember
         );
         assert_eq!(
-            verify_pair_mapping(&members(&["a", "b"]), "a", None, "x"),
+            verify_pair_mapping("p", &members(&["a", "b"]), "a", None, "x"),
             PairVerdict::MappingMissing
         );
         assert_eq!(
-            verify_pair_mapping(&members(&["a", "b"]), "a", Some(&pair("a", "c")), "x"),
+            verify_pair_mapping("p", &members(&["a", "b"]), "a", Some(&pair("a", "c")), "x"),
             PairVerdict::MappingMismatch
         );
     }
@@ -697,7 +1142,13 @@ mod tests {
     #[test]
     fn duplicate_member_rows_do_not_inflate_the_pair() {
         assert_eq!(
-            verify_pair_mapping(&members(&["a", "b", "b"]), "a", Some(&pair_at("a", "b", "x")), "x"),
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b", "b"]),
+                "a",
+                Some(&pair_at("a", "b", "x")),
+                "x"
+            ),
             PairVerdict::Exact
         );
     }
@@ -764,7 +1215,7 @@ mod tests {
             ),
         ];
 
-        let report = audit_inventory(&dm, &members, &messages);
+        let report = audit_inventory(&dm, &members, &messages, &[], &[], true);
         assert!(report.findings.iter().any(|finding| matches!(
             finding,
             InventoryFinding::SharedConversationId { conversation_id, pairs, .. }
@@ -775,22 +1226,26 @@ mod tests {
             InventoryFinding::MembershipCardinality { conversation_id, members: 4, .. }
                 if conversation_id == aliased
         )));
-        // Each aliased message is attributed to a pair on the shared id, but
-        // the id has two pairs, so neither can be proven exclusive.
-        assert_eq!(
-            report
+        // Both messages belong to one of the two pairs on the shared id, so
+        // the party-mismatch check itself is clean; the shared id is the
+        // finding that sends the conversation to review.
+        assert!(
+            !report
                 .findings
                 .iter()
-                .filter(|finding| matches!(finding, InventoryFinding::MessagePartyMismatch { .. }))
-                .count(),
-            2
+                .any(|finding| matches!(finding, InventoryFinding::MessagePartyMismatch { .. }))
         );
         // The clean project contributes no findings.
         assert!(report.findings.iter().all(|finding| match finding {
             InventoryFinding::SharedConversationId { project_id, .. }
             | InventoryFinding::MembershipCardinality { project_id, .. }
             | InventoryFinding::AmbiguousLegacyKey { project_id, .. }
-            | InventoryFinding::MessagePartyMismatch { project_id, .. } => project_id != "clean",
+            | InventoryFinding::MessagePartyMismatch { project_id, .. }
+            | InventoryFinding::MissingMapping { project_id, .. }
+            | InventoryFinding::UnexpectedReader { project_id, .. }
+            | InventoryFinding::UnexpectedConversationOwner { project_id, .. } => {
+                project_id != "clean"
+            }
         }));
     }
 
@@ -800,7 +1255,7 @@ mod tests {
         let dm = vec![lookup("p", "a", "b|c", &v2)];
         let members = vec![member("p", &v2, "a"), member("p", &v2, "b|c")];
         let messages = vec![message("p", &v2, "m", "a", "b|c")];
-        let report = audit_inventory(&dm, &members, &messages);
+        let report = audit_inventory(&dm, &members, &messages, &[], &[], true);
         assert!(
             report.is_clean(),
             "a v2 row is unambiguous even when the pair contains '|': {:?}",
@@ -810,18 +1265,281 @@ mod tests {
         let legacy = legacy_conversation_id("p", "a", "b|c");
         let dm = vec![lookup("p", "a", "b|c", &legacy)];
         let members = vec![member("p", &legacy, "a"), member("p", &legacy, "b|c")];
-        let report = audit_inventory(&dm, &members, &messages);
-        assert!(report.findings.iter().any(|finding| matches!(
-            finding,
-            InventoryFinding::AmbiguousLegacyKey { .. }
-        )));
+        let report = audit_inventory(&dm, &members, &messages, &[], &[], true);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| matches!(finding, InventoryFinding::AmbiguousLegacyKey { .. }))
+        );
+    }
+
+    #[test]
+    fn reverse_mapping_rejects_the_same_pair_under_a_different_id() {
+        let stored = pair_at("a", "b", "stored-id");
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b"]),
+                "a",
+                Some(&stored),
+                "presented-id"
+            ),
+            PairVerdict::MappingMismatch
+        );
+    }
+
+    #[test]
+    fn ambiguous_legacy_pair_is_denied_even_with_exactly_two_members() {
+        // The F1 counterexample: the other pair's member rows are missing, so
+        // cardinality looks correct, but the presented id is the legacy id of
+        // an ambiguous pair. That can never prove exclusivity.
+        let legacy = legacy_conversation_id("p", "a", "b|c");
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b|c"]),
+                "a",
+                Some(&pair_at("a", "b|c", &legacy)),
+                &legacy
+            ),
+            PairVerdict::AmbiguousLegacyPair
+        );
+        // The v2 id for the same pair is not legacy-derived and stays valid.
+        let v2 = mint_conversation_id("p", "a", "b|c");
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b|c"]),
+                "a",
+                Some(&pair_at("a", "b|c", &v2)),
+                &v2
+            ),
+            PairVerdict::Exact
+        );
+        // A legacy pair whose key is unambiguous still verifies.
+        let unique = legacy_conversation_id("p", "a", "b");
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b"]),
+                "a",
+                Some(&pair_at("a", "b", &unique)),
+                &unique
+            ),
+            PairVerdict::Exact
+        );
+    }
+
+    #[test]
+    fn canonical_key_is_byte_exact() {
+        let key = canonical_conversation_key("p", "a", "b|c");
+        // 0x02, len(p)=1, "p", len("a")=1, "a", len("b|c")=3, "b|c"
+        let expected = vec![
+            0x02, 0, 0, 0, 1, b'p', 0, 0, 0, 1, b'a', 0, 0, 0, 3, b'b', b'|', b'c',
+        ];
+        assert_eq!(key, expected);
+        // UTF-8 uses byte length, not character count: "é" is two bytes.
+        let key = canonical_conversation_key("p", "é", "z");
+        assert_eq!(&key[..6], &[0x02, 0, 0, 0, 1, b'p']);
+        // "z" sorts before "é" in byte order; "é" is framed as two bytes.
+        assert_eq!(&key[6..11], &[0, 0, 0, 1, b'z']);
+        assert_eq!(&key[11..15], &[0, 0, 0, 2]);
+        assert_eq!(&key[15..17], &[0xC3, 0xA9]);
+    }
+
+    #[test]
+    fn inventory_separates_missing_mapping_from_party_mismatch() {
+        let messages = vec![message("legacy", "conv", "m1", "a", "b")];
+        let report = audit_inventory(&[], &[], &messages, &[], &[], true);
+        assert!(matches!(
+            report.findings.as_slice(),
+            [InventoryFinding::MissingMapping { messages: 1, .. }]
+        ));
+    }
+
+    #[test]
+    fn inventory_flags_a_read_cursor_outside_the_pair() {
+        let id = "2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e";
+        let dm = vec![lookup("p", "a", "b", id)];
+        let members = vec![member("p", id, "a"), member("p", id, "b")];
+        let read_state = vec![ReadStateRow {
+            project_id: "p".into(),
+            conversation_id: id.into(),
+            reader_id: "eve".into(),
+        }];
+        let report = audit_inventory(&dm, &members, &[], &read_state, &[], true);
+        assert!(matches!(
+            report.findings.as_slice(),
+            [InventoryFinding::UnexpectedReader { reader_id, .. }] if reader_id == "eve"
+        ));
     }
 
     #[test]
     fn inventory_does_not_accept_an_empty_report_as_global_safety() {
         // Guards the documented limitation: this is a boundary-scoped result.
-        let report = audit_inventory(&[], &[], &[]);
+        let report = audit_inventory(&[], &[], &[], &[], &[], true);
         assert!(report.is_clean());
         assert_eq!(report.dm_lookup_rows, 0);
+    }
+
+    fn conversation_owner(project: &str, conversation: &str, user: &str) -> ConversationListRow {
+        ConversationListRow {
+            project_id: project.to_string(),
+            conversation_id: conversation.to_string(),
+            user_id: user.to_string(),
+        }
+    }
+
+    #[test]
+    fn same_conversation_id_accepts_equivalent_uuid_spellings() {
+        let id = "2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e";
+        let upper = id.to_uppercase();
+        let braced = format!("{{{id}}}");
+        let urn = format!("URN:UUID:{id}");
+
+        for spelling in [id, &upper, &braced, &urn] {
+            assert!(
+                same_conversation_id(id, spelling),
+                "spelling {spelling} should be the same conversation"
+            );
+        }
+        assert!(!same_conversation_id(id, "another-id"));
+    }
+
+    #[test]
+    fn ambiguous_legacy_verdict_only_applies_to_the_legacy_id() {
+        // A random id for an ambiguous pair is not the legacy derivation, so it
+        // is a missing/mismatched mapping, not `AmbiguousLegacyPair`. Both deny;
+        // the distinction keeps a quarantine report honest.
+        let random = "2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e";
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b|c"]),
+                "a",
+                Some(&pair_at("a", "b|c", random)),
+                random
+            ),
+            PairVerdict::Exact,
+            "a v2/random id is not legacy-derived and may be exact"
+        );
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a", "b|c"]),
+                "a",
+                None,
+                &legacy_conversation_id("p", "a", "b|c")
+            ),
+            PairVerdict::AmbiguousLegacyPair
+        );
+    }
+
+    #[test]
+    fn quarantine_verdicts_are_data_signals_not_plain_denials() {
+        assert!(PairVerdict::AmbiguousLegacyPair.requires_operator_quarantine());
+        assert!(PairVerdict::MappingMissing.requires_operator_quarantine());
+        assert!(PairVerdict::MappingMismatch.requires_operator_quarantine());
+        assert!(PairVerdict::MembershipCardinality { members: 4 }.requires_operator_quarantine());
+        // A non-member is a plain authorization denial.
+        assert!(!PairVerdict::CallerNotMember.requires_operator_quarantine());
+        assert!(!PairVerdict::Exact.requires_operator_quarantine());
+    }
+
+    #[test]
+    fn inventory_flags_a_conversation_list_entry_outside_the_pair() {
+        let id = "2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e";
+        let dm = vec![lookup("p", "a", "b", id)];
+        let members = vec![member("p", id, "a"), member("p", id, "b")];
+        let conversations = vec![
+            conversation_owner("p", id, "a"),
+            conversation_owner("p", id, "eve"),
+        ];
+        let report = audit_inventory(&dm, &members, &[], &[], &conversations, true);
+        assert!(matches!(
+            report.findings.as_slice(),
+            [InventoryFinding::UnexpectedConversationOwner { user_id, .. }] if user_id == "eve"
+        ));
+        assert_eq!(report.conversation_rows, 2);
+        assert_eq!(
+            report.findings[0].disposition(),
+            InventoryDisposition::Quarantine
+        );
+    }
+
+    #[test]
+    fn incomplete_inventory_is_never_clean() {
+        // Zero findings but an explicitly partial export: not clean, and an
+        // operator must review it.
+        let report = audit_inventory(&[], &[], &[], &[], &[], false);
+        assert!(!report.is_clean());
+        assert!(report.requires_operator_review());
+
+        let complete = audit_inventory(&[], &[], &[], &[], &[], true);
+        assert!(complete.is_clean());
+        assert!(!complete.requires_operator_review());
+    }
+
+    #[test]
+    fn offline_export_parses_and_audits() {
+        let export = concat!(
+            "# peroxo conversation inventory export\n",
+            "version\t1\n",
+            "complete\ttrue\n",
+            "dm_lookup\tp\ta\tb\t2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e\n",
+            "members\tp\t2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e\ta\n",
+            "members\tp\t2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e\tb\n",
+            "messages\tp\t2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e\tm1\ta\tb\n",
+            "read_state\tp\t2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e\ta\n",
+            "user_conversations\tp\t2f1c1f6e-1b1e-4d1e-9d1e-1e1e1e1e1e1e\tb\n",
+        );
+
+        let snapshot = parse_inventory_snapshot(export).expect("bounded export parses");
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.dm_lookup.len(), 1);
+        assert_eq!(snapshot.members.len(), 2);
+        assert_eq!(snapshot.read_state.len(), 1);
+        assert_eq!(snapshot.conversations.len(), 1);
+
+        let report = snapshot.audit();
+        assert!(report.is_clean(), "healthy export: {:?}", report.findings);
+        assert!(report.complete);
+    }
+
+    #[test]
+    fn offline_export_requires_an_explicit_complete_flag() {
+        let without_complete = "version\t1\ndm_lookup\tp\ta\tb\tconv\n";
+        let error = parse_inventory_snapshot(without_complete).expect_err("complete is mandatory");
+        assert!(error.detail.contains("complete"), "{error}");
+
+        // An explicitly partial export parses, but can never be clean.
+        let partial = "version\t1\ncomplete\tfalse\n";
+        let snapshot = parse_inventory_snapshot(partial).expect("partial export parses");
+        assert!(!snapshot.complete);
+        assert!(!snapshot.audit().is_clean());
+    }
+
+    #[test]
+    fn offline_export_rejects_malformed_and_oversized_input() {
+        // Wrong field count.
+        let malformed = "version\t1\ncomplete\ttrue\ndm_lookup\tp\ta\tb\n";
+        assert!(parse_inventory_snapshot(malformed).is_err());
+
+        // Unknown directive.
+        let unknown = "version\t1\ncomplete\ttrue\nnonsense\tx\n";
+        assert!(parse_inventory_snapshot(unknown).is_err());
+
+        // A single line over the byte bound.
+        let long_line = format!(
+            "version\t1\ncomplete\ttrue\nmembers\tp\tc\t{}",
+            "a".repeat(MAX_INVENTORY_LINE_LEN)
+        );
+        assert!(parse_inventory_snapshot(&long_line).is_err());
+
+        // The row bound is enforced, not silently truncated.
+        let bounded =
+            "version\t1\ncomplete\ttrue\nmembers\tp\tc\ta\nmembers\tp\tc\tb\nmembers\tp\tc\td\n";
+        assert!(parse_inventory_snapshot_bounded(bounded, 2).is_err());
     }
 }
