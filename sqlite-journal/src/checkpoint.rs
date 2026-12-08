@@ -7,17 +7,26 @@
 //! SQLite reuses the file after a reset, so a large WAL can hold zero
 //! uncheckpointed frames.
 //!
-//! Stronger modes are controlled only:
+//! Physical WAL size is a capacity/high-water signal, not logical backlog:
+//! * crossing the physical soft threshold triggers a controlled RESTART only
+//!   after a complete PASSIVE (`busy=0`, `done>=log`), so writes reuse frames;
+//! * a starved RESTART may escalate once to TRUNCATE at the physical hard
+//!   threshold after the configured starvation interval;
+//! * a still-busy emergency sets an admission pressure latch.
+//!
+//! Stronger modes are otherwise controlled only:
 //! * FULL: starvation escape after sustained `done < log`;
 //! * RESTART: explicit request, only after a complete PASSIVE, rate limited;
 //! * TRUNCATE: explicit request or graceful shutdown, only after a complete
-//!   PASSIVE. Never issued on the load path.
+//!   PASSIVE. Never issued on the normal soft path.
 //!
 //! Policy authority: `docs/sqlite/CHECKPOINT_POLICY.md` for campaign
 //! `ACC-2026-12-08-001`.
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -87,6 +96,13 @@ pub struct CheckpointEvent {
     pub hard_triggered: bool,
     pub physical_soft_alarm: bool,
     pub physical_hard_alarm: bool,
+    pub reset_attempts: u32,
+    pub reset_ok: bool,
+    pub reset_busy: bool,
+    pub truncate_attempts: u32,
+    pub truncate_ok: bool,
+    pub truncate_busy: bool,
+    pub physical_pressure: bool,
     pub idle: bool,
     pub unknown: bool,
     pub free_known: bool,
@@ -122,6 +138,13 @@ pub struct CheckpointStats {
     pub escalations: u64,
     pub physical_soft_alarms: u64,
     pub physical_hard_alarms: u64,
+    pub reset_attempts: u64,
+    pub reset_ok: u64,
+    pub reset_busy: u64,
+    pub truncate_attempts: u64,
+    pub truncate_ok: u64,
+    pub truncate_busy: u64,
+    pub physical_pressure_passes: u64,
     pub error_passes: u64,
     pub unknown_passes: u64,
     pub free_unknown_passes: u64,
@@ -156,6 +179,8 @@ pub struct CheckpointWorker {
     stop: Arc<AtomicBool>,
     restart_requested: Arc<AtomicBool>,
     truncate_requested: Arc<AtomicBool>,
+    physical_pressure: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -166,10 +191,14 @@ impl CheckpointWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let restart_requested = Arc::new(AtomicBool::new(false));
         let truncate_requested = Arc::new(AtomicBool::new(false));
+        let physical_pressure = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Shared::default()));
         let worker_stop = stop.clone();
         let worker_restart = restart_requested.clone();
         let worker_truncate = truncate_requested.clone();
+        let worker_pressure = physical_pressure.clone();
+        let worker_alive = alive.clone();
         let worker_shared = shared.clone();
         let policy = config.checkpoint.clone();
         let worker_config = config.clone();
@@ -218,6 +247,7 @@ impl CheckpointWorker {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.runtime = Some(runtime);
                 }
+                worker_alive.store(true, Ordering::SeqCst);
                 let _ = ready_tx.send(Ok(()));
                 run_loop(
                     &connection,
@@ -227,8 +257,10 @@ impl CheckpointWorker {
                     &worker_stop,
                     &worker_restart,
                     &worker_truncate,
+                    &worker_pressure,
                     &worker_shared,
                 );
+                worker_alive.store(false, Ordering::SeqCst);
             })
             .map_err(|error| error.to_string())?;
 
@@ -237,6 +269,8 @@ impl CheckpointWorker {
                 stop,
                 restart_requested,
                 truncate_requested,
+                physical_pressure,
+                alive,
                 shared,
                 handle: Some(handle),
             }),
@@ -284,6 +318,14 @@ impl CheckpointWorker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stats
             .clone()
+    }
+
+    pub fn physical_pressure(&self) -> bool {
+        self.physical_pressure.load(Ordering::SeqCst)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     pub fn runtime(&self) -> Option<RuntimeInfo> {
@@ -344,10 +386,13 @@ fn run_loop(
     stop: &AtomicBool,
     restart_requested: &AtomicBool,
     truncate_requested: &AtomicBool,
+    physical_pressure: &AtomicBool,
     shared: &Arc<Mutex<Shared>>,
 ) {
     let wal_path = sidecar_path(db_path, "-wal");
     let mut hard_since: Option<Instant> = None;
+    let mut reset_starved_since: Option<Instant> = None;
+    let mut last_reset_generation: Option<(u32, u32)> = None;
     let mut last_full = Instant::now() - policy.full_min_interval;
     let mut last_restart = Instant::now() - policy.restart_min_interval;
 
@@ -360,16 +405,24 @@ fn run_loop(
             &wal_path,
             shared,
             &mut hard_since,
+            &mut reset_starved_since,
+            &mut last_reset_generation,
             &mut last_full,
             &mut last_restart,
             restart_requested,
             truncate_requested,
+            physical_pressure,
             stop,
         ) {
             Some(event) => event,
             None => continue,
         };
-        let sleep_for = if event.backlog_frames > 0 || event.stalled || event.unknown {
+        let sleep_for = if event.backlog_frames > 0
+            || event.stalled
+            || event.unknown
+            || event.reset_busy
+            || event.physical_pressure
+        {
             policy.backlog_interval
         } else {
             policy.idle_interval
@@ -398,6 +451,13 @@ fn run_loop(
         hard_triggered: false,
         physical_soft_alarm: false,
         physical_hard_alarm: false,
+        reset_attempts: 0,
+        reset_ok: false,
+        reset_busy: false,
+        truncate_attempts: 0,
+        truncate_ok: false,
+        truncate_busy: false,
+        physical_pressure: false,
         idle: true,
         unknown: false,
         free_known: true,
@@ -450,10 +510,13 @@ fn run_once(
     wal_path: &Path,
     shared: &Arc<Mutex<Shared>>,
     hard_since: &mut Option<Instant>,
+    reset_starved_since: &mut Option<Instant>,
+    last_reset_generation: &mut Option<(u32, u32)>,
     last_full: &mut Instant,
     last_restart: &mut Instant,
     restart_requested: &AtomicBool,
     truncate_requested: &AtomicBool,
+    physical_pressure: &AtomicBool,
     stop: &AtomicBool,
 ) -> Option<CheckpointEvent> {
     let started = Instant::now();
@@ -492,6 +555,13 @@ fn run_once(
         hard_triggered: false,
         physical_soft_alarm: pre_wal >= policy.physical_soft_bytes,
         physical_hard_alarm: pre_wal >= policy.physical_hard_bytes,
+        reset_attempts: 0,
+        reset_ok: false,
+        reset_busy: false,
+        truncate_attempts: 0,
+        truncate_ok: false,
+        truncate_busy: false,
+        physical_pressure: false,
         idle: pre_wal == 0,
         unknown: false,
         free_known: pre_free_known,
@@ -536,6 +606,68 @@ fn run_once(
                 run_checkpoint(connection, CheckpointMode::Passive),
             );
             backlog_now = backlog_bytes(&event, page_size);
+        }
+
+        let passive_complete =
+            event.log_frames >= 0 && event.checkpointed_frames >= event.log_frames;
+        let logical_wal_bytes = event.log_frames.max(0) as u64 * page_size;
+        let current_generation = wal_generation(wal_path);
+        let already_reset_this_cycle =
+            current_generation.is_some() && current_generation == *last_reset_generation;
+        if passive_complete
+            && event.log_frames > 0
+            && logical_wal_bytes >= policy.physical_soft_bytes
+            && !already_reset_this_cycle
+        {
+            event.reset_attempts = event.reset_attempts.saturating_add(1);
+            event.attempts = event.attempts.saturating_add(1);
+            match run_checkpoint(connection, CheckpointMode::Restart) {
+                Ok((0, _, _)) => {
+                    event.reset_ok = true;
+                    *reset_starved_since = None;
+                    *last_reset_generation = current_generation;
+                    physical_pressure.store(false, Ordering::SeqCst);
+                    event.mode = stronger(event.mode, CheckpointMode::Restart);
+                }
+                Ok(_) => {
+                    event.reset_busy = true;
+                    reset_starved_since.get_or_insert_with(Instant::now);
+                    event.mode = stronger(event.mode, CheckpointMode::Restart);
+                }
+                Err(error) => {
+                    event.reset_busy = true;
+                    reset_starved_since.get_or_insert_with(Instant::now);
+                    event.error = Some(format!("wal_checkpoint(RESTART): {error}"));
+                    event.mode = stronger(event.mode, CheckpointMode::Restart);
+                }
+            }
+        }
+
+        if logical_wal_bytes >= policy.physical_hard_bytes
+            && reset_starved_since
+                .map(|started| started.elapsed() >= policy.full_escalation_starvation)
+                .unwrap_or(false)
+        {
+            event.truncate_attempts = event.truncate_attempts.saturating_add(1);
+            event.attempts = event.attempts.saturating_add(1);
+            event.mode = stronger(event.mode, CheckpointMode::Truncate);
+            match run_checkpoint(connection, CheckpointMode::Truncate) {
+                Ok((0, _, _)) => {
+                    event.truncate_ok = true;
+                    *reset_starved_since = None;
+                    *last_reset_generation = current_generation;
+                    physical_pressure.store(false, Ordering::SeqCst);
+                }
+                Ok(_) => {
+                    event.truncate_busy = true;
+                    physical_pressure.store(true, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    event.truncate_busy = true;
+                    physical_pressure.store(true, Ordering::SeqCst);
+                    event.error = Some(format!("wal_checkpoint(TRUNCATE): {error}"));
+                }
+            }
         }
 
         let hard = backlog_now >= policy.hard_backlog_bytes;
@@ -604,6 +736,18 @@ fn run_once(
             0
         }
     };
+    let logical_after_pass = event.log_frames.max(0) as u64 * page_size;
+    if event.reset_ok
+        || event.truncate_ok
+        || (event.log_frames >= 0 && logical_after_pass < policy.physical_hard_bytes)
+    {
+        *reset_starved_since = None;
+        physical_pressure.store(false, Ordering::SeqCst);
+    }
+    event.physical_pressure = physical_pressure.load(Ordering::SeqCst);
+    if event.reset_ok || event.truncate_ok {
+        *hard_since = None;
+    }
     Some(event)
 }
 
@@ -635,6 +779,20 @@ fn stronger(current: CheckpointMode, next: CheckpointMode) -> CheckpointMode {
     } else {
         current
     }
+}
+
+/// WAL header generation (salt-1, salt-2). A successful RESTART is not
+/// reflected in the header until the next writer starts a fresh cycle; while
+/// the generation is unchanged, the same cycle must not be reset again just
+/// because the file high-water and total frame count remain high.
+fn wal_generation(path: &Path) -> Option<(u32, u32)> {
+    let mut header = [0u8; 24];
+    let mut file = File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    Some((
+        u32::from_be_bytes([header[16], header[17], header[18], header[19]]),
+        u32::from_be_bytes([header[20], header[21], header[22], header[23]]),
+    ))
 }
 
 fn run_checkpoint(
@@ -694,6 +852,27 @@ fn record_event(shared: &Arc<Mutex<Shared>>, event: CheckpointEvent, capacity: u
     }
     if event.unknown {
         stats.unknown_passes += 1;
+    }
+    stats.reset_attempts = stats
+        .reset_attempts
+        .saturating_add(event.reset_attempts as u64);
+    if event.reset_ok {
+        stats.reset_ok += 1;
+    }
+    if event.reset_busy {
+        stats.reset_busy += 1;
+    }
+    stats.truncate_attempts = stats
+        .truncate_attempts
+        .saturating_add(event.truncate_attempts as u64);
+    if event.truncate_ok {
+        stats.truncate_ok += 1;
+    }
+    if event.truncate_busy {
+        stats.truncate_busy += 1;
+    }
+    if event.physical_pressure {
+        stats.physical_pressure_passes += 1;
     }
     if !event.free_known {
         stats.free_unknown_passes += 1;

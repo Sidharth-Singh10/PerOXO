@@ -205,6 +205,7 @@ pub struct JournalStats {
     pub storage_pressure: u64,
     pub storage_cap: u64,
     pub backlog_pressure: u64,
+    pub wal_pressure: u64,
     pub physical_soft_alarms: u64,
     pub physical_hard_alarms: u64,
     pub stat_failures: u64,
@@ -295,6 +296,10 @@ pub enum JournalError {
         backlog_bytes: u64,
         hard_bytes: u64,
         resume_bytes: u64,
+    },
+    WalPressure {
+        wal_bytes: u64,
+        hard_bytes: u64,
     },
     BacklogUnknown {
         error: String,
@@ -387,6 +392,7 @@ impl JournalError {
                 | JournalError::BacklogPressure { .. }
                 | JournalError::StorageStat { .. }
                 | JournalError::BacklogUnknown { .. }
+                | JournalError::WalPressure { .. }
                 | JournalError::DiskFull(_)
                 | JournalError::StorageIo(_)
         )
@@ -1933,7 +1939,21 @@ impl Journal {
             self.stats.physical_soft_alarms += 1;
         }
 
-        let backlog_bytes = self.logical_backlog_bytes()?;
+        let (backlog_bytes, logical_wal_bytes) = self.logical_wal_state()?;
+        if logical_wal_bytes >= self.config.checkpoint.physical_hard_bytes {
+            let resetter_available = match self.checkpoint.as_ref() {
+                Some(worker) => worker.is_alive() && !worker.physical_pressure(),
+                None => false,
+            };
+            if !resetter_available {
+                self.pressure_latched = true;
+                self.stats.wal_pressure += 1;
+                return Err(JournalError::WalPressure {
+                    wal_bytes: logical_wal_bytes,
+                    hard_bytes: self.config.checkpoint.physical_hard_bytes,
+                });
+            }
+        }
         if self.backlog_paused {
             if backlog_bytes <= self.config.checkpoint.resume_backlog_bytes {
                 self.backlog_paused = false;
@@ -1988,7 +2008,7 @@ impl Journal {
     /// Logical WAL backlog from the `NOOP` checkpoint pragma: `log - done`.
     /// A `wal_checkpoint` call reports cumulative backfill, not a per-call
     /// increment, so the core never sums checkpointed frames.
-    fn logical_backlog_bytes(&mut self) -> Result<u64, JournalError> {
+    fn logical_wal_state(&mut self) -> Result<(u64, u64), JournalError> {
         let result: rusqlite::Result<(i64, i64)> =
             self.connection
                 .query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
@@ -2007,7 +2027,7 @@ impl Journal {
                             }
                         })?;
                     if wal_bytes == 0 {
-                        return Ok(0);
+                        return Ok((0, 0));
                     }
                     self.pressure_latched = true;
                     self.stats.stat_failures += 1;
@@ -2017,7 +2037,8 @@ impl Journal {
                         ),
                     });
                 }
-                Ok((log - done).max(0) as u64 * self.config.checkpoint.page_size_bytes)
+                let page = self.config.checkpoint.page_size_bytes;
+                Ok(((log - done).max(0) as u64 * page, log.max(0) as u64 * page))
             }
             Err(error) => {
                 self.pressure_latched = true;

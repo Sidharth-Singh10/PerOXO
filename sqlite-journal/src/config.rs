@@ -54,10 +54,12 @@ pub struct CheckpointPolicy {
     pub hard_backlog_bytes: u64,
     /// Admissions resume only after backlog falls to or below this value.
     pub resume_backlog_bytes: u64,
-    /// Physical WAL size that raises a capacity alarm. Never a backlog trigger.
+    /// Physical WAL high-water that triggers a controlled RESTART after a
+    /// complete PASSIVE. This is a reset/capacity signal, not logical backlog.
     pub physical_soft_bytes: u64,
-    /// Physical WAL size that raises a stronger capacity alarm. Never pauses
-    /// admission by itself.
+    /// Physical WAL high-water for a starved-reset TRUNCATE emergency and,
+    /// once the reset cannot complete within the starvation interval, an
+    /// admission pressure latch.
     pub physical_hard_bytes: u64,
     /// Post-reset truncation hint for SQLite; not an active WAL cap.
     pub journal_size_limit_bytes: u64,

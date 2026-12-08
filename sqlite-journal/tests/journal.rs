@@ -1686,11 +1686,11 @@ fn checkpoint_policy_is_passive_first_bounded_and_reports_backlog() {
     config.checkpoint = CheckpointPolicy {
         backlog_interval: Duration::from_millis(10),
         idle_interval: Duration::from_millis(20),
-        soft_backlog_bytes: 64 * 1024,
-        hard_backlog_bytes: 4 * 1024 * 1024,
-        resume_backlog_bytes: 2 * 1024 * 1024,
+        soft_backlog_bytes: 8 * 1024 * 1024,
+        hard_backlog_bytes: 64 * 1024 * 1024,
+        resume_backlog_bytes: 32 * 1024 * 1024,
         physical_soft_bytes: 1024 * 1024,
-        physical_hard_bytes: 8 * 1024 * 1024,
+        physical_hard_bytes: 256 * 1024 * 1024,
         journal_size_limit_bytes: 1024 * 1024,
         full_escalation_starvation: Duration::from_millis(50),
         full_min_interval: Duration::from_millis(100),
@@ -1716,9 +1716,9 @@ fn checkpoint_policy_is_passive_first_bounded_and_reports_backlog() {
     let stats = journal.checkpoint_stats();
     assert!(stats.work_passes > 0);
     assert!(stats.passive > 0);
-    assert_eq!(
-        stats.restart, 0,
-        "RESTART must not be a soft-threshold action"
+    assert!(
+        stats.reset_ok > 0,
+        "physical soft threshold should trigger a controlled WAL reset: {stats:?}"
     );
     assert_eq!(stats.truncate, 0, "TRUNCATE must not run on the load path");
     assert!(journal.checkpoint_events().len() <= 64);
@@ -1772,6 +1772,250 @@ fn passive_checkpoint_reports_starvation_as_done_less_than_log() {
     std::thread::sleep(Duration::from_millis(300));
     let stats = journal.checkpoint_stats();
     assert!(stats.last_backlog_bytes <= stats.max_backlog_bytes);
+    journal.close().unwrap();
+}
+
+#[test]
+fn physical_wal_reset_stabilizes_size_under_load() {
+    let dir = directory("wal-reset");
+    let mut config = config(&dir);
+    config.start_checkpoint = true;
+    config.max_storage_bytes = 16 * 1024 * 1024 * 1024;
+    config.max_unsettled_charge_bytes = 1024 * 1024 * 1024;
+    config.max_retained_envelope_bytes = 256 * 1024 * 1024;
+    config.storage_check_interval = 256;
+    config.checkpoint = CheckpointPolicy {
+        backlog_interval: Duration::from_millis(20),
+        idle_interval: Duration::from_millis(20),
+        soft_backlog_bytes: 64 * 1024 * 1024,
+        hard_backlog_bytes: 64 * 1024 * 1024,
+        resume_backlog_bytes: 32 * 1024 * 1024,
+        physical_soft_bytes: 2 * 1024 * 1024,
+        physical_hard_bytes: 32 * 1024 * 1024,
+        journal_size_limit_bytes: 32 * 1024 * 1024,
+        full_escalation_starvation: Duration::from_millis(100),
+        full_min_interval: Duration::from_millis(100),
+        restart_min_interval: Duration::from_millis(50),
+        event_capacity: 4_096,
+        page_size_bytes: 4096,
+    };
+    let mut journal = Journal::initialize(config).unwrap();
+    let mut accepted = Vec::new();
+    for index in 0..12_000u64 {
+        match journal.admit(bulk_request(index)) {
+            Ok(AdmitOutcome::Accepted(admission)) => accepted.push(admission),
+            Ok(AdmitOutcome::Duplicate(_)) => {}
+            Err(error) => panic!("unexpected rejection under reset test: {error:?}"),
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let stats = journal.checkpoint_stats();
+    let wal_bytes = std::fs::metadata(dir.join("journal.db-wal"))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    assert!(
+        stats.reset_ok > 0,
+        "expected controlled RESTART resets: {stats:?}"
+    );
+    // TRUNCATE is permitted only through the hard/starved emergency path.
+    if stats.truncate > 0 {
+        assert!(
+            stats.reset_busy > 0 && stats.truncate_attempts > 0,
+            "TRUNCATE without a starved reset: {stats:?}"
+        );
+    }
+    assert_eq!(journal.stats().storage_cap, 0);
+    assert_eq!(journal.stats().backlog_pressure, 0);
+    assert_eq!(journal.stats().wal_pressure, 0);
+    assert!(
+        stats.max_wal_bytes <= 32 * 1024 * 1024 + 8 * 1024 * 1024,
+        "WAL grew past the hard margin: {} ({stats:?})",
+        stats.max_wal_bytes
+    );
+    assert!(
+        wal_bytes <= 32 * 1024 * 1024 + 8 * 1024 * 1024,
+        "physical WAL grew past the hard margin: {wal_bytes}"
+    );
+    for admission in accepted.iter().take(16) {
+        assert!(
+            journal
+                .lookup_admission(admission.admission_seq)
+                .unwrap()
+                .is_some()
+        );
+    }
+    for admission in accepted.iter().rev().take(16) {
+        assert!(
+            journal
+                .lookup_admission(admission.admission_seq)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // The file high-water can remain above soft after RESTART. With no new
+    // logical frames, subsequent PASSIVE completes must not re-trigger reset.
+    std::thread::sleep(Duration::from_millis(300));
+    let idle_before = journal.checkpoint_stats();
+    let idle_wal = std::fs::metadata(dir.join("journal.db-wal"))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    std::thread::sleep(Duration::from_millis(300));
+    let idle_after = journal.checkpoint_stats();
+    assert_eq!(
+        idle_after.reset_attempts, idle_before.reset_attempts,
+        "physical high-water alone retriggered RESTART (file={idle_wal}, soft=2MiB): {idle_after:?}"
+    );
+
+    // New logical frames reaching soft cause one further bounded reset cycle.
+    let before_new = journal.checkpoint_stats();
+    for index in 12_000..16_000u64 {
+        journal.admit(bulk_request(index)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let after_new = journal.checkpoint_stats();
+    assert!(
+        after_new.reset_ok > before_new.reset_ok,
+        "new logical frames did not trigger a reset: {after_new:?}"
+    );
+    let attempts = after_new
+        .reset_attempts
+        .saturating_sub(before_new.reset_attempts);
+    let passes = after_new.passes.saturating_sub(before_new.passes);
+    let frames = after_new
+        .frames_checkpointed
+        .saturating_sub(before_new.frames_checkpointed);
+    let soft_frames = (2 * 1024 * 1024) / 4096;
+    let expected_cycles = frames / soft_frames + 2;
+    assert!(
+        attempts >= 1 && attempts <= expected_cycles,
+        "reset attempts exceeded one-per-logical-soft-cycle (attempts={attempts}, frames={frames}, expected<={expected_cycles}, passes={passes})"
+    );
+    assert!(
+        attempts < passes,
+        "reset ran on every pass (attempts={attempts}, passes={passes})"
+    );
+    journal.close().unwrap();
+}
+
+#[test]
+fn reader_held_restart_is_busy_then_recovers_without_loss() {
+    let dir = directory("wal-reset-reader");
+    let mut config = config(&dir);
+    config.start_checkpoint = false;
+    config.max_storage_bytes = 16 * 1024 * 1024 * 1024;
+    config.max_unsettled_charge_bytes = 1024 * 1024 * 1024;
+    config.max_retained_envelope_bytes = 256 * 1024 * 1024;
+    config.storage_check_interval = 256;
+    config.checkpoint = CheckpointPolicy {
+        backlog_interval: Duration::from_millis(20),
+        idle_interval: Duration::from_millis(20),
+        soft_backlog_bytes: 128 * 1024 * 1024,
+        hard_backlog_bytes: 256 * 1024 * 1024,
+        resume_backlog_bytes: 128 * 1024 * 1024,
+        physical_soft_bytes: 1024 * 1024,
+        physical_hard_bytes: 256 * 1024 * 1024,
+        journal_size_limit_bytes: 64 * 1024 * 1024,
+        full_escalation_starvation: Duration::from_millis(100),
+        full_min_interval: Duration::from_millis(100),
+        restart_min_interval: Duration::from_millis(50),
+        event_capacity: 4_096,
+        page_size_bytes: 4096,
+    };
+    let mut journal = Journal::initialize(config.clone()).unwrap();
+    let mut first = None;
+    for index in 0..4_000u64 {
+        let admission = admitted(journal.admit(bulk_request(index)).unwrap());
+        first.get_or_insert(admission);
+    }
+    let reader =
+        Connection::open_with_flags(journal.path(), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM pending;")
+        .unwrap();
+
+    let worker = CheckpointWorker::start(&config).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let stats = worker.stats();
+    assert!(
+        stats.reset_attempts > 0,
+        "reset was not attempted: {stats:?}"
+    );
+    assert!(stats.reset_busy > 0, "reader must block RESTART: {stats:?}");
+    assert_eq!(stats.truncate, 0, "hard physical path was not reached");
+
+    reader.execute_batch("COMMIT;").unwrap();
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(400));
+    let stats = worker.stats();
+    assert!(
+        stats.reset_ok > 0,
+        "reset did not recover after reader: {stats:?}"
+    );
+    assert!(
+        stats.max_wal_bytes <= 256 * 1024 * 1024 + 8 * 1024 * 1024,
+        "WAL exceeded hard margin: {stats:?}"
+    );
+    let first = first.unwrap();
+    assert!(
+        journal
+            .lookup_admission(first.admission_seq)
+            .unwrap()
+            .is_some()
+    );
+    worker.stop();
+    journal.close().unwrap();
+}
+
+#[test]
+fn admissions_fail_closed_when_no_resetter_can_bound_the_wal() {
+    let dir = directory("wal-pressure");
+    let mut config = config(&dir);
+    config.start_checkpoint = false;
+    config.max_storage_bytes = 16 * 1024 * 1024 * 1024;
+    config.max_unsettled_charge_bytes = 1024 * 1024 * 1024;
+    config.max_retained_envelope_bytes = 256 * 1024 * 1024;
+    config.storage_check_interval = 256;
+    config.checkpoint = CheckpointPolicy {
+        backlog_interval: Duration::from_millis(20),
+        idle_interval: Duration::from_millis(20),
+        soft_backlog_bytes: 64 * 1024 * 1024,
+        hard_backlog_bytes: 64 * 1024 * 1024,
+        resume_backlog_bytes: 32 * 1024 * 1024,
+        physical_soft_bytes: 1024 * 1024,
+        physical_hard_bytes: 2 * 1024 * 1024,
+        journal_size_limit_bytes: 16 * 1024 * 1024,
+        full_escalation_starvation: Duration::from_millis(100),
+        full_min_interval: Duration::from_millis(100),
+        restart_min_interval: Duration::from_millis(50),
+        event_capacity: 1_024,
+        page_size_bytes: 4096,
+    };
+    let mut journal = Journal::initialize(config).unwrap();
+    let mut first = None;
+    let mut blocked = false;
+    for index in 0..40_000u64 {
+        match journal.admit(bulk_request(index)) {
+            Ok(AdmitOutcome::Accepted(admission)) => {
+                first.get_or_insert(admission);
+            }
+            Ok(AdmitOutcome::Duplicate(_)) => {}
+            Err(JournalError::WalPressure { .. }) => {
+                blocked = true;
+                break;
+            }
+            Err(error) => panic!("unexpected rejection: {error:?}"),
+        }
+    }
+    assert!(blocked, "admission never failed closed at physical hard");
+    assert!(journal.stats().wal_pressure > 0);
+    let first = first.expect("some work was accepted");
+    assert!(
+        journal
+            .lookup_admission(first.admission_seq)
+            .unwrap()
+            .is_some()
+    );
     journal.close().unwrap();
 }
 
