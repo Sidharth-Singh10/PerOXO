@@ -52,6 +52,27 @@ pending core verification; if it cannot be established, M-16 fails. Added struct
 validation for R1/R2. No acceptance has run; provisional latency budgets are unchanged. R1, R2 and
 R3 are active pre-acceptance blockers, not an all-clear.
 
+**Revision 7 (2026-12-08, pre-rerun proven-defect reset correction).** An aborted 1000/s baseline
+reached WAL **8,235,974,792 B / 1,999,023 frames in ~8 min** against an 8 GiB cap and produced
+**1.09M STORAGE_CAP rejects**: PASSIVE completed but the WAL never reset under continuous writes.
+The core now implements a controlled physical-soft RESTART after a complete PASSIVE, a bounded
+physical-hard plus reset-starvation TRUNCATE, and a typed retryable WalPressure latch when reset is
+impossible. Physical soft/hard are therefore reset/emergency triggers, not alarm-only. Existing
+numeric values (logical 8/64/32 MiB, physical 64/256 MiB, latency budgets, 640 MiB reserve
+candidate) are unchanged. This is a proven-defect correction before any rerun, not post-result
+threshold tuning. The aborted baseline is **not acceptance**; the active core is patched but
+post-patch validation is pending. Reset may briefly stall writer/readers and is measured in the
+checkpoint p99 cohort, not assumed free.
+
+**Revision 8 (2026-12-08, pre-rerun reset semantics correction; no numeric change).** Revision 7's
+file-size trigger caused **2,673 RESTARTs in 120 s, 60 s p50 and 514 s drain**. The core now triggers
+RESTART only after a complete PASSIVE when `log_frames * page_size >= physical_soft`, **one per WAL
+cycle** using WAL-header salt generation suppression. Physical file high-water is **diagnostic only**
+and never triggers. Hard/TRUNCATE and admission `WalPressure` use logical WAL bytes >=
+`physical_hard` plus starvation/reset inability. Physical soft/hard are therefore **logical WAL-byte
+thresholds**, not file-size triggers. A retained file high-water below logical hard must not reject
+admission. No numeric threshold changed; baseline aborted; post-patch validation pending.
+
 This policy replaces the draft defaults (250 ms PASSIVE, physical soft 16 MiB, physical hard
 128 MiB, RESTART at soft). Those defaults were wrong for three reasons: they used **physical WAL
 file size** as a backlog signal even though SQLite reuses the file; they issued **RESTART on every
@@ -120,8 +141,9 @@ Every checkpoint decision, metric, and dashboard field is one of these, with its
 
 | ID | Quantity | Definition | Correct use |
 |---|---|---|---|
-| Q1 | **Physical WAL bytes** | `stat` size of `db-wal` | Capacity / high-water. **Not backlog.** SQLite reuses the file after reset; a 128 MiB file can hold zero uncheckpointed frames. |
+| Q1 | **Physical WAL bytes** | `stat` size of `db-wal` | Diagnostic high-water only. **Not backlog and not a trigger.** SQLite reuses the file after reset; a 128 MiB file can hold zero uncheckpointed frames. |
 | Q2 | **Log frames** | second column of `PRAGMA wal_checkpoint(...)` | Frames currently in the WAL log. |
+| Q2b | **Logical WAL bytes** | `log_frames * page_size` | The soft/hard reset/truncate threshold. This is **not** the file size. |
 | Q3 | **Uncheckpointed / backlog** | `log_frames - checkpointed_frames` from a `PASSIVE` call | The real checkpoint backlog. Convert to bytes as `backlog_frames * page_size`. |
 | Q4 | **Reusable space** | `physical_bytes - (log_frames * page_size)` (approximately) | Headroom before the file must grow; it does **not** mean the space is free on disk. |
 | Q5 | **Main DB bytes** | `stat` size of the database file | Monotonic identity/DB growth; never reclaimed by checkpointing. |
@@ -139,8 +161,9 @@ not a bound.
 
 ## 4. Checkpoint policy (normal path)
 
-The normal path is **PASSIVE only**, on a bounded cadence, driven by **logical backlog (Q3)**, not
-by the physical file. Stronger modes are rare, bounded, and observable.
+The normal continuous-write path is **PASSIVE plus controlled physical reset**. PASSIVE is driven by
+logical backlog (Q3); physical WAL size (Q1) drives reset/truncate, not backlog. Stronger modes are
+bounded, observable, and only used when a reset is necessary.
 
 ### 4.1 Proposed defaults (frozen per campaign)
 
@@ -154,41 +177,50 @@ edited after observed numbers. Page size is 4096 bytes.
 | Soft backlog | 8 MiB (2048 frames) | Triggers an immediate PASSIVE between cadence ticks. |
 | Hard backlog | 64 MiB (16 384 frames) | Admission pause begins; not a discard. |
 | Resume backlog | 32 MiB | Hysteresis before admissions resume. |
-| Physical WAL soft | 64 MiB | Capacity alarm only; does **not** trigger RESTART. |
-| Physical WAL hard | 256 MiB | Capacity alarm; admission pause only if free space, reserve, or total cap is at risk. Reclamation attempted only when safe. |
-| `journal_size_limit` | 64 MiB | Requested truncation at commit/reset; not a cap. |
+| Logical WAL soft (`physical_soft`) | 64 MiB | `log_frames * page_size`; after a **complete** PASSIVE triggers one RESTART per WAL cycle. File high-water is diagnostic only. |
+| Logical WAL hard (`physical_hard`) | 256 MiB | `log_frames * page_size` + reset starvation; one bounded TRUNCATE. File high-water never triggers. |
+| `journal_size_limit` | 64 MiB | Requested truncation at commit/reset; still **not** an active cap. |
 | Checkpoint busy timeout | 100 ms | Short, bounded. PASSIVE ignores it; FULL/RESTART/TRUNCATE use it. |
 | Writer busy timeout | 50 ms | Two attempts maximum, then typed backpressure. |
-| FULL escalation | ≤ 1 per 10 s | Only under sustained starvation, bounded busy wait. |
-| RESTART | ≤ 1 per 5 s | Only after a complete checkpoint and only when safe (see P4). |
+| FULL escalation | ≤ 1 per 10 s | Only under sustained logical starvation, bounded busy wait. |
+| RESTART | 1 per WAL cycle, after complete PASSIVE | Logical-soft reset; salt generation suppresses repeats; busy retried next cadence. |
 | Cadence/event retention | ring of 20 000 events | Prevents unbounded harness memory. |
 
 ### 4.2 Rules
 
-- **P1 — PASSIVE is the normal path.** It checkpoints as much as it can without waiting for readers
-  or writers and never invokes the busy handler. It may leave work behind; that is expected.
-- **P2 — Thresholds use backlog.** Soft/hard are `(log - done) * page_size`. Never use the
-  `stat` size as a trigger. A reused 128 MiB WAL with zero backlog is healthy.
-- **P3 — Physical size is capacity, not backlog and not a liveness trigger.** Crossing 64 MiB
-  physical raises a metric/alarm. Crossing 256 MiB raises a stronger capacity alarm and may be
-  truncated only under P5. It pauses admissions only if free space, the reserve, or the configured
-  total cap is actually at risk; a large reusable WAL with adequate free disk does not block new
-  writes. It never causes an unconditional RESTART.
-- **P4 — RESTART is not a soft-threshold action.** RESTART blocks until all readers are on the
-  database file only. Issue it only when **all** hold: the last PASSIVE completed (`done == log`);
-  the workload is idle/quiescing, or an operator explicitly requests it; and at most once per 5 s.
-  A busy return is recorded and backed off; it is not retried in a tight loop.
-- **P5 — TRUNCATE is not a load-path action.** It blocks readers and truncates the file. Use it on
-  graceful shutdown, explicit operator action, or an idle capacity-recovery window. Never issue it
-  repeatedly while the writer is admitting. A busy return does not trigger an escalation storm.
-- **P6 — FULL only as a starvation escape.** Escalate only when backlog ≥ hard and
+- **P1 — PASSIVE is the normal checkpoint path.** It checkpoints as much as it can without waiting
+  for readers or writers and never invokes the busy handler. It may leave work behind; that is
+  expected.
+- **P2 — Backlog, logical WAL bytes, and file size have different jobs.** Soft/hard backlog are
+  `(log - done) * page_size` and drive checkpoint work. **Logical WAL bytes** are
+  `log_frames * page_size` and drive reset/truncate. Physical file size is diagnostic high-water
+  only. A reused large WAL with zero backlog is healthy; a completed PASSIVE does **not** by itself
+  reset the WAL.
+- **P3 — Logical soft is a controlled reset trigger.** When a PASSIVE is complete (`busy=0`,
+  `done>=log`) and `log_frames * page_size >= physical_soft` (64 MiB), issue **one** RESTART with
+  the 100 ms checkpoint busy timeout. RESTART is one per WAL cycle; WAL-header salt generation
+  suppresses repeats on an unchanged generation. Do not restart on backlog soft alone or on file
+  high-water alone. A busy RESTART increments `reset_busy` and retries on the next
+  cadence. Reset may briefly stall the writer/readers; that stall is measured in the checkpoint p99
+  cohort, not assumed free.
+- **P4 — Logical hard is an emergency truncate trigger.** When
+  `log_frames * page_size >= physical_hard` (256 MiB) and reset starvation has persisted for at
+  least `full_escalation_starvation` (1 s), attempt **one** bounded TRUNCATE with the 100 ms busy
+  timeout. A busy TRUNCATE increments `truncate_busy`; persistent inability latches physical pressure
+  and admissions fail with typed retryable `WalPressure` until a reset succeeds and clears it. A
+  retained physical file high-water below the logical hard threshold must **not** reject admission.
+  There is no retry storm.
+- **P5 — TRUNCATE is still not a routine load action.** It blocks readers and truncates the file.
+  It is used for the bounded physical-hard emergency above, graceful shutdown, or explicit operator
+  action. Never issue it repeatedly while the writer is admitting.
+- **P6 — FULL only as a logical starvation escape.** Escalate only when backlog ≥ hard and
   `done < log` persisted for ≥ 1 s, at most once per 10 s, with a 100 ms busy timeout and
   exponential backoff (100 → 200 → 400 → 800 ms, cap 2 s). FULL blocks new writers, so it is rare
-  and observable. Admissions are already paused at hard; FULL must not be used to "catch up" under
-  normal load.
-- **P7 — No unconditional stronger checkpoints.** There is no "soft ⇒ RESTART" and no
-  "hard ⇒ TRUNCATE" rule in the normal path. Stronger modes require the conditions above and are
-  counted per run.
+  and observable. Admissions are already paused at logical hard; FULL must not be used to "catch up"
+  under normal load.
+- **P7 — No unconditional stronger checkpoints.** There is no restart on logical soft alone and no
+  truncate without physical hard plus reset starvation. The controlled physical triggers above are
+  required, counted, and reported per run.
 - **P8 — Bound the event stream.** The harness and worker keep a fixed-size ring and aggregate
   counters; a 30-minute run must not grow memory with checkpoint count.
 - **P9 — One checkpoint connection.** The checkpoint thread opens its own connection, applies the
@@ -199,9 +231,12 @@ edited after observed numbers. Page size is 4096 bytes.
   disabled because it is unscheduled and was the measured tail-latency source. If the explicit
   policy is abandoned, re-enable it deliberately and re-run the gates; do not mix.
 
-Why PASSIVE is enough: PASSIVE reduces backlog and, when it completes, syncs the DB file in the
-checkpoint thread. At `NORMAL`, the writer does not fsync per commit; the checkpoint thread absorbs
-the sync. This keeps writer latency decoupled from I/O barriers while still bounding the WAL.
+PASSIVE reduces backlog and, when it completes, syncs the DB file in the checkpoint thread. It does
+**not** necessarily reset or truncate the WAL under continuous writes: the aborted baseline showed
+a completed PASSIVE with the WAL continuing to grow to the 8 GiB cap. The controlled physical
+RESTART/TRUNCATE triggers above are therefore required to bound the WAL file; their stalls are part
+of the measured checkpoint cost. At `NORMAL`, the writer does not fsync per commit; the checkpoint
+thread absorbs the sync.
 
 ---
 
@@ -222,12 +257,14 @@ Therefore:
 - **S3 — Deliberate long readers are tests only.** The acceptance campaign includes 5 s and 30 s
   reader holds to exercise starvation. They are labeled test conditions, never a production
   pattern.
-- **S4 — Hard backlog pauses admission; it never discards accepted work.** Pause new admissions when
-  logical backlog ≥ hard, when the next admission would take `free_after_admit` below
-  `reserve + overshoot`, when the configured total-storage cap would be crossed, or when storage
-  cannot be measured. A large physical WAL alone is **not** a pause reason if free space and reusable
-  headroom are adequate. Paused admissions receive a **typed retryable backpressure** response.
-  Accepted-but-unsettled rows keep their payload and completion path.
+- **S4 — Hard backlog or physical-pressure latch pauses admission; it never discards accepted work.**
+  Pause new admissions when logical backlog ≥ hard, when the next admission would take
+  `free_after_admit` below `reserve + overshoot`, when the configured total-storage cap would be
+  crossed, or when storage cannot be measured. A physical file high-water below the logical hard
+  threshold must **not** reject admission, even if it is large; the physical-pressure latch applies
+  only when logical WAL bytes have crossed hard and bounded reset attempts have failed, and clears
+  on reset success. Paused admissions receive a **typed retryable `WalPressure` or backpressure**
+  response. Accepted-but-unsettled rows keep their payload and completion path.
 - **S5 — Completion has reserved space and is never blocked by admission pause.** The disk reserve
   in §6 covers settlement batches, WAL growth for those commits, and safety headroom.
 - **S6 — Writer busy budget is short.** On `SQLITE_BUSY`/`SQLITE_LOCKED`, retry at most twice with
@@ -402,6 +439,15 @@ The acceptance cell must include, in the same run or in preregistered companion 
 - **Per-checkpoint distribution.** For every checkpoint event in the 1800 s cell, report mode,
   duration p50/p95/p99/max, `busy`, `log`, `done`, backlog bytes after the call, and physical bytes.
   Report aggregate distributions, not only the worst event.
+- **Reset stalls are measured, not assumed free.** RESTART/TRUNCATE events can briefly stall the
+  writer and readers. They must appear in the checkpoint-overlap cohort and the per-checkpoint p99,
+  with `reset_attempts`, `reset_ok`, `reset_busy`, `truncate_attempts`, `truncate_ok`,
+  `truncate_busy` and `physical_pressure_passes` reported. Event fields must expose
+  `reset_attempted`, `reset_ok`, `reset_busy`, `truncate_attempted`, `truncate_ok`,
+  `truncate_busy` and `physical_pressure`; the worker exposes `physical_pressure` and `is_alive`.
+  Report total resets and require **reset count ≤ ceil(logical WAL bytes written / 64 MiB) + 2**,
+  with no repeated reset on an unchanged WAL salt generation. Reset is not a per-pass action.
+  Do not exclude reset events from the latency distribution as "not admission work".
 - **Per-window completeness.** The sustained cell must contain exactly one 1 s window for every
   second of the 1800 s measurement (1800 windows). Missing or empty windows invalidate the
   measurement; do not drop a window because it is slow.
@@ -445,8 +491,10 @@ The acceptance cell must include, in the same run or in preregistered companion 
   failed-commit acceptance and must not be counted as one.
 - M-05 zero untyped rejections; every rejection is one of the documented typed reasons.
 - M-06 reserve never breached beyond the preregistered overshoot; `statvfs` failure fails closed.
-- M-07 WAL backlog bounded (`max <= hard + overshoot`); no RESTART-on-soft and no TRUNCATE under
-  load; FULL escalations within the frequency budget.
+- M-07 WAL backlog bounded (`max <= hard + overshoot`); no RESTART on **logical** soft alone; no
+  TRUNCATE without physical hard plus reset starvation; FULL escalations within the frequency
+  budget; reset stalls reported in the checkpoint p99 cohort. Permitted physical-soft RESTARTs and
+  bounded physical-hard TRUNCATEs are not violations.
 - M-08 long-reader drain completes within the preregistered window; no accepted data discarded.
 - M-09 1M-identity recovery does not build an O(N) in-RAM identity index or materialized identity
   table; bounded cache warming and normal page-cache growth are permitted. The numeric RSS budget is
@@ -489,6 +537,17 @@ The acceptance cell must include, in the same run or in preregistered companion 
   transitional status updates at 1M identities; require no full scan and the status/stream-watermark
   indexes before the 30-minute run. Observed 700 ms maintain and 68 ms reclaim are descriptive
   baselines, not pass thresholds.
+- M-18 logical WAL reset bound: sustained validation must prove max **physical file** WAL
+  ≤ `physical_hard` (256 MiB) + 8 MiB margin = **276,824,064 B** as a diagnostic ceiling, while the
+  **triggers** use logical WAL bytes (`log_frames * page_size`): logical soft 64 MiB for one RESTART
+  per WAL cycle, logical hard 256 MiB plus starvation for one bounded TRUNCATE. Require
+  `reset_ok > 0`; zero STORAGE_CAP and zero WalPressure rejects in the healthy balanced workload;
+  physical-pressure passes only when live reset was impossible; a retained file high-water below
+  logical hard must not reject admission; reset count ≤ `ceil(logical WAL bytes written / 64 MiB) +
+  2`; no repeated reset on an unchanged WAL salt generation; reset throughput is not per-pass;
+  `reset_attempts/ok/busy`, `truncate_attempts/ok/busy`, and `physical_pressure_passes` reported;
+  reset stalls in checkpoint p99. `journal_size_limit` remains a hint. Post-patch validation is
+  pending; the aborted baseline is not acceptance.
 
 **Provisional (engineering assessments; report met/missed; not owner product guarantees):**
 
@@ -515,19 +574,20 @@ product guarantee, cannot be recast as full acceptance, and mandatory-only pass 
 acceptance. Owner product approval remains separate. A failure is still reported; it is not
 silently relaxed.
 
-**Campaign pass condition.** **Mandatory acceptance** requires all of M-01…M-17 on the frozen
+**Campaign pass condition.** **Mandatory acceptance** requires all of M-01…M-18 on the frozen
 artifact: M-02 has zero UUID mismatches, zero payload-byte mismatches, and zero missing completion
 proofs; M-10/P-06 use the all-envelope retained-bytes definition; M-11 has zero completion/reclaim
 violations; M-12 has 1800 present 1 s windows, the checkpoint cohort either ≥1000 samples or
 explicitly marked incomplete (never forced with stalls), and harness RSS ≤262,144 KiB; M-14 reports
 separate maintenance cohorts; M-15 shutdown is within 500 ms; M-16 establishes the bounded
 outstanding-work cost model or fails; M-17 validates the maintain/reclaim query plans before the
-30-minute run; and implementation matches the frozen artifact. **Full acceptance is not implied by
-mandatory-only.** P-01…P-08 are reported **met/missed** as provisional engineering assessments, not
-as owner product guarantees. A material P-01/P-02 latency failure blocks Phase D even if the metric
-is reported rather than treated as a pass/fail gate; report-only is not a waiver. Storage acceptance
-is not integrated production readiness (see §16). Any mandatory failure stops the campaign and
-triggers investigation, not integration.
+30-minute run; M-18 proves the physical WAL bound and reset success after the patch; and
+implementation matches the frozen artifact. **Full acceptance is not implied by mandatory-only.**
+P-01…P-08 are reported **met/missed** as provisional engineering assessments, not as owner product
+guarantees. A material P-01/P-02 latency failure blocks Phase D even if the metric is reported
+rather than treated as a pass/fail gate; report-only is not a waiver. Storage acceptance is not
+integrated production readiness (see §16). Any mandatory failure stops the campaign and triggers
+investigation, not integration.
 
 ---
 
@@ -612,7 +672,7 @@ These are findings from the earlier read-only review. They are counterexamples t
 defaults, not style notes; the status column records what the stable core snapshot has corrected.
 
 **Status basis.** Status is read-only against core source manifest
-`84bfb66476a8a0c1cb30e61be51045c89c689523c19e0d0431052e87ca578171` (2026-12-08). No tests were run. `corrected` means the cited defect is not present in
+`e2e47403fc75647975d2af0b5084d2d98ee6810b365e9e9afbf3017fea89a837` (2026-12-08). No tests were run. `corrected` means the cited defect is not present in
 that snapshot; `corrected_policy` means the definition/metric is fixed and enforcement is measured
 by M-10; `implemented_pending_certification` means code appears to implement the fix but fresh
 independent review and runtime evidence are still required; `active` means still requires
@@ -627,9 +687,11 @@ status column, not the present-tense wording, is authoritative.
 | R1 | active | `maintain` performs an O(N) scan at 1M identities; observed 700 ms | Add/verify index plan and transitional status update; structural query-plan validation before 30 min |
 | R2 | active | Reclaim at 1M identities; observed 68 ms | Verify index plan; no full scan |
 | R3 | active | One completion batch cannot cover unbounded accepted-unsettled work: 50k × 500 B settle WAL 34.9 MiB; 5,000 × 16 KiB settle 78.4 MiB; pending cap up to 8 GiB | Bounded outstanding-work charge/count including fixed metadata and page amplification; 128 MiB completion reserve pending core cost model |
+| R4 | active; core patched, post-patch validation pending | Rev7 file-size trigger caused 2,673 RESTARTs/120 s, 60 s p50, 514 s drain; aborted baseline reached 8,235,974,792 B / 1,999,023 frames and 1.09M STORAGE_CAP rejects | Logical-WAL-byte soft/hard triggers, one RESTART per WAL cycle via salt generation, physical high-water diagnostic only, retained high-water below logical hard not rejecting, bounded reset count; validate WAL max and reset_ok |
 
-The corrected C statuses describe the earlier snapshot; they are **not an all-clear**. R1–R3 and
-the core cost model remain open before final freeze.
+The corrected C statuses describe the earlier snapshot; they are **not an all-clear**. R1–R4 and
+the core cost model remain open before final freeze. The aborted baseline is not acceptance
+evidence.
 
 | # | Status | Where | Finding | Required disposition |
 |---|---|---|---|
@@ -687,6 +749,8 @@ approval or reconciliation record. They are not pass criteria and they do not re
 - **L-14** — The completion reserve is SQLite-specific page/WAL/sync amplification over a bounded accepted-unsettled set, not a custom-frame or one-batch constant. The absolute reserve floor is 528 MiB; the preregistered total is 640 MiB (128 MiB completion + 512 MiB safety) pending the core cost model, and it may rise but never shrink the completion batch after results.
 - **L-15** — Storage acceptance is not integrated production readiness. G-AUTHORITY, G-SYNC, G-SECURITY and G-ACTOR remain separate integration gates; they do not require implementation during Phase A-C, but no storage pass authorizes integrated production.
 - **L-16** — The reserve covers a bounded accepted-unsettled set, not one completion batch, and is not proof that completion always succeeds. External disk consumers, filesystem failure and power loss are outside its assumptions. On a typed full condition, accepted work is retained and retryable after space resumes; it is never discarded.
+- **L-17** — Physical WAL reset by RESTART or TRUNCATE may briefly stall the writer and readers. That stall is measured in the checkpoint p99 cohort, not assumed free. A completed PASSIVE does not by itself bound the WAL under continuous writes; the reset trigger and post-patch validation are required. The aborted baseline is not acceptance evidence.
+- **L-18** — Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed by WAL-header salt generation, not one per checkpoint pass.
 
 ---
 

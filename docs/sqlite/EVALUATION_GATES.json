@@ -179,7 +179,12 @@
       "definition": "SUM(payload_bytes) WHERE envelope IS NOT NULL; all retained states, including admitted, persisted-not-published, published-not-reclaimed, and quarantined",
       "includes_quarantine": true,
       "bound_transactionally": true
-    }
+    },
+    "physical_soft_triggers_reset_after_complete_passive": true,
+    "restart_on_logical_soft_alone": false,
+    "truncate_requires_physical_hard_and_reset_starvation": true,
+    "physical_pressure_latches_on_reset_failure": true,
+    "wal_pressure_typed_retryable": true
   },
   "workload": {
     "warmup_s": 30,
@@ -309,9 +314,11 @@
       "name": "checkpoint_policy_compliance",
       "target": {
         "max_backlog_bytes_lte": "hard_backlog_bytes + preregistered_overshoot",
-        "restart_on_soft_count": 0,
-        "truncate_during_load_count": 0,
-        "full_escalations_per_10s_lte": 1
+        "full_escalations_per_10s_lte": 1,
+        "restart_on_logical_soft_count": 0,
+        "truncate_without_physical_hard_and_starvation_count": 0,
+        "physical_soft_reset_restarts_allowed": true,
+        "reset_stall_reported_in_checkpoint_p99": true
       },
       "comparator": "all_conditions",
       "measurement": "checkpoint event stream with mode, busy, log_frames, done, backlog bytes, physical bytes, timestamps",
@@ -535,6 +542,45 @@
       "failure_action": "stop_campaign_no_integration"
     },
     {
+      "id": "M-18",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "physical_wal_reset_bound",
+      "target": {
+        "physical_hard_bytes": 268435456,
+        "bounded_margin_bytes": 8388608,
+        "physical_wal_max_bytes_lte": 276824064,
+        "reset_ok_gt": 0,
+        "storage_cap_rejects_in_healthy_balanced": 0,
+        "wal_pressure_rejects_in_healthy_balanced": 0,
+        "physical_pressure_only_when_reset_impossible": true,
+        "reset_attempts_reported": true,
+        "reset_ok_reported": true,
+        "reset_busy_reported": true,
+        "truncate_attempts_reported": true,
+        "truncate_ok_reported": true,
+        "truncate_busy_reported": true,
+        "physical_pressure_passes_reported": true,
+        "reset_stall_measured_in_checkpoint_p99": true,
+        "journal_size_limit_is_bound": false,
+        "post_patch_validation_pending": true,
+        "soft_trigger_basis": "log_frames * page_size >= physical_soft after complete PASSIVE",
+        "hard_trigger_basis": "log_frames * page_size >= physical_hard plus reset starvation/reset inability",
+        "physical_file_highwater_diagnostic_only": true,
+        "physical_file_highwater_triggers_reset": false,
+        "retained_highwater_below_logical_hard_must_not_reject": true,
+        "admission_walpressure_uses_logical_bytes": true,
+        "restart_once_per_wal_cycle": true,
+        "reset_generation_suppression": "WAL header salt generation",
+        "reset_count_lte_expression": "ceil(logical_wal_bytes_written / physical_soft_bytes) + 2",
+        "no_repeated_reset_on_unchanged_generation": true,
+        "reset_throughput_not_per_pass": true
+      },
+      "comparator": "all_conditions",
+      "measurement": "Sustained validation after the reset patch: max physical WAL <= physical_hard + 8 MiB; reset_ok > 0; zero STORAGE_CAP and WalPressure rejects in the healthy balanced workload; physical-pressure passes only when live reset was impossible; reset stalls included in checkpoint p99 cohort. Aborted baseline is not acceptance evidence.",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
       "id": "P-01",
       "class": "provisional",
       "owner_decision_required": true,
@@ -711,7 +757,8 @@
       "severity": "mandatory",
       "all_of": [
         "M-07",
-        "M-08"
+        "M-08",
+        "M-18"
       ],
       "failure_action": "stop_campaign_no_integration"
     },
@@ -882,7 +929,7 @@
     "section": "13",
     "core_review_basis": {
       "path": "sqlite-journal/src",
-      "source_manifest_sha256": "84bfb66476a8a0c1cb30e61be51045c89c689523c19e0d0431052e87ca578171",
+      "source_manifest_sha256": "e2e47403fc75647975d2af0b5084d2d98ee6810b365e9e9afbf3017fea89a837",
       "reviewed_date": "2026-12-08",
       "method": "read-only source review; no tests run",
       "note": "If this manifest changes, re-review statuses before citing them."
@@ -914,7 +961,8 @@
       "C11",
       "R1",
       "R2",
-      "R3"
+      "R3",
+      "R4"
     ],
     "must_fix_before_acceptance": [
       "C11"
@@ -941,40 +989,37 @@
         "scope": "reserve one completion batch cannot cover unbounded accepted-unsettled work; review reproductions 50k*500 B -> 34.9 MiB settle WAL, 5000*16 KiB -> 78.4 MiB, pending cap up to 8 GiB",
         "required": "bounded outstanding-work charge/count with fixed metadata and page amplification; 128 MiB completion reserve pending core cost model",
         "status": "active"
-      }
-    ]
-  },
-  "revision": {
-    "rev": 6,
-    "prior_rev": 5,
-    "date": "2026-12-08",
-    "status": "awaiting_core_cost_model_before_final_freeze",
-    "rationale": "Resource review reproduced that a single completion batch cannot cover unbounded accepted-but-unsettled work: 50k*500 B settle WAL was 34.9 MiB and 5000*16 KiB settle was 78.4 MiB against an up-to-8 GiB pending cap. Revised the preregistered safety proposal to a bounded outstanding-work charge plus completion-batch budget: 128 MiB completion reserve + 512 MiB safety = 640 MiB total, with 64 MiB overshoot. The exact cost model remains pending core verification; if it cannot be established, M-16 fails. Added structural query-plan validation for R1/R2. No acceptance has run and provisional latency budgets are unchanged.",
-    "numeric_changes": [
-      {
-        "path": "policy_defaults.reserve.completion_reserve_preregistered_bytes",
-        "from": 33554432,
-        "to": 134217728,
-        "reason": "One completion batch is not the bound. 128 MiB = 64 MiB candidate maximum outstanding accepted-unsettled charge + 32 MiB completion-batch budget + 32 MiB conservative slack; exact model pending core verification."
       },
       {
-        "path": "policy_defaults.reserve.reserve_total_preregistered_bytes",
-        "from": 570425344,
-        "to": 671088640,
-        "reason": "512 MiB safety + 128 MiB completion. The 528 MiB absolute floor is retained; the 640 MiB total is a pre-freeze safety proposal pending the core cost model."
+        "id": "R4",
+        "scope": "Revision 7 file-size trigger caused 2,673 RESTARTs/120 s, 60 s p50, 514 s drain; aborted baseline reached 8,235,974,792 B / 1,999,023 frames and 1.09M STORAGE_CAP rejects",
+        "required": "logical-WAL-byte soft/hard triggers, one RESTART per WAL cycle via header salt generation, physical high-water diagnostic only, bounded reset count, post-patch validation of WAL max and reset_ok",
+        "status": "active_core_patched_post_patch_validation_pending"
       }
     ],
+    "core_patch_status": "patched_post_patch_validation_pending",
+    "baseline_aborted_not_acceptance": true
+  },
+  "revision": {
+    "rev": 8,
+    "prior_rev": 7,
+    "date": "2026-12-08",
+    "status": "pre_rerun_reset_semantics_correction",
+    "rationale": "Revision 7's file-size trigger caused 2,673 RESTARTs in 120 s, 60 s p50 and 514 s drain. The core now triggers RESTART only after a complete PASSIVE when log_frames * page_size >= physical_soft, one per WAL cycle using WAL-header salt generation suppression; physical file high-water is diagnostic only. Hard/TRUNCATE and admission WalPressure use logical WAL bytes >= physical_hard plus starvation/reset inability. This revision records that proven-defect semantics correction before the next validation freeze. No numeric threshold changed; baseline aborted; post-patch validation pending.",
+    "numeric_changes": [],
     "approved_threshold_revision": 4,
     "proposed_safety_revision": 6,
     "campaign_measurements_completed": false,
+    "baseline_aborted_not_acceptance": true,
+    "core_patch_status": "patched_post_patch_validation_pending",
     "final_freeze_blocked_by": [
       "R1",
       "R2",
       "R3",
+      "R4",
       "core_cost_model"
     ],
     "safety_floor_changed": false,
-    "safety_floor_note": "Safety reserve remains 512 MiB and the absolute total reserve floor remains 528 MiB. Revision 6 raises only the preregistered completion reserve from 32 to 128 MiB, pending core cost-model verification; no safety floor was lowered.",
     "no_threshold_changes_without_lead_request": true
   },
   "campaign_pass_conditions": {
@@ -1007,7 +1052,8 @@
         "M-14",
         "M-15",
         "M-16",
-        "M-17"
+        "M-17",
+        "M-18"
       ],
       "zero_oracle_violations": true,
       "zero_completion_or_reclaim_violations": true,
@@ -1116,6 +1162,14 @@
     {
       "id": "L-16",
       "text": "The reserve covers a bounded accepted-unsettled set, not one completion batch, and is not proof that completion always succeeds. External disk consumers, filesystem failure and power loss are outside its assumptions. On a typed full condition, accepted work is retained and retryable after space resumes; it is never discarded."
+    },
+    {
+      "id": "L-17",
+      "text": "Physical WAL reset by RESTART or TRUNCATE may briefly stall the writer and readers. That stall is measured in the checkpoint p99 cohort, not assumed free. A completed PASSIVE does not by itself bound the WAL under continuous writes; the reset trigger and post-patch validation are required. The aborted baseline is not acceptance evidence."
+    },
+    {
+      "id": "L-18",
+      "text": "Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed by WAL-header salt generation, not one per checkpoint pass."
     }
   ],
   "clarifications": [
@@ -1205,5 +1259,74 @@
       "code_inspection_is_certification": false
     },
     "campaign_measurements_completed": false
+  },
+  "aborted_baseline_evidence": {
+    "rate_per_s": 1000,
+    "wal_bytes": 8235974792,
+    "wal_frames": 1999023,
+    "duration_min_approx": 8,
+    "storage_cap_bytes": 8589934592,
+    "storage_cap_rejects": 1090000,
+    "passive_completed": true,
+    "wal_reset_observed": false,
+    "baseline_status": "aborted_not_acceptance",
+    "note": "PASSIVE completion alone did not reset the WAL under continuous writes; the 8 GiB cap was reached. This is the proven defect the reset policy corrects.",
+    "rev7_file_size_trigger": {
+      "restarts": 2673,
+      "window_s": 120,
+      "p50_s": 60,
+      "drain_s": 514,
+      "note": "File-size trigger caused reset storms. Revision 8 replaces it with logical WAL-byte triggering and salt-generation suppression."
+    }
+  },
+  "checkpoint_reset_policy": {
+    "physical_soft_restart_after_complete_passive": true,
+    "restart_requires_busy_zero_and_done_ge_log": true,
+    "restart_busy_timeout_ms": 100,
+    "restart_attempts_per_cadence": 1,
+    "restart_busy_retries_next_cadence": true,
+    "restart_on_logical_soft_alone": false,
+    "physical_hard_truncate_requires_reset_starvation": true,
+    "truncate_busy_timeout_ms": 100,
+    "truncate_attempts_per_trigger": 1,
+    "physical_pressure_latches_on_reset_failure": true,
+    "physical_pressure_recovery_on_reset_success": true,
+    "admission_on_physical_pressure": "typed_retryable_WalPressure",
+    "journal_size_limit_is_bound": false,
+    "reset_may_stall_writer_and_readers": true,
+    "reset_stall_measured_in_checkpoint_p99": true,
+    "soft_trigger_basis": "log_frames * page_size >= physical_soft after complete PASSIVE",
+    "hard_trigger_basis": "log_frames * page_size >= physical_hard plus reset starvation/reset inability",
+    "physical_file_highwater_diagnostic_only": true,
+    "physical_file_highwater_triggers_reset": false,
+    "restart_once_per_wal_cycle": true,
+    "reset_generation_suppression": "WAL header salt generation",
+    "retained_highwater_below_logical_hard_must_not_reject": true,
+    "admission_walpressure_basis": "logical WAL bytes",
+    "reset_count_bounded_per_logical_soft_cycle": true
+  },
+  "checkpoint_observability": {
+    "stats": [
+      "reset_attempts",
+      "reset_ok",
+      "reset_busy",
+      "truncate_attempts",
+      "truncate_ok",
+      "truncate_busy",
+      "physical_pressure_passes"
+    ],
+    "event_fields": [
+      "reset_attempted",
+      "reset_ok",
+      "reset_busy",
+      "truncate_attempted",
+      "truncate_ok",
+      "truncate_busy",
+      "physical_pressure"
+    ],
+    "worker_fields": [
+      "physical_pressure",
+      "is_alive"
+    ]
   }
 }
