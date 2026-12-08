@@ -451,7 +451,7 @@ Covering the previous algebra and containment tests plus:
 - list truncation is explicit (target mid-page, target at a full-page boundary,
   target at a short-page end, budget ending on a full page).
 
-### Integration (`#[ignore]`, disposable node): 48 passed
+### Integration (`#[ignore]`, disposable node): 49 passed
 
 Run with:
 
@@ -475,6 +475,7 @@ Covering:
   conversation reads, pages, and syncs;
 - existing-row resolution writes no membership; `getsert` refuses to rekey a
   pre-index legacy conversation and leaves no new mapping;
+- a zero-member mapping denies the write and does not self-heal membership;
 - the deterministic failpoint race: a legacy/operator insert between the SELECT
   and the conditional create is preserved; the loser returns it and writes no
   membership;

@@ -602,6 +602,71 @@ async fn mark_read_withholds_a_foreign_stored_cursor() {
     delete_pair(&session, &project, "alice", "bob").await;
 }
 
+/// A mapping with no member rows no longer self-heals on read or write. The
+/// write is denied and the missing membership stays missing until an operator
+/// backfills it.
+#[tokio::test]
+#[ignore]
+async fn zero_member_mapping_denies_writes_without_self_healing() {
+    let session = Arc::new(test_session().await);
+    let service = service(&session).await;
+    let project = project();
+    let stored = Uuid::new_v4().to_string();
+
+    seed_pair(&session, &project, "zero-a", "zero-b", &stored).await;
+
+    let client_message_id = Uuid::new_v4();
+    let claimed = claim_identity(
+        &service,
+        &project,
+        "zero-a",
+        "zero-b",
+        &client_message_id.to_string(),
+    )
+    .await;
+    assert!(claimed.created);
+
+    let error = ChatService::write_dm(
+        &service,
+        Request::new(WriteDmRequest {
+            project_id: project.clone(),
+            sender_id: "zero-a".to_string(),
+            receiver_id: "zero-b".to_string(),
+            message: "isolation regression".to_string(),
+            message_id: claimed.message_id.clone(),
+            timestamp: claimed.timestamp,
+            client_message_id: client_message_id.to_string(),
+        }),
+    )
+    .await
+    .expect_err("a mapping with no members must deny the write");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
+    assert_eq!(count_messages(&session, &project, &stored).await, 0);
+    assert_eq!(
+        count_members(&session, &project, &stored).await,
+        0,
+        "the write path must not self-heal membership"
+    );
+    for user in ["zero-a", "zero-b"] {
+        assert_eq!(
+            count_user_conversations(&session, &project, user, &stored).await,
+            0
+        );
+    }
+
+    delete_claim(
+        &session,
+        &project,
+        "zero-a",
+        KIND_DIRECT,
+        "zero-b",
+        client_message_id,
+    )
+    .await;
+    delete_pair(&session, &project, "zero-a", "zero-b").await;
+}
+
 // --- tests ------------------------------------------------------------------
 
 /// Two pairs that collide under the legacy delimiter encoding must receive
