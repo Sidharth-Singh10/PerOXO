@@ -45,12 +45,22 @@ unnecessary, and the cursor cannot regress:
   duplicate receipt is a no-op; no read-modify-write or lightweight
   transaction is needed.
 - An absent row means "nothing confirmed read yet".
-- **A missing membership index is pending, not denied.** If
-  `conversation_members` has no rows yet for the conversation, a receipt is
+- **An empty membership index is pending, not denied.** If
+  `conversation_members` has no rows for the conversation, a receipt is
   answered as `Retryable` and nothing is authorized or notified. A live message
-  can be visible before its write created the index, and a legacy conversation
-  may still need `BACKFILL_CONVERSATION_MEMBERS=1`. Only once the index exists
-  and does not contain the reader is the receipt a permanent `Failed`.
+  can be visible before its write created the index. Once rows exist, the
+  receipt additionally requires the exact `dm_lookup` pair: member rows without
+  a mapping are a permanent quarantine denial, not ownership.
+- **Historical cursors are target-validated on read.** Pagination and sync
+  return a cursor only when the cursor message's parties are the exact
+  authorized pair. A cursor whose target is missing, foreign, or unreadable is
+  withheld; its id and timestamp are never serialized. `MarkConversationRead`
+  applies the same check to the stored cursor it reads back, so an older foreign
+  row that won last-write-wins is not acknowledged. This covers rows written
+  before the write-time receipt check existed.
+- `BACKFILL_CONVERSATION_MEMBERS=1` copies members from existing `dm_lookup`
+  rows. It cannot create a missing `dm_lookup` or restore a lost mapping; those
+  require operator reconciliation.
 
 ## Wire protocol
 

@@ -3,16 +3,25 @@
 **Branch:** `fix/conversation-isolation` (baseline `4939530` plus corrective work
 on top).
 **Status:** containment and creation-side fix implemented; historical data is
-not rewritten. No schema change, no lightweight transaction, no rekey, no merge,
-no delete, no backfill, no production WAL change.
+not rewritten. No schema change, no rekey, no merge, no delete, no broad
+reverse-map migration, no backfill run, no production WAL change. This branch
+adds exactly one lightweight transaction: the creation-only `dm_lookup`
+`INSERT ... IF NOT EXISTS` in §3.3. Existing message-claim LWTs are unchanged.
 
 **Scope of this guard.** chat-service authenticates the caller it is given and
 then enforces exact-pair containment against **persisted** rows. In production
 the live routing/fan-out path runs *before* persistence, so this server-side
 guard cannot claim that a live frame was never emitted before the row became
-durable. It prevents stored history, cursors, list entries, and new writes from
-crossing pairs; it is not an end-to-end proof about pre-persistence delivery.
-No new WAL work is part of this branch.
+durable. It prevents stored history, cursors, list entries, projections, and new
+writes from crossing pairs; it is not an end-to-end proof about pre-persistence
+delivery. No new WAL work is part of this branch.
+
+**Canonical id spelling.** The pure containment helper compares UUIDs
+UUID-aware (`URN:UUID:`, braces, upper case), but storage queries use the
+presented text key exactly. A client that presents a non-canonical spelling will
+usually get "not a participant"/empty membership, not authorization. Clients
+must present the canonical lowercase hyphenated UUID; alternate spellings are
+not promised at the storage boundary.
 
 ---
 
@@ -32,7 +41,8 @@ pairs can produce the same key and therefore the same conversation id:
 keyed by the conversation id, and authorization was `conversation_members`
 membership. A merged partition therefore had three or four members and every one
 of them passed the check. Message text, sender/recipient ids, timestamps,
-client idempotency keys, and read cursors were all exposed across pairs.
+client idempotency keys, read cursors, and list projections were all exposed
+across pairs.
 
 The full analysis is in `docs/wal/CONVERSATION_IDENTITY_DEFECT.md` on
 `feat/custom-wal`. This document records the remediation that is actually
@@ -83,9 +93,12 @@ therefore enforced on every path that presents a conversation id:
 > pair `(caller, other)` has a `dm_lookup` row whose `conversation_id` equals the
 > id being presented.
 
-`verify_conversation_pair` implements it with two point reads on existing primary
+`verify_conversation_pair` implements it with point reads on existing primary
 keys (members by conversation; pair by `(project, user1, user2)`), so no new
-table, index, or `ALLOW FILTERING` scan is introduced. The pure decision is
+table, index, or `ALLOW FILTERING` scan is introduced. The member read is
+bounded to `LIMIT 3`: `user_id` is the clustering key, so two rows prove exactly
+two and three rows prove at least three. This keeps a corrupted partition from
+being materialized in full just to count it. The pure decision is
 `verify_pair_mapping`, which the unit tests exercise directly.
 
 ### 3.1 The ambiguous legacy derivation is denied independently of cardinality
@@ -123,35 +136,60 @@ is `Exact`. In particular:
   (`PairVerdict::requires_operator_quarantine`). The runtime denies and logs;
   it never writes a replacement mapping, rekeys an id, or repairs a row.
 
-### 3.3 Resolution never mutates an existing row
+### 3.3 Resolution never mutates an existing row; creation is conditional
 
 `getsert_conversation_id` no longer writes membership when it resolves an
 existing `dm_lookup` row. Membership is written exactly once when a conversation
 is created; a conversation that predates the index is repaired by an explicit
 operator backfill, not by a read.
 
-`getsert` also refuses to rekey a pre-index conversation: before minting a v2 id
-it checks whether the deterministic **legacy** id for the pair already holds
-messages. If it does, the call fails closed (`operator backfill required`) and
-creates no mapping. It does not touch the existing partition. A randomly minted
-legacy id cannot be discovered from the pair, so that older shape remains a
-documented backfill gap rather than being guessed at.
+The creation path is a **creation-only LWT**:
 
-A lookup whose result cannot be decoded now propagates the error instead of
-being treated as "no mapping" and minting a second id.
+```sql
+INSERT INTO affinity.dm_lookup (project_id, user_id_1, user_id_2,
+                                conversation_id, created_at)
+VALUES (?, ?, ?, ?, toTimestamp(now()))
+IF NOT EXISTS
+```
+
+- The write consistency is the configured business consistency (`LocalQuorum`
+  in production, `One` on the single-node test cluster).
+- The serial consistency is explicitly `LocalSerial`, which is correct for this
+  single-datacenter deployment.
+- `[applied]` is inspected directly. A decode failure is not "not applied" and
+  fails closed rather than falling back to an upsert.
+- A loser reads back the **stored** mapping and returns it. It may be the same
+  v2 candidate (another same-pair writer) or a legacy/operator id inserted
+  between the SELECT and the LWT. It is never overwritten, reminted, or rekeyed.
+- An ambiguous LWT timeout propagates as a transient storage error (the gateway
+  sees `Unavailable`); a retry re-resolves the same key. There is no ordinary
+  upsert fallback.
+- The mapping insert and the membership batch are not atomic. A crash between
+  them leaves a mapping with zero members, which is denied by the read/write
+  guard and requires operator backfill; it is not self-healed.
+
+Before minting, `getsert` also refuses to rekey a pre-index conversation: if
+either the deterministic legacy id or the canonical v2 id for the pair already
+holds messages, the call fails closed (`operator backfill required`) and creates
+no mapping. It does not touch the existing partition. A **randomly minted**
+legacy id cannot be discovered from the pair, so that older shape remains a
+documented parallel-thread/backfill gap rather than being guessed at.
+
+A lookup whose result cannot be decoded propagates the error instead of being
+treated as "no mapping" and minting a second id.
 
 ### 3.4 Every RPC path, and what it returns
 
 | Path | Enforcement |
 | --- | --- |
 | `fetch_conversation_history` | `authorize_conversation`; rows outside the authorized pair are withheld (no cursor exists to strand, so withholding is safe) |
-| `get_paginated_messages` | `authorize_conversation`; a foreign row fails the whole page (see below); read cursors are filtered to the pair |
-| `sync_messages` | `authorize_conversation`; a foreign row fails the whole page; read cursors are filtered |
+| `get_paginated_messages` | `authorize_conversation`; a foreign row fails the whole page; returned read cursors are target-validated |
+| `sync_messages` | `authorize_conversation`; a foreign row fails the whole page; returned read cursors are target-validated |
 | `mark_conversation_read` | `conversation_membership_pair` requires the exact pair; the cursor message's parties must be that pair |
 | `validate_read_receipt` | same, via `validate_read_target`; a cursor row from a third user is rejected, so no foreign user is notified |
-| `write_dm` | verifies the resolved id before writing; refuses an ambiguous partition, including an interrupted-backfill merged id |
+| `write_dm` | verifies the resolved id **and requires the verified peer to equal `receiver_id`** before writing; refuses a corrupted shared id, an ambiguous partition, or an interrupted-backfill merged id |
 | `get_sert_conversation` | input-bounded and participant-checked; `getsert` refuses to rekey pre-index legacy history |
-| `fetch_user_conversations` | filters each row through `verify_conversation_pair` in the RPC, using bounded keyset pagination |
+| `fetch_user_conversations` | filters each row through `verify_conversation_pair` in the RPC, uses bounded keyset pagination, and validates each exposed projection |
 
 ### 3.5 Pagination and sync fail closed on a foreign row
 
@@ -165,16 +203,30 @@ page first. If any row's parties are not the authorized pair they return
 `FAILED_PRECONDITION` with a generic message: no messages, no cursor, no foreign
 id. History has no cursor, so it withholds foreign rows and logs the count.
 
-Read cursors are filtered to the authorized pair in `read_state_or_empty`, so a
-foreign reader's cursor is never returned.
+### 3.6 Historical read cursors are target-validated
 
-Receipts additionally validate the cursor **message** against the exact pair:
-`conversation_membership_pair` returns the peer, and `validate_read_target`
-rejects a row whose sender/recipient are not that pair. Without this, a
-corrupted partition row addressed to a third user could make a receipt notify
-that user.
+A cursor row records a reader; it does **not** prove the target message belongs
+to that reader's pair. A member's historical cursor can point at a foreign
+message in the same corrupted partition, and that target may be older than the
+current page, so the page filter never sees it.
 
-### 3.6 List filtering, keyset pagination, and explicit truncation
+`read_state_or_empty` therefore validates **each returned cursor** before
+serializing it:
+
+- the cursor's target is fetched by `(project, conversation, message_id)`;
+- the target's sender/recipient must be exactly the authorized pair;
+- a missing target, a foreign target, or a lookup error withholds that cursor
+  (logged; no id or timestamp is returned);
+- only then is `through_message_id`, `through_timestamp`, and `read_at`
+  serialized.
+
+The read cursor fetch is bounded to ten rows (a healthy conversation has two).
+The target check adds at most two point reads per page for a healthy pair.
+`mark_conversation_read` also target-validates the stored cursor it reads back:
+an older foreign row that won last-write-wins is withheld (retryable, empty id)
+instead of being acknowledged.
+
+### 3.7 List filtering, projection validation, and explicit truncation
 
 List filtering lives in the `fetch_user_conversations` RPC, not in the storage
 helper:
@@ -185,6 +237,11 @@ helper:
   whole window, so healthy rows behind it are still found;
 - a per-row verification error fails the whole RPC rather than silently
   truncating the list;
+- the projected `last_message` is **not** trusted from storage. `last_message_id`
+  is looked up and its parties must be the exact pair; a foreign, missing,
+  non-timeuuid, or unreadable target omits the projection (`0`). A legacy frozen
+  `last_message` with no id is unprovable and is omitted. The conversation id may
+  remain listed; only the unverified timestamp is withheld;
 - if the scan stops while rows may be unexamined, the response sets
   `truncated = true`. A full page on the last allowed iteration, or reaching the
   50-row target before the end of a page, is explicitly incomplete. A short page
@@ -195,113 +252,180 @@ list is a verified prefix, but this branch has no separate list cursor to resume
 from. The previous behaviour (a raw `LIMIT 50` with per-row filtering inside the
 helper) could return fewer than 50 rows and still look complete.
 
+**Mixed-server note.** The field is additive and wire-safe. A server that
+predates it leaves `truncated` false; false is therefore "not signalled", not a
+proof of completeness. Clients must not infer completeness from absence.
+
+**Cost.** One list call can perform up to `5 × 100 × 2` pair-verification point
+reads plus up to 50 projection reads, i.e. roughly 1000+ point reads. This is a
+known cost/abuse surface; no rate-limiter or new list feature is added in this
+branch. Pagination/sync each add at most two cursor-target reads for a healthy
+pair, bounded by ten cursors fetched.
+
+### 3.8 Write recipient binding
+
+`write_dm` resolves the conversation, verifies the exact pair, and then requires
+the verified peer to equal the requested `receiver_id`. A corrupted shared
+random id can map `(sender, receiver)` to an id whose member rows are
+`(sender, victim)`; the old "some exact pair containing the sender" check would
+have written the receiver's message into the victim's thread. The peer check
+refuses it with `FAILED_PRECONDITION`; the identity claim may remain, but no
+message or list row is written.
+
 ---
 
 ## 4. Availability and rollout
 
-**Pre-fix merged conversations become unreadable to all four members.** This is
-deliberate: the alternative is serving foreign content. The deny is logged at
-`warn` with `project_id`, `conversation_id`, `caller_user_id`, and the verdict.
-Operators must treat such a log line as an inventory hit and schedule the split
-in §5; it is not a transient error.
+**Pre-fix merged conversations become unreadable to all members on this
+version.** This is deliberate: the alternative is serving foreign content. The
+deny is logged at `warn` with `project_id`, `conversation_id`, `caller_user_id`,
+and the verdict. Operators must treat such a log line as an inventory hit and
+schedule the split in §5; it is not a transient error.
 
-Other consequences:
+Rollout constraints, stated as non-claims:
 
-- A conversation that predates the membership index and has zero rows was already
-  fail-closed; it remains so (`Unknown` for receipts, denial for reads) and must
-  be backfilled before use. This branch does not run a backfill.
+- **Old pods still perform membership-only reads.** Until every chat-service pod
+  is replaced, a merged id remains readable by an old reader. This branch makes
+  no mixed-version safety claim. Replace all readers before considering the
+  containment complete.
+- **Old writers still perform an unconditional `dm_lookup` upsert.** An old pod
+  can overwrite a mapping written by the new conditional create. Quiesce/replace
+  all old writers before enabling this version; the LWT protects against
+  concurrent new code, not against old code mutation.
+- **Zero-member conversations do not self-heal.** The old read-time membership
+  write is removed. An existing conversation with a mapping but no member rows is
+  denied for reads and writes. `BACKFILL_CONVERSATION_MEMBERS=1` copies members
+  from existing `dm_lookup` rows; it **cannot** create a missing `dm_lookup` or
+  restore a lost mapping. Operator reconciliation is required.
+- **Random legacy conversations without a mapping.** `getsert` cannot derive a
+  random id from the pair. It may mint a new v2 thread for the pair while the old
+  random partition remains orphaned and denied. This is a documented
+  parallel-thread gap, not a "no-rekey all history" guarantee.
 - A legitimate legacy random id with two correct members and a correct pair row
   verifies exactly and is unaffected (unit and integration tests).
-- `write_dm` performs an extra verification after resolution. On a healthy
-  conversation it is two point reads; on a merged one it returns
-  `failed_precondition` and writes no message row. The identity claim is created
-  earlier in the send path and remains, as it always has; the guard is not
-  described as all-or-nothing.
-- No busy loop or new LWT is added to the send path. Phase 3's stored reverse
-  map (with `IF NOT EXISTS`) is still the durable enforcement and is not
-  implemented here.
+- `write_dm` performs an extra verification and projection validation after
+  resolution. On a healthy conversation these are point reads; on a corrupted one
+  the write is refused and no message row is written. The identity claim is
+  created earlier in the send path and remains, as it always has; the guard is
+  not described as all-or-nothing.
+- No deployment/configuration changes are part of this branch.
 
-Deployment order is contain first, then measure, then split:
+Deployment order is quiesce old writers, replace all pods, then measure and
+split:
 
-1. Deploy this branch. Every new pair gets a v2 id; every merged id stops
-   serving.
+1. Quiesce old writers (no mixed-version mapping writes), then deploy this
+   version to every pod.
 2. Produce a bounded offline inventory export (§5) and retain it.
 3. For each finding, record a disposition (split, quarantine with a named owner,
    or explicit acceptance). Only then run the split runbook.
-4. The Phase 3 reverse map and the WAL import gate remain separate approvals.
+4. The WAL import gate remains a separate approval.
 
 ---
 
 ## 5. Historical inventory: bounded, offline, read-only
 
-The previous `#[ignore]` runner is **removed**. It called
-`test_session()` (which runs migrations), performed three unbounded
-`query_unpaged` scans, and applied `PROJECT_FILTER` only after reading every
-row. That is not a safe inventory: it can miss rows across token ranges, has no
-completeness proof, and mutates a cluster that was meant to be read-only.
+The previous `#[ignore]` runner is **removed**. It called `test_session()` (which
+runs migrations), performed unbounded `query_unpaged` scans, and applied
+`PROJECT_FILTER` only after reading every row. That is not a safe inventory: it
+can miss rows across token ranges, has no completeness proof, and mutates a
+cluster that was meant to be read-only. This branch executes **no live scan and
+no migration** for inventory.
 
-Until a genuinely paged CQL reader exists, the supported input is a bounded,
-offline export parsed by `parse_inventory_snapshot`. It performs no I/O and
-never touches a database. The `inventory_queries::*` constants document the
-columns to export; **no test or binary executes them**, and they are not a
-scanner.
+The supported input is a bounded, offline JSON export parsed by
+`parse_inventory_snapshot`. It performs no I/O. `InventorySnapshot::to_inventory_json`
+emits the canonical form for a trusted exporter. The `inventory_queries::*`
+constants document the columns to export; no test or binary executes them.
 
-### 5.1 Export format
+### 5.1 Export contract
 
-Tab-separated, because ids may legally contain `|` and other punctuation. Blank
-lines and lines starting with `#` are ignored.
+JSON is used instead of raw tab-separated text because ids may legitimately
+contain tabs, newlines, carriage returns, NUL, Unicode, and the legacy `|`
+character. Escaping is part of the format, not an assumption about the data.
 
-```text
-version<TAB>1
-complete<TAB>true|false
-dm_lookup<TAB>project<TAB>user1<TAB>user2<TAB>conversation
-members<TAB>project<TAB>conversation<TAB>user
-messages<TAB>project<TAB>conversation<TAB>message<TAB>sender<TAB>recipient
-read_state<TAB>project<TAB>conversation<TAB>reader
-user_conversations<TAB>project<TAB>conversation<TAB>user
+```json
+{
+  "version": 1,
+  "complete": true,
+  "manifest": {
+    "dm_lookup": 0, "members": 0, "messages": 0,
+    "read_state": 0, "user_conversations": 0
+  },
+  "dm_lookup": [
+    {"project_id":"p","user_id_1":"a","user_id_2":"b","conversation_id":"c"}
+  ],
+  "members": [
+    {"project_id":"p","conversation_id":"c","user_id":"a"}
+  ],
+  "messages": [
+    {"project_id":"p","conversation_id":"c","message_id":"m",
+     "sender_id":"a","recipient_id":"b"}
+  ],
+  "read_state": [
+    {"project_id":"p","conversation_id":"c","reader_id":"a",
+     "through_message_id":"m"}
+  ],
+  "user_conversations": [
+    {"project_id":"p","conversation_id":"c","user_id":"a"}
+  ]
+}
 ```
 
 Rules:
 
-- `version` and `complete` are mandatory. An export without an explicit
-  completeness flag is rejected, not assumed clean.
-- At most 100,000 rows and 4,096 bytes per line. A larger export is rejected,
-  never silently truncated.
-- `read_state` uses `reader_id` (the table's actual key), not the legacy
-  `user_id` shape.
-- `user_conversations` is included so conversation-list metadata is audited
-  alongside receipts.
+- All five top-level arrays and all five manifest keys are mandatory, even when
+  empty. Omission is a parse error and can never look like an empty clean result.
+- `version` and `complete` are mandatory. Unknown fields and duplicate fields are
+  rejected (`deny_unknown_fields`/serde duplicate-field errors).
+- The manifest row counts must exactly equal the array lengths; a mismatch is
+  rejected and, if constructed directly, is a `ManifestMismatch` finding and
+  `complete=false`.
+- The total input is capped at **16 MiB before parsing**, so a hostile file cannot
+  force unbounded allocation. At most 100,000 rows and 4,096 bytes per field.
+  Tabs, newlines, CR, NUL, Unicode, and `|` are preserved, not split or truncated.
+- `read_state.through_message_id` is required. A complete export must include
+  every message-party row so a cursor target can be proven. A missing target is
+  `ReadCursorTargetMissing` (unknown, not clean).
+- `complete` is the **trusted exporter's assertion**, not an authenticated
+  database snapshot. The parser cannot prove the export matches production.
+  Record snapshot time, node, keyspace, row counts, and the exporting operator.
 
 ### 5.2 Findings and disposition
 
+The audit builds a conversation universe from **all five tables**, so a
+members-only, cursor-only, or list-only row is visible even with no messages.
+
 | Finding | Meaning |
 | --- | --- |
-| `SharedConversationId` | more than one `dm_lookup` pair shares one id (the proven defect) |
-| `MembershipCardinality` | a conversation does not have exactly two members |
-| `MessagePartyMismatch` | messages whose parties are not the single stored pair (count aggregated per conversation) |
-| `MissingMapping` | messages exist for a conversation with no `dm_lookup` row; distinct from a party mismatch and not attributed to an invented owner |
-| `UnexpectedReader` | a read cursor belongs to a user outside the conversation's single pair |
-| `UnexpectedConversationOwner` | a conversation-list row belongs to a user outside the single pair |
-| `AmbiguousLegacyKey` | a `dm_lookup` pair's legacy key has more than one canonical split |
+| `SharedConversationId` | more than one `dm_lookup` pair shares one id |
+| `SelfPairMapping` | a `dm_lookup` row names the same user twice |
+| `MembershipCardinality` | zero members, or a count other than two (3 means at least 3 because the fetch is bounded) |
+| `MembershipPairMismatch` | exactly two members, but not the mapped pair |
+| `MessagePartyMismatch` | message parties not the single stored pair (count aggregated) |
+| `MissingMapping` | a conversation named by any table has no `dm_lookup`; evidence counts members/messages/cursors/list rows, so metadata-only and cursor-only cases quarantine |
+| `UnexpectedReader` | a cursor belongs to a user outside the single mapped pair |
+| `ReadCursorTargetMismatch` | a member's cursor target's parties are not the exact pair |
+| `ReadCursorTargetMissing` | the target row is not in the export; the binding is unknown, not clean |
+| `UnexpectedConversationOwner` | a conversation-list row belongs to a user outside the pair |
+| `AmbiguousLegacyKey` | a `dm_lookup` pair's legacy key has more than one split (UUID-aware derivation classification) |
+| `ManifestMismatch` | declared row count differs from the rows present |
 
-Every finding reports `InventoryDisposition::Quarantine`. The auditor never
-splits, deletes, merges, rekeys, backfills, or auto-repairs, and no finding
-authorises a write. An operator records the disposition outside the tool.
+Alias findings are deduplicated with a `BTreeSet`, so a large alias set is
+`O(n log n)`, not `O(n²)`. Every finding reports
+`InventoryDisposition::Quarantine`; the auditor never splits, deletes, merges,
+rekeys, backfills, or auto-repairs.
 
-`InventoryReport::is_clean` requires **both** `complete == true` and an empty
-finding list. A partial export is never clean; `requires_operator_review`
-returns true for any partial scan even when it observed no finding.
+`InventoryReport::is_clean` requires **both** `complete == true` (manifest
+matched) and an empty finding list. `requires_operator_review` is true for any
+partial or misdeclared scan even with no finding. A clean result is scoped to the
+declared export, never a global production-safety claim.
 
 ### 5.3 Limitations, stated so an empty report is not over-read
 
-- It is **snapshot-scoped**: only the rows in the export are classified, and
-  completeness is the producer's claim. Record snapshot time, node, keyspace,
-  row counts, and who produced it.
+- It is **snapshot-scoped and trust-dependent**: completeness and row counts are
+  the exporter's assertion, not verified against the source database.
 - It does not read message content, only parties and metadata.
-- An id created out of band with **no** `dm_lookup` row is reported through
-  `MissingMapping` for its messages, not attributed to an owner. A randomly
-  minted legacy id with no messages and no mapping remains undetectable from the
-  pair alone.
+- A randomly minted legacy id with no messages and no mapping remains
+  undetectable from the pair alone.
 - It has **not** been run against production data. Production exposure is
   unknown and requires explicit authorization and a snapshot.
 
@@ -309,33 +433,25 @@ returns true for any partial scan even when it observed no finding.
 
 ## 6. Tests
 
-### Unit (`cargo test`, no database): 63 passed
+### Unit (`cargo test`, no database): 72 passed
 
-Covering:
+Covering the previous algebra and containment tests plus:
 
-- legacy collision reproduces the documented ids (the defect stays proven);
-- v2 separates every colliding pair, is order-independent, tenant-bound,
-  length-framing safe, and byte-exact (golden key, version byte, UTF-8 byte
-  length);
-- UUID-aware id equality for `URN:UUID:`, braces, and upper case;
-- `legacy_key_splits` table (unique, ambiguous, three-way, leading delimiter);
-- derivation scheme classification (v2 / v1 / unknown random);
-- containment: exact pair accepted; four members, three, one, zero, caller not a
-  member, missing mapping, wrong mapping, duplicate member row;
-- reverse mapping rejects the same pair under a different id;
-- `AmbiguousLegacyPair` denied with exactly two members; v2 and unique legacy
-  unaffected; random ids are not mislabelled as ambiguous legacy;
-- quarantine verdict classification;
-- inventory flags a seeded alias, clears a clean project, separates
-  `MissingMapping` from `MessagePartyMismatch`, flags an unexpected reader and an
-  unexpected conversation owner, and never treats an incomplete scan as clean;
-- the offline export parser: healthy export audited clean, missing `complete`
-  rejected, partial export never clean, malformed/unknown/oversized input
-  rejected, row bound enforced;
+- UUID-aware id equality for `URN:UUID:`, braces, and upper case; derivation
+  classification is UUID-aware, so an upper-case legacy id is still flagged;
+- ambiguous legacy denial for both splits of the same key, with exactly two
+  members; v2 and unique legacy unaffected; random ids not mislabelled;
+- inventory: shared id, zero/wrong member sets, members-only/cursor-only/list-only
+  missing mapping, self-pair mapping, cursor target mismatch/missing, conversation
+  owner outside the pair, uppercase ambiguous legacy, manifest mismatch;
+- JSON export: all five tables required, manifest counts validated, duplicate and
+  unknown fields rejected, 16 MiB byte cap checked before parse, row and field
+  bounds enforced, control characters/Unicode/NUL preserved without row splitting,
+  partial export never clean, scoped empty complete export is clean;
 - list truncation is explicit (target mid-page, target at a full-page boundary,
   target at a short-page end, budget ending on a full page).
 
-### Integration (`#[ignore]`, disposable node): 43 passed
+### Integration (`#[ignore]`, disposable node): 48 passed
 
 Run with:
 
@@ -349,8 +465,8 @@ SCYLLA_REPLICATION_FACTOR=1 \
 Covering:
 
 - colliding pairs receive distinct canonical ids and separate membership;
-- a fully merged legacy id (four members) is denied to all four callers and is
-  hidden from the list **through the RPC**;
+- a fully merged legacy id is denied to all callers (bounded fetch reports 3)
+  and is hidden from the list **through the RPC**;
 - the interrupted-backfill merged id (only one pair's members) is denied by
   `AmbiguousLegacyPair` at every RPC: history, pagination, sync, receipts,
   cursor write, list, and write; membership stays at two rows and no message is
@@ -359,11 +475,19 @@ Covering:
   conversation reads, pages, and syncs;
 - existing-row resolution writes no membership; `getsert` refuses to rekey a
   pre-index legacy conversation and leaves no new mapping;
+- the deterministic failpoint race: a legacy/operator insert between the SELECT
+  and the conditional create is preserved; the loser returns it and writes no
+  membership;
 - concurrent `getsert` for one pair converges on one id and one mapping;
+- a corrupted shared random id whose verified peer is the victim refuses a write
+  to the receiver with no message or list side effects;
 - a foreign row fails pagination and sync closed without leaking its id, while
-  history withholds it; a foreign reader's cursor is not returned;
-- a receipt or cursor write pointing at a message whose parties are outside the
-  exact pair is rejected, with no notification to the foreign user.
+  history withholds it;
+- a historical cursor pointing at a foreign older-than-page message is withheld
+  from pagination and sync, while a valid peer cursor remains;
+- a mark-read read-back withholds an older foreign stored cursor that won
+  last-write-wins;
+- a foreign or unprovable `last_message` projection is omitted from the list.
 
 Test cleanup deletes only the exact partitions and keys each test created
 (`dm_lookup` by full pair, members by `(project, conversation, user)`, messages by
@@ -376,16 +500,21 @@ used.
 
 ## 7. Unresolved defects and non-claims
 
-Not fixed or not claimed here:
-
 - **Live routing precedes persistence.** This guard covers authorization and
   storage access; it cannot prove a pre-persistence live frame was never
   emitted. That path needs its own containment decision.
 - **Random legacy ids without a mapping.** A randomly minted legacy id cannot be
-  derived from the pair, so `getsert` cannot detect it; it remains a backfill
-  item and an inventory gap.
-- **`truncated` is not resumable.** The list RPC reports incompleteness but has
-  no continuation token; a future change needs a stable list cursor.
+  derived from the pair, so `getsert` cannot detect it; it may mint a new v2
+  thread while the old random partition remains orphaned. This is a
+  parallel-thread gap, not a no-rekey-all-history guarantee.
+- **Old pods/writers during rollout.** Membership-only old readers still leak
+  merged ids until replaced; old unconditional upserts can overwrite a new
+  mapping. Mixed-version safety is not claimed. Quiesce/replace all pods.
+- **Zero-member history cannot be self-healed.** The backfill copies members from
+  `dm_lookup`; it cannot create a missing `dm_lookup`. Operator reconciliation is
+  required.
+- **`truncated` is not resumable and is mixed-server soft.** Old servers leave it
+  false; false is not proof of completeness.
 - **Production exposure is unknown.** No production read was performed and no
   production scan is claimed.
 - **Gateway follow-ups** (unchanged): `GET /conversations` has no rate limit and

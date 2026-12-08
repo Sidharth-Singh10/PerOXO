@@ -262,7 +262,8 @@ room message cannot be overwritten by a request with no client id, altered
 content/id/timestamp are rejected with zero effects, a valid replay leaves
 exactly one row, a `DIRECT` claim to self creates no identity, and two
 concurrent conflicting claims produce exactly one winner and one
-`AlreadyExists`. Read receipts cover the pending-membership lifecycle: a
+`AlreadyExists`. Read receipts cover the pending/denied lifecycle: a
 receipt before the membership index exists is `Retryable` and notifies nobody,
-the same receipt succeeds once the index exists, and a non-participant of an
-existing conversation is permanently rejected.
+member rows without an exact `dm_lookup` pair are permanently denied, and the
+same receipt succeeds once the exact pair mapping and membership exist. A
+non-participant of an existing conversation is permanently rejected.
