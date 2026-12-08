@@ -1,0 +1,1209 @@
+{
+  "schema_version": "1.0.0",
+  "artifact": "EVALUATION_GATES.json",
+  "campaign_id": "ACC-2026-12-08-001",
+  "generated_date": "2026-12-08",
+  "status": "candidate_engineering_baseline_approved_pre_acceptance",
+  "policy_document": "CHECKPOINT_POLICY.md",
+  "decision": {
+    "engine": "sqlite",
+    "journal_mode": "wal",
+    "synchronous": "normal",
+    "connections": {
+      "writer": 1,
+      "checkpointer": 1,
+      "checkpointer_thread": "dedicated"
+    },
+    "custom_engine_development": "not_pursued",
+    "production_integration": "blocked_until_all_mandatory_gates_pass",
+    "durability_claim": "process_crash_recovery_only_no_power_loss_durability",
+    "acceptance_latency_scope": "local_commit_latency_not_end_to_end"
+  },
+  "authority": {
+    "required_offered_rate_per_s": {
+      "value": 1000,
+      "unit": "offered_admissions_per_s",
+      "authority": "user_mandate_2026-12-08",
+      "owner_design_target_approved": false,
+      "note": "Campaign rate. It is not an owner-approved design target beyond 1000/s; any higher rate requires separate owner approval."
+    },
+    "policy_baseline": {
+      "approver_role": "lead",
+      "may_be_approved_before_acceptance": true,
+      "status": "approved_candidate_baseline"
+    },
+    "performance_targets": {
+      "approver_role": "owner",
+      "may_be_approved_before_acceptance": true,
+      "status": "pending_owner_product_approval",
+      "note": "P-01 through P-08 are provisional engineering assessments reported met/missed. They are not owner product guarantees. Mandatory-only pass is not full acceptance. A material P-01/P-02 failure blocks Phase D; report-only is not a waiver."
+    }
+  },
+  "version_gate": {
+    "minimum_sqlite_version": "3.51.3",
+    "minimum_sqlite_version_number": 3051003,
+    "rationale": "SQLite WAL-reset corruption bug is likely present from 3.7.0 through 3.51.2 and fixed in 3.51.3 (2026-03-13). The bug requires two or more connections on the same WAL file writing or checkpointing at the same instant, which is this design.",
+    "checks": [
+      {
+        "id": "V1",
+        "requirement": "bundled runtime sqlite_version_number >= 3051003, read from the process",
+        "host_sqlite3_allowed": false
+      },
+      {
+        "id": "V2",
+        "requirement": "writer and checkpoint connections report the same sqlite_version() and sqlite_source_id()"
+      },
+      {
+        "id": "V3",
+        "requirement": "backports (3.44.6, 3.50.7) do not satisfy the numeric gate without a new owner-approved policy"
+      },
+      {
+        "id": "V4",
+        "requirement": "record sqlite_source_id(), compile_options, libsqlite3-sys version, Cargo.lock digest before the run"
+      }
+    ],
+    "current_read_only_evidence": {
+      "rusqlite": "0.41.1",
+      "libsqlite3_sys": "0.39.1",
+      "bundled_sqlite_version": "3.54.1",
+      "bundled_sqlite_version_number": 3054001,
+      "evidence_source": "Cargo.lock and generated bindgen constants / release binary strings",
+      "passes_floor": true
+    }
+  },
+  "quantities": {
+    "q1_physical_wal_bytes": {
+      "definition": "stat size of db-wal",
+      "role": "capacity_high_water",
+      "is_backlog": false
+    },
+    "q2_log_frames": {
+      "definition": "second column of PRAGMA wal_checkpoint",
+      "role": "frames_in_wal"
+    },
+    "q3_backlog_frames": {
+      "definition": "log_frames - checkpointed_frames from a PASSIVE call",
+      "role": "checkpoint_backlog",
+      "is_backlog": true
+    },
+    "q3_backlog_bytes": {
+      "definition": "q3_backlog_frames * page_size",
+      "role": "checkpoint_backlog"
+    },
+    "q4_reusable_space": {
+      "definition": "physical_wal_bytes - (log_frames * page_size), approximately",
+      "role": "reuse_headroom_not_free_disk"
+    },
+    "q5_main_db_bytes": {
+      "definition": "stat size of the main database file",
+      "role": "monotonic_db_growth"
+    },
+    "q7_total_fs_bytes": {
+      "definition": "main db + wal + shm + required directory artifacts",
+      "role": "capacity"
+    },
+    "q8_free_fs_bytes": {
+      "definition": "statvfs available bytes on the database filesystem",
+      "role": "reserve_enforcement",
+      "failure_policy": "fail_closed"
+    },
+    "q6_retained_envelope_bytes": {
+      "definition": "SUM(payload_bytes) WHERE envelope IS NOT NULL; all retained states, including admitted, persisted-not-published, published-not-reclaimed, and quarantined",
+      "role": "retained_envelope_bytes",
+      "quarantine_reported_separately_optional": true
+    }
+  },
+  "policy_defaults": {
+    "frozen_per_campaign": true,
+    "page_size_bytes": 4096,
+    "passive_interval_backlog_ms": 100,
+    "passive_interval_idle_ms": 500,
+    "soft_backlog_bytes": 8388608,
+    "hard_backlog_bytes": 67108864,
+    "resume_backlog_bytes": 33554432,
+    "physical_wal_soft_bytes": 67108864,
+    "physical_wal_hard_bytes": 268435456,
+    "physical_wal_is_backlog": false,
+    "physical_hard_alone_pauses_admission": false,
+    "journal_size_limit_bytes": 67108864,
+    "journal_size_limit_is_active_cap": false,
+    "checkpoint_busy_timeout_ms": 100,
+    "writer_busy_timeout_ms": 50,
+    "writer_busy_max_attempts": 2,
+    "full_escalation_min_backlog_bytes": 67108864,
+    "full_escalation_min_starvation_ms": 1000,
+    "full_escalation_min_interval_ms": 10000,
+    "restart_min_interval_ms": 5000,
+    "restart_requires_complete_checkpoint": true,
+    "restart_on_soft_threshold": false,
+    "truncate_during_load": false,
+    "checkpoint_event_ring_capacity": 20000,
+    "ordinary_read_txn_max_ms": 100,
+    "deliberate_reader_holds_ms": [
+      5000,
+      30000
+    ],
+    "reserve": {
+      "safety_reserve_bytes": 536870912,
+      "safety_floor_bytes": 536870912,
+      "completion_reserve_floor_bytes": 16777216,
+      "completion_reserve_preregistered_bytes": 134217728,
+      "reserve_total_min_bytes": 553648128,
+      "reserve_total_preregistered_bytes": 671088640,
+      "completion_reserve_derivation": "SQLite completion page/WAL/sync amplification over the bounded accepted-but-unsettled set plus completion-batch budget; custom MAX_SETTLE_FRAME/16710 is not used",
+      "custom_frame_constant_used": false,
+      "completion_reserve_proof_required_before_freeze": true,
+      "if_proof_exceeds_preregistered": "raise reserve before run; do not shrink completion batch after observing results",
+      "implementation_must_match_frozen_reserve": true,
+      "current_core_config_note": "Core config must be changed from 16 MiB completion/528 MiB total to the frozen 128 MiB/640 MiB before acceptance; otherwise the run is invalid.",
+      "outstanding_work_reserve_candidate_bytes": 67108864,
+      "completion_batch_budget_bytes": 33554432,
+      "completion_reserve_slack_bytes": 33554432,
+      "reserve_model_status": "pending_core_cost_model_verification",
+      "reserve_covers_bounded_outstanding_set_not_one_batch": true,
+      "if_cost_bound_not_established": "mandatory_gate_fails",
+      "candidate_finite_caps": {
+        "max_storage_bytes": 8589934592,
+        "max_identities": 3000000
+      }
+    },
+    "storage": {
+      "storage_check_interval_max_admissions": 256,
+      "writer_queue_depth_max": 1024,
+      "overshoot_max_bytes": 67108864,
+      "max_admit_bytes": 16710,
+      "max_admit_is_completion_frame": false
+    },
+    "retained_envelope": {
+      "cap_bytes": 67108864,
+      "definition": "SUM(payload_bytes) WHERE envelope IS NOT NULL; all retained states, including admitted, persisted-not-published, published-not-reclaimed, and quarantined",
+      "includes_quarantine": true,
+      "bound_transactionally": true
+    }
+  },
+  "workload": {
+    "warmup_s": 30,
+    "measurement_min_s": 1800,
+    "required_offered_rate_per_s": 1000,
+    "config_exploration": {
+      "short_repetitions": 3,
+      "short_rep_duration_s_range": [
+        120,
+        300
+      ],
+      "interleaved_and_randomized": true,
+      "diagnostic_only": true,
+      "acceptance_run_after_freeze": true
+    },
+    "duplicate_injection_fraction": 0.02,
+    "heavy_duplicate_fraction": 0.2,
+    "readers": {
+      "ordinary_max_ms": 100,
+      "long_holds_ms": [
+        5000,
+        30000
+      ],
+      "network_io_inside_txn": false
+    },
+    "cells_required": [
+      "sustained_1000_per_s",
+      "ordinary_readers",
+      "heavy_duplicate_20pct",
+      "long_reader_5s",
+      "long_reader_30s",
+      "completion_batches",
+      "no_reclaim_control",
+      "backlog_injection_and_drain",
+      "disk_pressure",
+      "recovery_1m_identities",
+      "crash_oracle_boundary_exact",
+      "crash_oracle_boundary_random",
+      "checkpoint_hammer_stress"
+    ]
+  },
+  "metrics": [
+    {
+      "id": "M-01",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "bundled_runtime_version",
+      "target": ">= 3.51.3",
+      "comparator": "gte",
+      "unit": "sqlite_version_number",
+      "measurement": "process sqlite_version_number plus sqlite_version() and sqlite_source_id() from both connections",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-02",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "crash_oracle_violations",
+      "target": {
+        "oracle_violations": 0,
+        "uuid_mismatches": 0,
+        "payload_byte_mismatches": 0,
+        "completion_proof_missing": 0
+      },
+      "comparator": "eq_zero",
+      "unit": "violations",
+      "measurement": "strong external oracle per section crash_oracle; every kill and every run counts",
+      "failure_action": "invalidate_gate_stop_investigate"
+    },
+    {
+      "id": "M-03",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "identity_correctness",
+      "target": {
+        "second_canonical_ids": 0,
+        "torn_records_exposed": 0,
+        "unproven_reclaims": 0
+      },
+      "comparator": "eq_zero",
+      "measurement": "exact-scope lookup, UUID and payload comparison, completion proof, reclaim audit",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-04",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "acceptance_durability_boundary",
+      "target": {
+        "accepted_without_commit_return": 0,
+        "persisted_without_db_proof": 0,
+        "successful_commit_required_for_new_acceptance": true,
+        "ambiguous_error_readback_duplicate_is_not_failed_commit_ack": true,
+        "resolved_identity_after_readback_not_counted_as_accepted": true
+      },
+      "comparator": "eq_zero",
+      "measurement": "accepted only after COMMIT returned; Persisted only after confirmed DB proof; labels kept separate",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-05",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "typed_rejections_only",
+      "target": "all rejections in {busy, backpressure, capacity, storage_unknown, invalid}",
+      "comparator": "set_complete",
+      "measurement": "rejection counters and logs; no unknown error class",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-06",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "disk_reserve_and_fail_closed",
+      "target": {
+        "free_below_safety_floor_samples": 0,
+        "statvfs_failure_treated_as_ok": 0
+      },
+      "comparator": "eq_zero",
+      "measurement": "sampled free space on the database filesystem plus injected statvfs failure test",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-07",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "checkpoint_policy_compliance",
+      "target": {
+        "max_backlog_bytes_lte": "hard_backlog_bytes + preregistered_overshoot",
+        "restart_on_soft_count": 0,
+        "truncate_during_load_count": 0,
+        "full_escalations_per_10s_lte": 1
+      },
+      "comparator": "all_conditions",
+      "measurement": "checkpoint event stream with mode, busy, log_frames, done, backlog bytes, physical bytes, timestamps",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-08",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "reader_starvation_drain",
+      "target": {
+        "accepted_data_discarded": 0,
+        "backlog_after_reader_release_lte_resume_within_s": 60
+      },
+      "comparator": "all_conditions",
+      "measurement": "5s and 30s reader cells; backlog sampled until resume; late arrivals recorded",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-09",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "recovery_no_full_ram_index",
+      "target": {
+        "full_ram_identity_index_built": false,
+        "rss_scales_with_identity_count": false,
+        "identity_count_verified": true,
+        "pending_obligations_verified": true,
+        "no_o_n_startup_index_or_materialized_identity_table": true,
+        "bounded_cache_warming_permitted": true,
+        "numeric_rss_budget": "P-05"
+      },
+      "comparator": "boolean",
+      "measurement": "1,000,000-identity recovery; RSS at 10k, 100k, 1M; recovery time-to-open and first-admit",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-10",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "bounded_retained_envelope_and_finite_capacity",
+      "target": {
+        "identity_cap_typed_rejection_exercised": true,
+        "capacity_model_documented": true,
+        "identity_db_growth_is_not_claimed_bounded": true,
+        "indefinite_identity_retention_allowed": true,
+        "total_identity_db_bounded_forever": false,
+        "stuck_persisted_payload_included": true,
+        "retained_envelope_bytes_bounded_by_config": true,
+        "retained_envelope_bytes_definition": "SUM(payload_bytes) WHERE envelope IS NOT NULL; all retained states, including admitted, persisted-not-published, published-not-reclaimed, and quarantined",
+        "published_not_reclaimed_envelope_included": true,
+        "quarantine_envelope_bytes_may_be_reported_separately": true,
+        "all_nonnull_envelope_bytes_included": true,
+        "quarantine_included": true,
+        "bound_transactionally": true
+      },
+      "comparator": "boolean",
+      "measurement": "reclaim audit, stuck-state-2 accounting, capacity preflight, forced cap cell",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-11",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "completion_and_reclaim_correctness",
+      "target": {
+        "completion_proof_missing": 0,
+        "reclaim_before_published_proof": 0,
+        "payload_bytes_lost_after_reclaim": 0,
+        "identity_rows_removed_by_reclaim": 0,
+        "duplicate_resettle_conflicts": 0,
+        "crash_during_completion_or_reclaim_failures": 0,
+        "quarantined_payload_discarded": 0,
+        "payload_loss_scope": "unproven_or_needed_bytes_only",
+        "proven_reclaimable_payload_deletion_is_not_a_violation": true
+      },
+      "comparator": "eq_zero",
+      "measurement": "completion binding verification; idempotent re-settle; reclaim only after published proof; crash during completion and reclaim; quarantine retention",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-12",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "sustained_measurement_and_harness_memory",
+      "target": {
+        "measurement_window_s": 1800,
+        "per_window_s": 1,
+        "window_count": 1800,
+        "missing_windows": 0,
+        "outside_cohort_min_samples": 1000,
+        "per_checkpoint_distribution_reported": true,
+        "per_checkpoint_backlog_after_reported": true,
+        "per_checkpoint_busy_reported": true,
+        "late_drain_measured": true,
+        "harness_rss_peak_kib_lte": 262144,
+        "harness_samples_streamed": true,
+        "checkpoint_event_scan_complexity": "O(n + m)",
+        "ultra_fast_checkpoint_cohort_incomplete_not_forced": true,
+        "do_not_add_artificial_checkpoint_stalls": true,
+        "supplemental_prereg_duration_independent_count_allowed": true,
+        "checkpoint_cohort_incomplete_allowed": true,
+        "checkpoint_cohort_target_samples": 1000,
+        "checkpoint_cohort_target_is_not_forced_gate": true,
+        "do_not_change_checkpoint_cohort_target_samples_post_run": true
+      },
+      "comparator": "all_conditions",
+      "measurement": "1800 s acceptance cell: 1800 one-second windows; per-checkpoint p50/p95/p99/max; checkpoint-overlap and outside cohorts; harness VmHWM; streamed samples",
+      "failure_action": "invalidate_measurement_stop_investigate"
+    },
+    {
+      "id": "M-13",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "finite_capacity_projection",
+      "target": {
+        "growth_slope_measured_between_identities": [
+          100000,
+          1000000
+        ],
+        "growth_slope_bytes_per_identity_reported": true,
+        "projected_rejection_identity_count_reported": true,
+        "projection_uses_measured_slope": true,
+        "capacity_rejection_before_reserve_breach": true,
+        "known_keys_resolve_at_cap": true,
+        "no_eviction_at_cap": true,
+        "total_identity_db_bounded_forever": false
+      },
+      "comparator": "all_conditions",
+      "measurement": "main-DB growth between 100k and 1M identities at steady-state reclaim; capacity formula; forced-cap cell",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-14",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "maintenance_interference_cohort",
+      "target": {
+        "separate_operation_cohorts": [
+          "reclaim",
+          "identity_status_projection",
+          "incremental_vacuum"
+        ],
+        "maintenance_total_reported": true,
+        "admission_latency_during_each_operation_reported": true,
+        "operation_duration_p50_p95_p99_max_reported": true,
+        "incremental_vacuum_pages_reported": true,
+        "maintenance_not_inside_admission_transaction": true,
+        "maintenance_cost_not_hidden_in_admission_latency": true,
+        "maintenance_disabled_control_reported": true
+      },
+      "comparator": "all_conditions",
+      "measurement": "separate cohorts for reclaim, identity-status projection and incremental vacuum on the writer, with admission latency during each operation and a maintenance-disabled control",
+      "failure_action": "invalidate_measurement_stop_investigate"
+    },
+    {
+      "id": "M-15",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "bounded_shutdown_wait",
+      "target": {
+        "shutdown_deadline_ms": 500,
+        "max_shutdown_wait_ms_lte": 500,
+        "checkpoint_busy_wait_reported": true,
+        "worker_join_ms_reported": true,
+        "admission_drain_ms_reported": true,
+        "worker_stop_slice_ms": 20,
+        "shutdown_deadline_exceeded_count": 0,
+        "docs_assertion_matches_measurement": true,
+        "checkpoint_busy_timeout_ms": 100
+      },
+      "comparator": "all_conditions",
+      "measurement": "close path: admission drain, checkpoint busy wait, worker join and total shutdown wait; compare against the documented bound",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-16",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "outstanding_work_cost_bound",
+      "target": {
+        "outstanding_work_charge_defined": true,
+        "charge_includes_fixed_metadata_and_page_amplification": true,
+        "charge_is_not_raw_payload_only": true,
+        "quarantine_not_free_until_complete": true,
+        "charge_retained_until_proof_or_reclaim": true,
+        "bounded_outstanding_set": true,
+        "max_outstanding_charge_bytes_proven": true,
+        "completion_reserve_covers_outstanding_plus_batch": true,
+        "outstanding_work_reserve_candidate_bytes": 67108864,
+        "completion_batch_budget_bytes": 33554432,
+        "completion_reserve_slack_bytes": 33554432,
+        "completion_reserve_preregistered_bytes": 134217728,
+        "config_validates_retained_envelope_and_outstanding_charge_coupling": true,
+        "candidate_finite_cap_bytes": 8589934592,
+        "candidate_finite_identity_cap": 3000000,
+        "if_cost_bound_not_established": "mandatory_gate_fails"
+      },
+      "comparator": "all_conditions",
+      "measurement": "bounded accepted-unsettled set: transactional O(1) retained-envelope cap 64 MiB plus conservative outstanding-work charge/count including fixed metadata and page amplification, not raw payload. Review reproductions: 50k*500 B settle WAL 34.9 MiB; 5000*16 KiB settle 78.4 MiB; pending cap up to 8 GiB. Exact cost model pending core verification.",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "M-17",
+      "class": "mandatory",
+      "owner_decision_required": false,
+      "name": "structural_query_plan_validation",
+      "target": {
+        "maintain_1m_query_plan_inspected": true,
+        "reclaim_1m_query_plan_inspected": true,
+        "transitional_status_update_plan_inspected": true,
+        "no_full_table_scan_on_maintain_or_reclaim": true,
+        "indexes_present_for_status_and_stream_watermark": true,
+        "structural_validation_before_30min": true,
+        "evidence_retained": true,
+        "observed_baseline_maintain_1m_ms": 700,
+        "observed_baseline_reclaim_1m_ms": 68
+      },
+      "comparator": "all_conditions",
+      "measurement": "EXPLAIN QUERY PLAN on maintain, reclaim and transitional status updates at 1M identities; observed baselines 700 ms maintain and 68 ms reclaim are descriptive, not pass thresholds",
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "P-01",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "admission_latency",
+      "target": {
+        "p50_ms_lt": 0.5,
+        "p95_ms_lt": 1.0,
+        "p99_ms_lt": 2.0
+      },
+      "comparator": "lt",
+      "unit": "ms",
+      "measurement": "commit_returned - intended, 1000 offered/s, 30s warmup, >=1800s measured, open loop",
+      "failure_action": "report_provisional_miss_no_relaxation",
+      "note": "Local admission latency, not end-to-end."
+    },
+    {
+      "id": "P-02",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "checkpoint_cohort_and_worst_window",
+      "target": {
+        "measurement_window_s": 1800,
+        "per_window_s": 1,
+        "window_count": 1800,
+        "overlap_p99_ms_lte_outside_p99_plus_ms": 1.0,
+        "per_1s_window_p99_ms_lte": 2.0,
+        "max_sample_ms_lte": 20.0,
+        "checkpoint_cohort_p50_p95_p99_max_reported": true,
+        "outside_cohort_p50_p95_p99_max_reported": true,
+        "per_checkpoint_distribution_reported": true
+      },
+      "comparator": "all_conditions",
+      "unit": "ms",
+      "measurement": "checkpoint-overlap vs outside cohorts; per-1s window distribution and max; schedule slip cohort; late drain",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    },
+    {
+      "id": "P-03",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "throughput_completion",
+      "target": {
+        "successful_resolve_fraction_gte": 0.995,
+        "duplicates_count_as_successful_resolves": true,
+        "novel_throughput_reported_separately": true,
+        "fixture_duplicate_fraction": 0.02,
+        "novel_expected_per_s_at_1000_offered": 980,
+        "novel_980_per_s_is_not_a_99_5_percent_failure": true
+      },
+      "comparator": "gte",
+      "unit": "accepted_over_offered",
+      "measurement": "accepted/offered over measured window; typed rejections broken out",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    },
+    {
+      "id": "P-04",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "cpu",
+      "target": {
+        "core_utilization_lte": 0.5,
+        "microseconds_per_accepted_lte": 300,
+        "cpu_per_admit_ratio_500_to_1000_lte": 1.5,
+        "cpu_partitions_reported": {
+          "writer_only": true,
+          "producer_harness": true,
+          "oracle": true
+        },
+        "no_adjusted_subtraction_hiding_overhead": true
+      },
+      "comparator": "all_conditions",
+      "measurement": "cgroup/proc CPU time, not ticks-as-percent; include writer and checkpointer",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    },
+    {
+      "id": "P-05",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "rss",
+      "target": {
+        "peak_at_1m_identities_kib_lte": 163840,
+        "growth_10k_to_1m_kib_lte": 65536
+      },
+      "comparator": "all_conditions",
+      "unit": "KiB",
+      "measurement": "VmHWM at 1 Hz; harness RSS reported separately",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    },
+    {
+      "id": "P-06",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "storage_scaling",
+      "target": {
+        "identity_db_growth_slope_bytes_per_identity_lte": 2048,
+        "wal_high_water_bytes_lte": 268435456,
+        "total_fs_bytes_lte_provisioned": true,
+        "projected_rejection_identity_count_reported": true,
+        "retained_envelope_bytes_lte": 67108864,
+        "retained_envelope_bytes_definition": "SUM(payload_bytes) WHERE envelope IS NOT NULL; all retained states, including admitted, persisted-not-published, published-not-reclaimed, and quarantined",
+        "quarantine_envelope_bytes_may_be_reported_separately": true
+      },
+      "comparator": "all_conditions",
+      "measurement": "per-file before/after, WAL high-water, pending payload, identity count, provisioned capacity",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    },
+    {
+      "id": "P-07",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "recovery_time_1m",
+      "target": {
+        "time_to_open_s_lte": 30,
+        "time_to_first_admit_reported": true,
+        "full_count_reported": true
+      },
+      "comparator": "all_conditions",
+      "unit": "s",
+      "measurement": "fresh process on a 1,000,000-identity database; open, first admit, and full count reported separately",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    },
+    {
+      "id": "P-08",
+      "class": "provisional",
+      "owner_decision_required": true,
+      "name": "drain_and_schedule_slip",
+      "target": {
+        "late_drain_s_lte": 5,
+        "schedule_slip_p99_ms_lte": 1.0,
+        "per_1s_windows_strict": true,
+        "host_noise_miss_retained": true,
+        "no_window_trimming_or_reclassification": true
+      },
+      "comparator": "all_conditions",
+      "measurement": "post-window drain duration and late completion count; intended-to-enqueued slip p99",
+      "failure_action": "report_provisional_miss_no_relaxation"
+    }
+  ],
+  "gates": [
+    {
+      "id": "G-VERSION",
+      "severity": "mandatory",
+      "all_of": [
+        "M-01"
+      ],
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "G-CORRECTNESS",
+      "severity": "mandatory",
+      "all_of": [
+        "M-02",
+        "M-03",
+        "M-04",
+        "M-05",
+        "M-11"
+      ],
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "G-STORAGE",
+      "severity": "mandatory",
+      "all_of": [
+        "M-06",
+        "M-10",
+        "M-13",
+        "M-16",
+        "M-17"
+      ],
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "G-CHECKPOINT",
+      "severity": "mandatory",
+      "all_of": [
+        "M-07",
+        "M-08"
+      ],
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "G-MEASUREMENT",
+      "severity": "mandatory",
+      "all_of": [
+        "M-12",
+        "M-14",
+        "M-15"
+      ],
+      "failure_action": "invalidate_measurement_stop_investigate"
+    },
+    {
+      "id": "G-RECOVERY",
+      "severity": "mandatory",
+      "all_of": [
+        "M-09"
+      ],
+      "failure_action": "stop_campaign_no_integration"
+    },
+    {
+      "id": "G-PERFORMANCE",
+      "severity": "provisional",
+      "all_of": [
+        "P-01",
+        "P-02",
+        "P-03"
+      ],
+      "failure_action": "report_no_relaxation_no_integration"
+    },
+    {
+      "id": "G-RESOURCE",
+      "severity": "provisional",
+      "all_of": [
+        "P-04",
+        "P-05",
+        "P-06"
+      ],
+      "failure_action": "report_no_relaxation_no_integration"
+    },
+    {
+      "id": "G-DRAIN",
+      "severity": "provisional",
+      "all_of": [
+        "P-07",
+        "P-08"
+      ],
+      "failure_action": "report_no_relaxation_no_integration"
+    }
+  ],
+  "crash_oracle": {
+    "process_model": "external parent process writes an fsync'd acknowledgement log and SIGKILLs the child",
+    "record_per_ack": {
+      "client_key": "exact scope",
+      "canonical_uuid": "server_message_id bytes",
+      "payload": "full bytes plus length plus sha256, verified by re-reading stored bytes",
+      "completion_state": "one of admitted, persisted, published",
+      "publication_proof": "required when the ack claims completion"
+    },
+    "audit_requirements": [
+      "compare full stored payload bytes, not only a fingerprint",
+      "compare canonical UUID and exact scope identity",
+      "prove completion state for acknowledged rows",
+      "prove no second canonical id for one client key",
+      "no torn record exposed",
+      "reclaim only after completion proof"
+    ],
+    "kill_labels": {
+      "boundary_exact": "deterministic boundary; may claim exact boundary coverage",
+      "boundary_random": "random time/offset; must not be described as exact boundary coverage"
+    },
+    "checkpoint_hammer": {
+      "enabled": true,
+      "label": "wal_reset_stress_not_production_policy",
+      "required": true
+    },
+    "violation_effect": "any violation invalidates the gate; no averaging, no retry-until-clean",
+    "oracle_certification_status": "pending_fresh_independent_review_and_runtime",
+    "code_inspection_is_certification": false
+  },
+  "provenance": {
+    "required_before_first_acceptance_measurement": true,
+    "fields": {
+      "configuration_bundle_sha256": "canonical JSON of every policy value in this file and the policy document",
+      "source_manifest_sha256": "hash over the actual source tree, including untracked files",
+      "binary_sha256": [
+        "bench",
+        "crash_oracle",
+        "harness_helpers_actually_executed"
+      ],
+      "dependency_artifacts": {
+        "cargo_lock_sha256": "required",
+        "rusqlite_version": "required",
+        "libsqlite3_sys_version": "required",
+        "sqlite_source_id": "required at runtime",
+        "amalgamation_or_crate_archive_sha256": "required"
+      },
+      "fixture": {
+        "seed": "required",
+        "count": "required",
+        "payload_size_histogram": "required",
+        "stream_counts": "required",
+        "content_sha256": "required"
+      },
+      "commands_and_toolchain": {
+        "exact_command_lines": "required",
+        "rustc_version": "required",
+        "target_triple": "required",
+        "kernel": "required",
+        "filesystem_and_mount": "required",
+        "host_before_after": "required",
+        "cgroup_cpu": "required"
+      }
+    },
+    "source_identity_rule": "sqlite-journal is untracked in the repository; a Git commit hash of the surrounding tree is not a valid source identity for it. Use source_manifest_sha256.",
+    "invalid_cell_rule": "missing or non-reproducible provenance invalidates the cell; re-run it and do not cite it."
+  },
+  "immutability": {
+    "freeze_before_run": true,
+    "frozen_sha256": null,
+    "frozen_at_utc": null,
+    "no_revision_after_observed_numbers": true,
+    "failure_protocol": "open a new campaign id with a new frozen hash and a written rationale; keep the failed record",
+    "target_changes": "only before the run, with an approval record and a new hash",
+    "freeze_status": "not_yet_frozen",
+    "frozen_artifact_must_match_implementation": true,
+    "approved_threshold_revision": 4,
+    "threshold_changes_require_lead_request": true
+  },
+  "stop_rules": {
+    "mandatory_failure": "stop, report evidence, propose the smallest fix, do not integrate, do not relax, do not switch to a custom engine",
+    "provisional_miss_without_owner_approval": "report as unapproved, not as pass and not as a release decision",
+    "missing_provenance": "invalidate cell and re-run",
+    "production_phase_d": "blocked until every mandatory gate passes on the frozen configuration"
+  },
+  "approvals": {
+    "policy_baseline": {
+      "required_role": "lead",
+      "may_be_given_before_acceptance": true,
+      "status": "approved_candidate_baseline",
+      "approved_by": "lead",
+      "approved_at_utc": null,
+      "scope": "candidate_engineering_baseline_not_production_guarantee",
+      "implementation_must_match_frozen_artifact": true,
+      "threshold_basis_revision": 4,
+      "campaign_measurements_completed": false
+    },
+    "performance_targets": {
+      "required_role": "owner",
+      "may_be_given_before_acceptance": true,
+      "status": "pending_owner_product_approval",
+      "approved_by": null,
+      "approved_at_utc": null,
+      "note": "P-01 through P-08 are provisional engineering assessments. They are reported met/missed even without owner approval. Mandatory-only pass is not full acceptance. A material P-01/P-02 miss blocks Phase D; report-only is not a waiver. The 1000/s rate is a user mandate, not this approval.",
+      "engineering_assessment": "report_met_or_missed",
+      "not_product_guarantee": true
+    },
+    "production_integration": {
+      "required_role": "owner",
+      "status": "blocked",
+      "approved_by": null,
+      "approved_at_utc": null
+    }
+  },
+  "review_findings": {
+    "document": "CHECKPOINT_POLICY.md",
+    "section": "13",
+    "core_review_basis": {
+      "path": "sqlite-journal/src",
+      "source_manifest_sha256": "84bfb66476a8a0c1cb30e61be51045c89c689523c19e0d0431052e87ca578171",
+      "reviewed_date": "2026-12-08",
+      "method": "read-only source review; no tests run",
+      "note": "If this manifest changes, re-review statuses before citing them."
+    },
+    "corrected": [
+      "C1",
+      "C2",
+      "C3",
+      "C4",
+      "C5",
+      "C6",
+      "C7",
+      "C8",
+      "C9",
+      "C10",
+      "C12",
+      "C14",
+      "C15",
+      "C16",
+      "C17",
+      "C19",
+      "C20",
+      "C21"
+    ],
+    "corrected_policy": [
+      "C13"
+    ],
+    "active": [
+      "C11",
+      "R1",
+      "R2",
+      "R3"
+    ],
+    "must_fix_before_acceptance": [
+      "C11"
+    ],
+    "implemented_pending_certification": [
+      "C18"
+    ],
+    "all_clear": false,
+    "active_preacceptance_blockers": [
+      {
+        "id": "R1",
+        "scope": "maintain O(N) scan at 1M; observed 700 ms",
+        "required": "index plan and transitional status update; structural query-plan validation before 30 min",
+        "status": "active"
+      },
+      {
+        "id": "R2",
+        "scope": "reclaim at 1M; observed 68 ms",
+        "required": "index plan validation; no full scan",
+        "status": "active"
+      },
+      {
+        "id": "R3",
+        "scope": "reserve one completion batch cannot cover unbounded accepted-unsettled work; review reproductions 50k*500 B -> 34.9 MiB settle WAL, 5000*16 KiB -> 78.4 MiB, pending cap up to 8 GiB",
+        "required": "bounded outstanding-work charge/count with fixed metadata and page amplification; 128 MiB completion reserve pending core cost model",
+        "status": "active"
+      }
+    ]
+  },
+  "revision": {
+    "rev": 6,
+    "prior_rev": 5,
+    "date": "2026-12-08",
+    "status": "awaiting_core_cost_model_before_final_freeze",
+    "rationale": "Resource review reproduced that a single completion batch cannot cover unbounded accepted-but-unsettled work: 50k*500 B settle WAL was 34.9 MiB and 5000*16 KiB settle was 78.4 MiB against an up-to-8 GiB pending cap. Revised the preregistered safety proposal to a bounded outstanding-work charge plus completion-batch budget: 128 MiB completion reserve + 512 MiB safety = 640 MiB total, with 64 MiB overshoot. The exact cost model remains pending core verification; if it cannot be established, M-16 fails. Added structural query-plan validation for R1/R2. No acceptance has run and provisional latency budgets are unchanged.",
+    "numeric_changes": [
+      {
+        "path": "policy_defaults.reserve.completion_reserve_preregistered_bytes",
+        "from": 33554432,
+        "to": 134217728,
+        "reason": "One completion batch is not the bound. 128 MiB = 64 MiB candidate maximum outstanding accepted-unsettled charge + 32 MiB completion-batch budget + 32 MiB conservative slack; exact model pending core verification."
+      },
+      {
+        "path": "policy_defaults.reserve.reserve_total_preregistered_bytes",
+        "from": 570425344,
+        "to": 671088640,
+        "reason": "512 MiB safety + 128 MiB completion. The 528 MiB absolute floor is retained; the 640 MiB total is a pre-freeze safety proposal pending the core cost model."
+      }
+    ],
+    "approved_threshold_revision": 4,
+    "proposed_safety_revision": 6,
+    "campaign_measurements_completed": false,
+    "final_freeze_blocked_by": [
+      "R1",
+      "R2",
+      "R3",
+      "core_cost_model"
+    ],
+    "safety_floor_changed": false,
+    "safety_floor_note": "Safety reserve remains 512 MiB and the absolute total reserve floor remains 528 MiB. Revision 6 raises only the preregistered completion reserve from 32 to 128 MiB, pending core cost-model verification; no safety floor was lowered.",
+    "no_threshold_changes_without_lead_request": true
+  },
+  "campaign_pass_conditions": {
+    "acceptance_run": {
+      "warmup_s": 30,
+      "measurement_window_s": 1800,
+      "per_window_s": 1,
+      "required_offered_rate_per_s": 1000,
+      "fresh_database_directory": true,
+      "frozen_configuration": true,
+      "frozen_artifact_must_match_implementation": true,
+      "window_count": 1800
+    },
+    "mandatory": {
+      "all_mandatory_metrics_pass": true,
+      "metric_ids": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04",
+        "M-05",
+        "M-06",
+        "M-07",
+        "M-08",
+        "M-09",
+        "M-10",
+        "M-11",
+        "M-12",
+        "M-13",
+        "M-14",
+        "M-15",
+        "M-16",
+        "M-17"
+      ],
+      "zero_oracle_violations": true,
+      "zero_completion_or_reclaim_violations": true,
+      "zero_missing_windows": true,
+      "harness_rss_peak_kib_lte": 262144
+    },
+    "provisional": {
+      "metric_ids": [
+        "P-01",
+        "P-02",
+        "P-03",
+        "P-04",
+        "P-05",
+        "P-06",
+        "P-07",
+        "P-08"
+      ],
+      "no_relaxation_after_observation": true,
+      "report_met_or_missed": true,
+      "not_owner_product_guarantee": true,
+      "mandatory_only_is_not_full_acceptance": true,
+      "material_provisional_latency_failure_blocks_phase_d": true,
+      "owner_product_approval_required": true,
+      "unapproved_target_effect": "reported_met_or_missed_not_product_guarantee"
+    },
+    "storage_scope": {
+      "wal_backlog_bounded": true,
+      "reserve_bounded": true,
+      "total_identity_db_bounded_forever": false,
+      "identity_retention_may_be_indefinite": true,
+      "finite_capacity_ends_in_typed_rejection": true,
+      "retained_envelope_bytes_includes_quarantine": true,
+      "retained_envelope_bytes_includes_persisted_not_published": true,
+      "storage_acceptance_is_not_integrated_production_ready": true,
+      "retained_envelope_bounded": true,
+      "integration_gates_not_satisfied_by_storage": [
+        "G-AUTHORITY",
+        "G-SYNC",
+        "G-SECURITY",
+        "G-ACTOR"
+      ]
+    },
+    "on_failure": "stop_investigate_no_integration_no_relaxation_no_custom_fallback"
+  },
+  "conceptual_limitations": [
+    {
+      "id": "L-01",
+      "text": "synchronous=NORMAL survives an application crash and is corruption-safe in WAL mode; it may lose committed transactions after power loss or a hard reset. No power-loss durability is claimed."
+    },
+    {
+      "id": "L-02",
+      "text": "Accepted means the local COMMIT returned. It is not live delivery, not DB-confirmed Persisted, and not end-to-end latency."
+    },
+    {
+      "id": "L-03",
+      "text": "Identity retention may be indefinite; no mandatory gate requires total identities, total main-DB bytes, or total filesystem storage to be bounded forever. Growth is linear in new identities and ends in typed capacity rejection at finite provisioned capacity."
+    },
+    {
+      "id": "L-04",
+      "text": "Reclamation removes published payload bytes only. It never removes identity rows, stream counters, or the authority row; quarantined and persisted-not-published envelopes remain in the retained-envelope bound."
+    },
+    {
+      "id": "L-05",
+      "text": "Physical WAL bytes are reusable capacity and high-water, not backlog. A large WAL file with zero uncheckpointed frames is healthy."
+    },
+    {
+      "id": "L-06",
+      "text": "journal_size_limit is a truncation-at-commit/reset hint, not an active WAL hard cap."
+    },
+    {
+      "id": "L-07",
+      "text": "PASSIVE is best-effort. done<log is starvation even when busy=0; a long reader can pause admission, but accepted work is never discarded."
+    },
+    {
+      "id": "L-08",
+      "text": "Admission latency targets are provisional engineering assessments. They are reported met/missed, not as owner product guarantees; the 1000/s rate is a user mandate, not owner product approval."
+    },
+    {
+      "id": "L-09",
+      "text": "The crash oracle covers process crash and WAL-reset stress, not power loss. Random-time or random-offset kills are labeled boundary-random and do not claim exact boundary coverage."
+    },
+    {
+      "id": "L-10",
+      "text": "No production integration or production-quality Phase D is authorized until every mandatory gate passes on the frozen artifact. A failed gate stops and investigates; it does not relax the gate and does not revive the custom engine."
+    },
+    {
+      "id": "L-11",
+      "text": "CPU, RSS, storage, and recovery results are host- and filesystem-dependent. They are reported with provenance and are not generalized to other hardware."
+    },
+    {
+      "id": "L-12",
+      "text": "A provisional miss is reported even without owner approval; it is never silently relaxed or recast as a pass."
+    },
+    {
+      "id": "L-13",
+      "text": "Retained envelope bytes include every non-NULL envelope in every state, including quarantined and persisted-not-published rows. Quarantine bytes may be reported separately but are never excluded from the bound."
+    },
+    {
+      "id": "L-14",
+      "text": "The completion reserve is SQLite-specific page/WAL/sync amplification over a bounded accepted-unsettled set, not a custom-frame or one-batch constant. The absolute reserve floor is 528 MiB; the preregistered total is 640 MiB (128 MiB completion + 512 MiB safety) pending the core cost model, and it may rise but never shrink the completion batch after results."
+    },
+    {
+      "id": "L-15",
+      "text": "Storage acceptance is not integrated production readiness. G-AUTHORITY, G-SYNC, G-SECURITY and G-ACTOR remain separate integration gates; they do not require implementation during Phase A-C, but no storage pass authorizes integrated production."
+    },
+    {
+      "id": "L-16",
+      "text": "The reserve covers a bounded accepted-unsettled set, not one completion batch, and is not proof that completion always succeeds. External disk consumers, filesystem failure and power loss are outside its assumptions. On a typed full condition, accepted work is retained and retryable after space resumes; it is never discarded."
+    }
+  ],
+  "clarifications": [
+    {
+      "id": "CL-01",
+      "metric": "M-11",
+      "text": "M-11 payload_bytes_lost_after_reclaim=0 counts only unproven or still-needed payload bytes. Intentional deletion of payload that is proven reclaimable/published is not a violation; reclaim still requires published proof and identity retention."
+    },
+    {
+      "id": "CL-02",
+      "metric": "M-09",
+      "text": "M-09 rss_scales_with_identity_count=false means recovery does not build an O(N) in-RAM identity index or materialized identity table. Bounded cache warming and normal page-cache growth are permitted; the numeric RSS budget is P-05."
+    },
+    {
+      "id": "CL-03",
+      "metric": "M-04",
+      "text": "M-04 accepts only a successful COMMIT for a new acceptance. An ambiguous commit error read back through a successful read transaction may resolve to a duplicate and be returned to the client; that retry resolution is not counted as a successful failed-commit acceptance."
+    },
+    {
+      "id": "CL-04",
+      "metric": "M-12",
+      "text": "M-12's 1000-sample checkpoint-cohort target is a measurement-completeness check. If checkpoints are so fast that the target is not reached, mark the cohort incomplete; never add artificial checkpoint stalls to reach the count. A preregistered duration-independent supplemental count may be used. Do not change the 1000 target after observing the run."
+    },
+    {
+      "id": "CL-05",
+      "metric": "P-03",
+      "text": "P-03 success is a successful resolve: duplicates count as successes, separately from novel throughput. With the fixture's 2% retries, 980 novel/s is not a 99.5% failure; report novel and duplicate/resolve rates separately."
+    },
+    {
+      "id": "CL-06",
+      "metric": "P-04",
+      "text": "P-04 reports writer-only CPU, producer-harness CPU, and oracle CPU separately. No subtraction or adjustment may hide harness/oracle overhead; the writer number is the engine result and the others are reported alongside it."
+    },
+    {
+      "id": "CL-07",
+      "metric": "P-08",
+      "text": "P-08 per-1 s bounds are strict. Any host-noise miss in a 1 s window is retained and reported; it is not trimmed, reclassified, or replaced by a better window."
+    }
+  ],
+  "provisional_assessment": {
+    "status": "engineering_assessment_not_owner_product_guarantee",
+    "report": "met_or_missed",
+    "owner_product_approval_required": true,
+    "mandatory_only_is_not_full_acceptance": true,
+    "phase_d_blocked_on_material_provisional_latency_failure": true,
+    "materiality_rule": "A P-01 or P-02 miss is material for Phase D unless a written lead/owner decision records why it is not; report-only status is not a waiver."
+  },
+  "integration_gates": {
+    "G-AUTHORITY": {
+      "scope": "complete import plus exclusive fence",
+      "required_for_integrated_production": true,
+      "requires_implementation_in_phase_a_c": false,
+      "status": "not_started"
+    },
+    "G-SYNC": {
+      "scope": "late-hole sync correctness",
+      "required_for_integrated_production": true,
+      "requires_implementation_in_phase_a_c": false,
+      "status": "not_started"
+    },
+    "G-SECURITY": {
+      "scope": "security review",
+      "required_for_integrated_production": true,
+      "requires_implementation_in_phase_a_c": false,
+      "status": "not_started"
+    },
+    "G-ACTOR": {
+      "scope": "actor thread, queue, timeout and shutdown integration",
+      "required_for_integrated_production": true,
+      "requires_implementation_in_phase_a_c": false,
+      "status": "not_started"
+    },
+    "rule": "storage acceptance does not imply integrated production readiness; these gates do not require implementation during Phase A-C"
+  },
+  "provenance_confidence": {
+    "stage_0_5": {
+      "evidence_status": "descriptive_only",
+      "old_source_files_match_current_preserved_files": true,
+      "environment_capture": "old_commit_dirty_worktree",
+      "binaries": "built_after_diagnostics_and_differ",
+      "per_cell_binary_binding": false,
+      "consequence": "limited_confidence_not_reproducible_acceptance_evidence",
+      "does_not_reopen_sqlite_decision": true
+    },
+    "new_strong_oracle": {
+      "status": "claims_pending_fresh_independent_review_and_runtime",
+      "code_inspection_is_certification": false
+    },
+    "campaign_measurements_completed": false
+  }
+}
