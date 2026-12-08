@@ -1317,6 +1317,19 @@ mod tests {
             ),
             PairVerdict::Exact
         );
+        // The symmetric split of the same legacy key is equally ambiguous.
+        let legacy_other = legacy_conversation_id("p", "a|b", "c");
+        assert_eq!(legacy, legacy_other);
+        assert_eq!(
+            verify_pair_mapping(
+                "p",
+                &members(&["a|b", "c"]),
+                "a|b",
+                Some(&pair_at("a|b", "c", &legacy_other)),
+                &legacy_other
+            ),
+            PairVerdict::AmbiguousLegacyPair
+        );
         // A legacy pair whose key is unambiguous still verifies.
         let unique = legacy_conversation_id("p", "a", "b");
         assert_eq!(
