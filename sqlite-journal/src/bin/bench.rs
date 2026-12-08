@@ -83,14 +83,14 @@ const REASON_NAMES: [&str; 13] = [
     "none",
     "busy_exhausted",
     "storage_pressure",
-    "backlog_pressure",
+    "wal_pressure",
     "storage_cap",
     "conflict",
     "invalid_input",
     "ambiguous_commit",
     "io",
     "other",
-    "backlog_pressure_legacy",
+    "backlog_pressure",
     "storage_unknown",
     "identity_cap",
 ];
@@ -3067,6 +3067,7 @@ fn process_admission(
                     JournalError::Busy => REASON_BUSY_EXHAUSTED,
                     JournalError::StoragePressure { .. } => REASON_STORAGE_PRESSURE,
                     JournalError::BacklogPressure { .. } => REASON_BACKLOG_PRESSURE,
+                    JournalError::WalPressure { .. } => REASON_WAL_PRESSURE,
                     JournalError::BacklogUnknown { .. } => REASON_STORAGE_UNKNOWN,
                     JournalError::StorageCap { .. }
                     | JournalError::DiskFull(_)
@@ -3992,6 +3993,48 @@ fn summary_json(input: &SummaryInput) -> String {
         &mut out,
         "checkpoint_escalations",
         input.checkpoint.escalations,
+    );
+    kv_num(&mut out, "checkpoint_resets", input.checkpoint.resets);
+    kv_num(
+        &mut out,
+        "checkpoint_reset_attempts",
+        input.checkpoint.reset_attempts,
+    );
+    kv_num(&mut out, "checkpoint_reset_ok", input.checkpoint.reset_ok);
+    kv_num(
+        &mut out,
+        "checkpoint_reset_busy",
+        input.checkpoint.reset_busy,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_truncate_attempts",
+        input.checkpoint.truncate_attempts,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_truncate_ok",
+        input.checkpoint.truncate_ok,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_truncate_busy",
+        input.checkpoint.truncate_busy,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_physical_pressure_passes",
+        input.checkpoint.physical_pressure_passes,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_unknown_passes",
+        input.checkpoint.unknown_passes,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_free_unknown_passes",
+        input.checkpoint.free_unknown_passes,
     );
     kv_num(
         &mut out,
