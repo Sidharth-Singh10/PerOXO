@@ -1,0 +1,20 @@
+[package]
+name = "sqlite-journal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Isolated local admission journal. No service depends on this crate yet.
+# rusqlite owns a single blocking connection per role; SQLite is never called
+# from a Tokio worker in this crate.
+[dependencies]
+libc = "0.2"
+rusqlite = { version = "0.41", features = ["bundled"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v1", "v4"] }
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1
+panic = "abort"

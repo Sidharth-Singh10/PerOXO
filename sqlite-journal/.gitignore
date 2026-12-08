@@ -1,0 +1,25 @@
+# Evaluation artifacts. Raw evidence is kept on disk until a run is frozen and
+# reviewed; it is never committed. Each run gets a unique directory.
+/harness-data/
+/journal-data/
+/crash-data/
+/crash-results/
+/crash-smoke/
+/out3/
+/out-smoke/
+/d2-*/
+/d3/
+/d-*/
+/data-*/
+/out-*/
+
+# SQLite sidecars from local exploratory runs.
+*.db
+*.db-wal
+*.db-shm
+
+# Generated preregistration/log artifacts. The approved, immutable campaign
+# artifact is copied to a separate reviewed location by the lead; it is not
+# staged from this generated directory.
+/prereg/*.json
+/prereg/*.sha256
