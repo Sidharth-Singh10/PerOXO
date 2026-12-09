@@ -24,7 +24,10 @@ COPY sqlite-journal/Cargo.toml sqlite-journal/Cargo.lock ./sqlite-journal/
 
 COPY sqlite-journal/src ./sqlite-journal/src
 
-ARG FEATURES=persistence
+# The Cargo manifest maps this named feature onto persistence and the SQLite
+# journal runtime. Keep it explicit so VPS images never inherit a different
+# Cargo default.
+ARG FEATURES=sqlite-journal
 
 # Keep both package builds in one target directory so shared dependencies are
 # compiled once where the profiles allow it.

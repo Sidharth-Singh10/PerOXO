@@ -52,6 +52,14 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      # Keep the intentional legacy feature set buildable: legacy admission by
+      # default, though the SQLite path dependency remains compiled. Scoped to
+      # peroxo; the default build above stays as-is.
+      - name: Check legacy persistence-only build
+        if: matrix.service == 'peroxo'
+        timeout-minutes: 5
+        run: cargo check --locked --no-default-features --features persistence
+
   audit:
     name: dependency audit
     runs-on: ubuntu-latest

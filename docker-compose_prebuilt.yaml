@@ -1,4 +1,63 @@
+# Prebuilt-image deployment for the per-oxo stack.
+#
+# The SQLite journal is the DEFAULT runtime contract. `per-oxo` is configured
+# for one local synthetic/disposable authority project; the journal database is
+# never created implicitly. Initialize an empty named volume once:
+#
+#   docker compose --env-file .env -f docker-compose_prebuilt.yaml \
+#     --profile init run --rm per-oxo-init
+#
+# `PER_OXO_SQLITE_AUTHORITY_SECRET` is the one SQLite-specific secret to set.
+# `PER_OXO_SQLITE_PROJECT` (the auth tenant `peroxo_pj_...` id) and
+# `PER_OXO_SQLITE_AUTHORITY_ID` (a fresh 32-hex value) are also required before
+# per-oxo starts or the journal is initialized. They interpolate to an empty
+# string when unset, so `docker compose up -d postgres redis auth-service`
+# works before a SQLite project is chosen. The gateway and initializer then
+# reject the missing project, authority id, secret, or initialized journal
+# instead of choosing a placeholder authority.
+#
+# To intentionally use the legacy remote-minting path, set both:
+#   PER_OXO_LOCAL_AUTHORITY=disabled
+#   PER_OXO_SQLITE_PROJECT=            # explicitly empty
+# The empty project also removes the chat-service mirror enrolment.
+#
+# Image pairing: when CI publishes a commit, every image is also tagged with
+# its git SHA. Set `PER_OXO_IMAGE_TAG=<sha>` to pair all three services on the
+# same build. Without it, the known default tags are used (latest for
+# chat/auth, persistence for the gateway).
+#
+# The auth schema is mounted read-only into the Postgres init directory and is
+# applied once, when postgres_data is first initialized. auth-service/.env stays
+# optional; Compose does not blank its GOOGLE_CLIENT_ID or ALLOWED_ORIGINS.
+
+x-per-oxo-image: &per-oxo-image
+  image: sidharthsingh7/per_oxo:${PER_OXO_IMAGE_TAG:-persistence}
+
 services:
+  postgres:
+    # Internal only: no host port is published.
+    image: postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=per_oxo
+      - POSTGRES_USER=per_oxo
+      # Required. Use a URL-safe value (for example `openssl rand -hex 24`)
+      # because it is interpolated into the auth-service DATABASE_URL.
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./auth-service/migrations/001_tenant_keys.sql:/docker-entrypoint-initdb.d/001_tenant_keys.sql:ro
+    healthcheck:
+      # Probe TCP, not the init-time Unix socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - chat_network
+
   scylladb:
     image: scylladb/scylla:2026.3.4@sha256:d864230da81af7f6cdcf68446a440e0e4a55a0827fcf49af00725f660e8647d3
     container_name: scylla
@@ -18,7 +77,7 @@ services:
       - chat_network
 
   chat-service:
-    image: sidharthsingh7/per_oxo_chat_service:latest
+    image: sidharthsingh7/per_oxo_chat_service:${PER_OXO_IMAGE_TAG:-latest}
     container_name: chat-service
     depends_on:
       scylladb:
@@ -31,24 +90,44 @@ services:
       - SCYLLA_REPLICATION_FACTOR=1
       - GRPC_ADDR=[::]:50052
       - GRPC_SHARED_SECRET=${GRPC_SHARED_SECRET:?set GRPC_SHARED_SECRET}
+      # Mirror enrolment for the same synthetic project and credential as the
+      # gateway. Both are empty when the SQLite secret is unset, and an
+      # explicitly empty project disables the enrolment for legacy mode.
+      - CHAT_MIRROR_AUTHORITY_PROJECT=${PER_OXO_SQLITE_PROJECT-}
+      - CHAT_MIRROR_AUTHORITY_SECRET=${PER_OXO_SQLITE_AUTHORITY_SECRET-}
     healthcheck:
       test: ["CMD", "grpc_health_probe", "-addr=localhost:50052"]
     networks:
       - chat_network
 
   auth-service:
-    image: sidharthsingh7/per_oxo_auth_service:latest
+    image: sidharthsingh7/per_oxo_auth_service:${PER_OXO_IMAGE_TAG:-latest}
     container_name: auth-service
     ports:
-      - "3004:3004"
+      # Public API. Terminate TLS in front of this loopback binding.
+      - "${PER_OXO_BIND_ADDR:-127.0.0.1}:3004:3004"
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
-    env_file: ./auth-service/.env
+    env_file:
+      # Optional: the Compose environment supplies every startup variable.
+      - path: ./auth-service/.env
+        required: false
     environment:
       - GRPC_ADDR=[::]:50053
+      # Internal Postgres by default. Existing external-database deployments
+      # must set PER_OXO_AUTH_DATABASE_URL explicitly.
+      - "DATABASE_URL=${PER_OXO_AUTH_DATABASE_URL:-postgresql://per_oxo:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/per_oxo}"
       - REDIS_URL=redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379
       - GRPC_SHARED_SECRET=${GRPC_SHARED_SECRET:?set GRPC_SHARED_SECRET}
+      # GOOGLE_CLIENT_ID and ALLOWED_ORIGINS stay in the optional
+      # auth-service/.env so a blank Compose value cannot override a valid
+      # existing value. To source them from the deployment environment,
+      # uncomment both lines and export both variables:
+      # - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      # - ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
     healthcheck:
       test: ["CMD", "grpc_health_probe", "-addr=localhost:50053"]
       interval: 15s
@@ -59,12 +138,11 @@ services:
       - chat_network
 
   per-oxo:
-    image: sidharthsingh7/per_oxo:persistence
+    <<: *per-oxo-image
     container_name: per-oxo
-    # Up to 15s for sessions, then 15s for admitted persistence work.
-    stop_grace_period: 35s
+    stop_grace_period: 60s
     ports:
-      - "4001:3000"
+      - "${PER_OXO_BIND_ADDR:-127.0.0.1}:4001:3000"
     environment:
       - RUST_LOG=debug
       - CHAT_SERVICE_ADDR=http://chat-service:50052
@@ -72,6 +150,17 @@ services:
       - PER_OXO_SERVICE_ADDR=0.0.0.0:3000
       - PER_OXO_METRICS_ADDR=0.0.0.0:9100
       - GRPC_SHARED_SECRET=${GRPC_SHARED_SECRET:?set GRPC_SHARED_SECRET}
+      - PER_OXO_LOCAL_AUTHORITY=${PER_OXO_LOCAL_AUTHORITY:-synthetic-disposable}
+      - PER_OXO_LOCAL_AUTHORITY_PROJECT=${PER_OXO_SQLITE_PROJECT-}
+      - PER_OXO_LOCAL_AUTHORITY_JOURNAL_PATH=/var/lib/per-oxo/journal.db
+      - PER_OXO_LOCAL_AUTHORITY_ID=${PER_OXO_SQLITE_AUTHORITY_ID-}
+      - PER_OXO_LOCAL_AUTHORITY_EPOCH=${PER_OXO_SQLITE_EPOCH:-1}
+      - PER_OXO_LOCAL_AUTHORITY_MIRROR_ADDR=http://chat-service:50052
+      - PER_OXO_LOCAL_AUTHORITY_MIRROR_MODE=verify-only
+      - PER_OXO_LOCAL_AUTHORITY_MIRROR_PROJECT=${PER_OXO_SQLITE_PROJECT-}
+      - PER_OXO_LOCAL_AUTHORITY_MIRROR_SECRET=${PER_OXO_SQLITE_AUTHORITY_SECRET-}
+    volumes:
+      - journal_data:/var/lib/per-oxo
     depends_on:
       chat-service:
         condition: service_healthy
@@ -81,7 +170,57 @@ services:
       - chat_network
     restart: unless-stopped
 
+  # Explicit, profile-gated one-shot initializer. Run once against an empty
+  # journal_data volume; never part of `up`.
+  per-oxo-init:
+    <<: *per-oxo-image
+    profiles: ["init"]
+    container_name: per-oxo-init
+    entrypoint: ["/app/journal_admin"]
+    command:
+      - initialize
+      - --journal
+      - /var/lib/per-oxo/journal.db
+      - --authority-id
+      - "${PER_OXO_SQLITE_AUTHORITY_ID-}"
+      - --dataset-epoch
+      - "${PER_OXO_SQLITE_EPOCH:-1}"
+    user: "10001:10001"
+    network_mode: "none"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - journal_data:/var/lib/per-oxo
+    restart: "no"
+
+  redis:
+    image: redis:8.10.3@sha256:298641b35ac51aa999f9bb85707d6681fe635ce59cda51886a0b6adc1da37b8e
+    container_name: redis_auth
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - chat_network
+
 volumes:
+  postgres_data:
+    driver: local
+  journal_data:
+    driver: local
   scylla_data:
     driver: local
 

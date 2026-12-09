@@ -28,9 +28,11 @@ jobs:
         with:
           context: ./chat-service
           push: true
-          tags: sidharthsingh7/per_oxo_chat_service:latest
+          tags: |
+            sidharthsingh7/per_oxo_chat_service:latest
+            sidharthsingh7/per_oxo_chat_service:${{ github.sha }}
           
-      - name: Build and push Peroxo (Persistence) image
+      - name: Build and push Peroxo (SQLite journal) image
         uses: docker/build-push-action@v6
         with:
           # The gateway path-depends on ../sqlite-journal, so the build needs
@@ -38,13 +40,17 @@ jobs:
           context: .
           file: ./peroxo/Dockerfile
           push: true
-          tags: sidharthsingh7/per_oxo:persistence
+          tags: |
+            sidharthsingh7/per_oxo:persistence
+            sidharthsingh7/per_oxo:${{ github.sha }}
           build-args: |
-            FEATURES=persistence
+            FEATURES=sqlite-journal
 
       - name: Build and push auth-service image
         uses: docker/build-push-action@v6
         with:
           context: ./auth-service
           push: true
-          tags: sidharthsingh7/per_oxo_auth_service:latest
+          tags: |
+            sidharthsingh7/per_oxo_auth_service:latest
+            sidharthsingh7/per_oxo_auth_service:${{ github.sha }}

@@ -1,77 +1,56 @@
-# Local-only SQLite MVP overlay. Use it together with the repository compose
-# file:
+# Deprecated compatibility overlay for the previous local SQLite MVP command.
 #
-#   docker compose -f docker-compose.yaml -f docker-compose.sqlite-mvp.yaml ...
+# The SQLite journal is now the default in both docker-compose.yaml and
+# docker-compose_prebuilt.yaml. New deployments should use those files directly
+# and should not add this overlay.
 #
-# It adds exactly one synthetic/disposable authority project ("local-mvp") to
-# the gateway and chat-service. It is not production configuration, it has no
-# distributed lock, and it must not be pointed at production data.
+# This file preserves the old local-MVP project name (`local-mvp`) and the old
+# `LOCAL_MVP_AUTHORITY_SECRET` input, so an already initialized local volume
+# keeps working with:
 #
-# The auth-service, Redis and Scylla prerequisites are inherited unchanged from
-# docker-compose.yaml. They are not provisioned or verified here.
+#   docker compose -f docker-compose.yaml -f docker-compose.sqlite-mvp.yaml \
+#     --profile init run --rm per-oxo-init
 #
-# The journal database is never created by the gateway. Run the per-oxo-init
-# one-shot service once against an empty journal_data volume before starting
-# per-oxo; see docs/sqlite/LOCAL_MVP.md.
-
-x-per-oxo-local-image: &per-oxo-local-image
-  image: ${PER_OXO_LOCAL_IMAGE:-per-oxo-sqlite-mvp:local}
+# You must also supply the real LOCAL_MVP_AUTHORITY_ID value that was used
+# when the volume was initialized. The overlay deliberately has no authority-id
+# default: an unset or empty value is passed through and the runtime rejects it.
+# Set LOCAL_MVP_AUTHORITY_EPOCH only if the volume used a non-default epoch.
+#
+# It remains local/disposable only: no production data, no distributed lock,
+# and no second writer on the same volume. It still needs the core stack
+# prerequisites from docker-compose.yaml, including POSTGRES_PASSWORD,
+# REDIS_PASSWORD and GRPC_SHARED_SECRET.
+#
+# The new keys are PER_OXO_SQLITE_PROJECT and
+# PER_OXO_SQLITE_AUTHORITY_SECRET. This overlay is the only place the legacy
+# LOCAL_MVP_AUTHORITY_SECRET name is still read.
 
 services:
   per-oxo:
-    <<: *per-oxo-local-image
-    # Finite container-stop budget. The runtime drains ingress, redrive and
-    # admitted persistence work before it closes the local journal.
-    stop_grace_period: 60s
-    # Fail visibly if the explicit initialization step was skipped, instead
-    # of restart-looping on a missing journal.
+    # Preserve the old "fail visibly instead of restart-looping" behavior for
+    # this explicitly local-only overlay.
     restart: "no"
-    volumes:
-      - journal_data:/var/lib/per-oxo
     environment:
-      # One local project only. These values must match the chat-service
-      # CHAT_MIRROR_AUTHORITY_* values below.
-      - PER_OXO_LOCAL_AUTHORITY=synthetic-disposable
-      - PER_OXO_LOCAL_AUTHORITY_PROJECT=local-mvp
+      - PER_OXO_LOCAL_AUTHORITY=${PER_OXO_LOCAL_AUTHORITY:-synthetic-disposable}
+      - PER_OXO_LOCAL_AUTHORITY_PROJECT=${LOCAL_MVP_AUTHORITY_PROJECT:-local-mvp}
       - PER_OXO_LOCAL_AUTHORITY_JOURNAL_PATH=/var/lib/per-oxo/journal.db
-      - PER_OXO_LOCAL_AUTHORITY_ID=11111111111111111111111111111111
-      - PER_OXO_LOCAL_AUTHORITY_EPOCH=1
-      - PER_OXO_LOCAL_AUTHORITY_MIRROR_ADDR=http://chat-service:50052
-      - PER_OXO_LOCAL_AUTHORITY_MIRROR_MODE=verify-only
-      - PER_OXO_LOCAL_AUTHORITY_MIRROR_PROJECT=local-mvp
+      - PER_OXO_LOCAL_AUTHORITY_ID=${LOCAL_MVP_AUTHORITY_ID-}
+      - PER_OXO_LOCAL_AUTHORITY_EPOCH=${LOCAL_MVP_AUTHORITY_EPOCH:-1}
+      - PER_OXO_LOCAL_AUTHORITY_MIRROR_PROJECT=${LOCAL_MVP_AUTHORITY_PROJECT:-local-mvp}
       - PER_OXO_LOCAL_AUTHORITY_MIRROR_SECRET=${LOCAL_MVP_AUTHORITY_SECRET:?set LOCAL_MVP_AUTHORITY_SECRET}
 
   chat-service:
     environment:
       # Same one project and dedicated credential as the gateway mirror.
-      - CHAT_MIRROR_AUTHORITY_PROJECT=local-mvp
+      - CHAT_MIRROR_AUTHORITY_PROJECT=${LOCAL_MVP_AUTHORITY_PROJECT:-local-mvp}
       - CHAT_MIRROR_AUTHORITY_SECRET=${LOCAL_MVP_AUTHORITY_SECRET:?set LOCAL_MVP_AUTHORITY_SECRET}
 
-  # Explicit one-shot initializer. It is profile-gated so `up` never creates
-  # or reinitializes the journal implicitly.
   per-oxo-init:
-    <<: *per-oxo-local-image
-    profiles: ["init"]
-    build:
-      context: .
-      dockerfile: peroxo/Dockerfile
-    entrypoint: ["/app/journal_admin"]
     command:
       - initialize
       - --journal
       - /var/lib/per-oxo/journal.db
       - --authority-id
-      - "11111111111111111111111111111111"
+      - "${LOCAL_MVP_AUTHORITY_ID-}"
       - --dataset-epoch
-      - "1"
-    user: "10001:10001"
-    network_mode: "none"
-    volumes:
-      - journal_data:/var/lib/per-oxo
-    restart: "no"
-
-volumes:
-  # One local named volume. Remove it to deliberately discard the local
-  # journal; the next start requires another explicit initialize.
-  journal_data:
-    driver: local
+      - "${LOCAL_MVP_AUTHORITY_EPOCH:-1}"

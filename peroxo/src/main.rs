@@ -19,9 +19,11 @@ async fn main() {
 
     telemetry::init_tracing(&config.rust_log);
 
-    // Disabled by default: an absent mode returns `Disabled` and the gateway
-    // uses the unchanged legacy claim/persistence path. An explicit local mode
-    // is activated inside state construction only after the authenticated
+    // With the default `sqlite-journal` feature, an absent mode selects the
+    // synthetic/disposable authority and requires its full configuration;
+    // other builds keep the legacy disabled default. Explicit `disabled`
+    // always uses the unchanged legacy claim/persistence path. A synthetic
+    // mode is activated inside state construction only after the authenticated
     // chat-service readiness probe and the existing-journal open both succeed.
     let local_authority = match LocalAuthorityStartup::from_env() {
         Ok(startup) => startup,

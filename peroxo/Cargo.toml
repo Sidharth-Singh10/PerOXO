@@ -15,8 +15,12 @@ path = "src/main.rs"
 name = "per_oxo"
 
 [features]
-default = ["persistence"]
+default = ["sqlite-journal"]
 persistence = []
+# Selector for the local SQLite journal startup contract. The crate of the same
+# name is an unconditional path dependency, so this feature is a marker only;
+# it implies `persistence`, the integration that owns the journal worker.
+sqlite-journal = ["persistence"]
 mongo_db = ["mongodb"] 
 
 [dependencies]

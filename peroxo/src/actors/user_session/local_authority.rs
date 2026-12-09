@@ -1,5 +1,13 @@
-//! Disabled-by-default startup contract for a LOCAL synthetic/disposable
-//! authority.
+//! Startup contract for a LOCAL synthetic/disposable authority.
+//!
+//! With the default `sqlite-journal` Cargo feature (which implies
+//! `persistence`), an absent `PER_OXO_LOCAL_AUTHORITY` selects
+//! `synthetic-disposable`. Every remaining setting is then required, so an
+//! incomplete configuration fails startup instead of silently using the
+//! legacy remote path. Building with `--no-default-features --features
+//! persistence` restores the legacy default, where an absent mode means
+//! `disabled`. An explicit `disabled` always selects the legacy path, and an
+//! explicit `synthetic-disposable` is honoured under either build.
 //!
 //! This module owns the project-scoped DIRECT thin slice. It still does not
 //! create a database, mint an identity, emit `LocallyAccepted`, or change the
@@ -200,16 +208,30 @@ impl std::fmt::Debug for LocalAuthorityStartup {
 }
 
 impl LocalAuthorityStartup {
-    /// Parse startup configuration. An absent mode means disabled; only an
-    /// explicit `synthetic-disposable` opt-in validates the remaining fields.
+    /// Parse startup configuration.
+    ///
+    /// An absent mode selects `synthetic-disposable` when the
+    /// `sqlite-journal` feature is enabled and `disabled` otherwise. The
+    /// synthetic branch validates every remaining field, so an incomplete
+    /// setup is an error rather than an implicit fallback to the legacy path.
     pub fn from_env() -> Result<Self, LocalAuthorityConfigError> {
         match env::var(MODE_ENV) {
             Ok(value) if value == MODE_DISABLED => Ok(Self::disabled()),
             Ok(value) if value == MODE_SYNTHETIC_DISPOSABLE => Self::synthetic_from_env(),
             Ok(_) => Err(LocalAuthorityConfigError::InvalidMode),
-            Err(env::VarError::NotPresent) => Ok(Self::disabled()),
+            Err(env::VarError::NotPresent) => Self::mode_when_absent(),
             Err(env::VarError::NotUnicode(_)) => Err(LocalAuthorityConfigError::InvalidMode),
         }
+    }
+
+    #[cfg(feature = "sqlite-journal")]
+    fn mode_when_absent() -> Result<Self, LocalAuthorityConfigError> {
+        Self::synthetic_from_env()
+    }
+
+    #[cfg(not(feature = "sqlite-journal"))]
+    fn mode_when_absent() -> Result<Self, LocalAuthorityConfigError> {
+        Ok(Self::disabled())
     }
 
     pub const fn disabled() -> Self {
