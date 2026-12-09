@@ -19,6 +19,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DIRECT_SYNC_CURSOR_BYTES: usize = 1024;
 const MAX_DIRECT_SYNC_LIMIT: i32 = 200;
+const ROOM_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ROOM_SYNC_CURSOR_BYTES: usize = 1024;
+const MAX_ROOM_SYNC_LIMIT: i32 = 200;
 const LOCAL_ROOM_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(90);
@@ -115,6 +118,48 @@ fn map_direct_sync_response(
     }
 
     Ok(ChatMessage::DirectSyncV1Response {
+        messages,
+        next_cursor: response.next_cursor,
+        has_more: response.has_more,
+        error: None,
+    })
+}
+
+fn room_sync_error(code: &'static str) -> ChatMessage {
+    ChatMessage::RoomSyncV1Response {
+        messages: Vec::new(),
+        next_cursor: Vec::new(),
+        has_more: false,
+        error: Some(code.to_string()),
+    }
+}
+
+fn map_room_sync_response(
+    response: crate::ReadRoomSyncResponse,
+) -> Result<ChatMessage, &'static str> {
+    let mut messages = Vec::with_capacity(response.messages.len());
+    for message in response.messages {
+        let message_id =
+            uuid::Uuid::parse_str(&message.message_id).map_err(|_| "room_sync_invalid_response")?;
+        let client_message_id = if message.client_message_id.is_empty() {
+            None
+        } else {
+            Some(
+                uuid::Uuid::parse_str(&message.client_message_id)
+                    .map_err(|_| "room_sync_invalid_response")?,
+            )
+        };
+        messages.push(crate::chat::ResponseRoomMessage {
+            room_id: message.room_id,
+            message_id,
+            sender_id: message.sender_id,
+            content: message.content,
+            created_at: message.created_at,
+            client_message_id,
+        });
+    }
+
+    Ok(ChatMessage::RoomSyncV1Response {
         messages,
         next_cursor: response.next_cursor,
         has_more: response.has_more,
@@ -452,6 +497,81 @@ impl UserSession {
                                 Err(error) => {
                                     let _ =
                                         ack_sender.send(direct_sync_error(error.as_code())).await;
+                                }
+                            }
+                        });
+                    }
+                    Ok(ChatMessage::RoomSyncV1 {
+                        room_id,
+                        cursor,
+                        limit,
+                    }) => {
+                        let Some(local) =
+                            context.local_authority_for_project(&tenant_user_id_clone.project_id)
+                        else {
+                            let _ = ack_sender.try_send(room_sync_error("room_sync_not_enabled"));
+                            continue;
+                        };
+
+                        if crate::validate::validate_id(&room_id).is_err() {
+                            let _ = ack_sender.try_send(room_sync_error("room_sync_room_invalid"));
+                            continue;
+                        }
+                        if cursor.len() > MAX_ROOM_SYNC_CURSOR_BYTES {
+                            let _ =
+                                ack_sender.try_send(room_sync_error("room_sync_cursor_too_large"));
+                            continue;
+                        }
+                        if limit < 0 {
+                            let _ = ack_sender.try_send(room_sync_error("room_sync_limit_invalid"));
+                            continue;
+                        }
+
+                        // Mandatory point-in-time live membership check via
+                        // the existing namespaced router gate. A missing room,
+                        // closed member channel or timeout denies the read.
+                        let (respond_to, response) = oneshot::channel();
+                        let auth_msg = RouterMessage::AuthorizeLocalRoomAdmission {
+                            room_id: room_id.clone(),
+                            tenant_user_id: tenant_user_id_clone.clone(),
+                            respond_to,
+                        };
+                        let authorized = if router_sender_clone.try_send(auth_msg).is_err() {
+                            false
+                        } else {
+                            matches!(
+                                tokio::time::timeout(LOCAL_ROOM_AUTH_TIMEOUT, response).await,
+                                Ok(Ok(true))
+                            )
+                        };
+                        if !authorized {
+                            let _ = ack_sender.try_send(room_sync_error("room_sync_denied"));
+                            continue;
+                        }
+
+                        let caller_user_id = tenant_user_id_clone.user_id.clone();
+                        let local = local.clone();
+                        let ack_sender = ack_sender.clone();
+                        tokio::spawn(async move {
+                            match local
+                                .read_room_sync(
+                                    &caller_user_id,
+                                    &room_id,
+                                    cursor,
+                                    limit.min(MAX_ROOM_SYNC_LIMIT),
+                                    ROOM_SYNC_TIMEOUT,
+                                )
+                                .await
+                            {
+                                Ok(response) => {
+                                    let frame = match map_room_sync_response(response) {
+                                        Ok(frame) => frame,
+                                        Err(code) => room_sync_error(code),
+                                    };
+                                    let _ = ack_sender.send(frame).await;
+                                }
+                                Err(error) => {
+                                    let _ = ack_sender.send(room_sync_error(error.as_code())).await;
                                 }
                             }
                         });

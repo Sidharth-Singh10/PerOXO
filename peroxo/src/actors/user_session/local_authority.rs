@@ -548,6 +548,48 @@ impl LocalDirectAuthority {
         }
     }
 
+    /// Bounded room catch-up through the enrolled chat-service projection.
+    ///
+    /// Caller identity and live membership are checked by the gateway before
+    /// this call. The request carries only the exact room, opaque cursor and
+    /// capped limit; no cursor is minted or advanced locally.
+    pub async fn read_room_sync(
+        &self,
+        caller_user_id: &str,
+        room_id: &str,
+        cursor: Vec<u8>,
+        limit: i32,
+        timeout: Duration,
+    ) -> Result<crate::ReadRoomSyncResponse, LocalRoomSyncError> {
+        let dataset_epoch =
+            i64::try_from(self.dataset_epoch).map_err(|_| LocalRoomSyncError::InvalidEpoch)?;
+        let credential: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = self
+            .mirror
+            .credential()
+            .parse()
+            .map_err(|_| LocalRoomSyncError::InvalidCredential)?;
+
+        let mut request = tonic::Request::new(crate::ReadRoomSyncRequest {
+            project_id: self.project_id.clone(),
+            dataset_epoch,
+            caller_user_id: caller_user_id.to_string(),
+            room_id: room_id.to_string(),
+            cursor,
+            limit,
+        });
+        request
+            .metadata_mut()
+            .insert(MIRROR_CREDENTIAL_HEADER, credential);
+        request.set_timeout(timeout);
+
+        let mut client = self.chat_client.clone();
+        match tokio::time::timeout(timeout, client.read_room_sync(request)).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(_)) => Err(LocalRoomSyncError::Rejected),
+            Err(_) => Err(LocalRoomSyncError::TimedOut),
+        }
+    }
+
     /// Request shutdown and wait for the writer thread to close.
     ///
     /// Call only after ingress has stopped and all required queued operations
@@ -781,6 +823,27 @@ impl LocalDirectSyncError {
             Self::InvalidCredential => "direct_sync_credential",
             Self::Rejected => "direct_sync_unavailable",
             Self::TimedOut => "direct_sync_timeout",
+        }
+    }
+}
+
+/// Bounded room catch-up failure. Stable codes distinguish denial from
+/// retryable transport/authority failures; no cursor advances on error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalRoomSyncError {
+    InvalidEpoch,
+    InvalidCredential,
+    Rejected,
+    TimedOut,
+}
+
+impl LocalRoomSyncError {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::InvalidEpoch => "room_sync_invalid_epoch",
+            Self::InvalidCredential => "room_sync_credential",
+            Self::Rejected => "room_sync_unavailable",
+            Self::TimedOut => "room_sync_timeout",
         }
     }
 }

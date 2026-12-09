@@ -75,6 +75,28 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Versioned room catch-up request for the configured local authority
+    /// project. The project and caller are taken from the authenticated
+    /// session; current live membership is checked before any read.
+    RoomSyncV1 {
+        room_id: String,
+        #[serde(default)]
+        cursor: Vec<u8>,
+        #[serde(default)]
+        limit: i32,
+    },
+    /// Versioned room catch-up response. `next_cursor` is the exact opaque
+    /// server cursor; it advances only through rows actually returned.
+    RoomSyncV1Response {
+        messages: Vec<ResponseRoomMessage>,
+        #[serde(default)]
+        next_cursor: Vec<u8>,
+        has_more: bool,
+        /// Stable local failure code; absent on success. No cursor advancement
+        /// accompanies an error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     SendDirectMessage {
         /// Accepted for backwards compatibility and ignored. The server
         /// resolves the conversation from the authenticated sender and `to`,
@@ -283,6 +305,19 @@ pub struct ResponseDirectMessage {
     /// Client idempotency key the stored row was written under, when it has
     /// one. Absent for rows written before the column existed, and omitted
     /// from the frame in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<Uuid>,
+}
+
+/// One canonical room message in a versioned catch-up response.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResponseRoomMessage {
+    pub room_id: String,
+    pub message_id: Uuid,
+    pub sender_id: String,
+    pub content: String,
+    pub created_at: i64,
+    /// Client idempotency key when the stored row has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<Uuid>,
 }
