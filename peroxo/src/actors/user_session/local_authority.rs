@@ -406,10 +406,10 @@ impl LocalAuthorityDetails {
         config.max_identities = self.max_identities;
         config.max_retained_envelope_bytes = self.max_retained_envelope_bytes;
         config.max_unsettled_charge_bytes = self.max_unsettled_charge_bytes;
-        // The checkpoint worker stays off until the activation change owns its
-        // lifecycle. DIRECT admission and the bounded settle waiter do not
-        // depend on it.
-        config.start_checkpoint = false;
+        // Keep the runtime default (`start_checkpoint = true`). The journal
+        // handle owns the checkpoint worker; once redrive has stopped,
+        // `Journal::close_with_report` stops and joins that worker before it
+        // closes the connection.
         config
     }
 }
