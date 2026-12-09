@@ -14,6 +14,8 @@ use crate::chat_service::GetSertConversationResponse;
 use crate::chat_service::MarkConversationReadRequest;
 use crate::chat_service::MarkConversationReadResponse;
 use crate::chat_service::MessageKind;
+use crate::chat_service::MirrorClaimIdentityRequest;
+use crate::chat_service::MirrorClaimIdentityResponse;
 use crate::chat_service::ReadCursor as ProtoReadCursor;
 use crate::chat_service::RoomMessage;
 use crate::chat_service::SyncMessagesRequest;
@@ -41,8 +43,10 @@ use crate::queries::write_direct_message;
 use crate::queries::write_room_message;
 use crate::queries::{
     ClaimError, ClaimOutcome, ClaimScope, KIND_DIRECT, KIND_ROOM, claim_message_identity,
-    event_time_within_bounds, is_timeuuid, lookup_claim, payload_fingerprint,
+    event_time_within_bounds, is_timeuuid, lookup_claim, mirror_claim_identity,
+    payload_fingerprint,
 };
+use crate::queries::{MirrorClaimError, SuppliedIdentity};
 use crate::utils::{DbMessage, DbRoomMessage, DbRoomMessageEx};
 use crate::{
     chat_service::{
@@ -55,15 +59,132 @@ use crate::{
 use scylla::value::CqlTimestamp;
 use uuid::Uuid;
 
+/// Explicit, local enrolment for the supplied-canonical mirror RPC.
+///
+/// The mirror is disabled unless both the disposable authority project and its
+/// dedicated credential are provisioned. The generic service bearer secret is
+/// deliberately not reused: it authenticates every business RPC and therefore
+/// cannot grant this trust level. `ALLOW_INSECURE_GRPC` cannot grant it either.
+///
+/// If the project is set without the credential, the mirror stays disabled and
+/// legacy minting is still blocked for that project: a partial enrolment must
+/// fail closed, not silently fall back to the LWT mint.
+struct MirrorAuthorityConfig {
+    project_id: Option<String>,
+    secret: Option<String>,
+}
+
+impl MirrorAuthorityConfig {
+    fn from_env() -> Self {
+        let project_id = std::env::var("CHAT_MIRROR_AUTHORITY_PROJECT")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let secret = std::env::var("CHAT_MIRROR_AUTHORITY_SECRET")
+            .ok()
+            .filter(|value| !value.is_empty());
+
+        match (&project_id, &secret) {
+            (Some(project), Some(_)) => tracing::info!(
+                authority_project = %project,
+                "supplied-canonical mirror authority enrolment enabled"
+            ),
+            (Some(project), None) => tracing::warn!(
+                authority_project = %project,
+                "CHAT_MIRROR_AUTHORITY_SECRET is unset: mirror RPC disabled and legacy minting \
+                 blocked for this authority project"
+            ),
+            (None, Some(_)) => tracing::warn!(
+                "CHAT_MIRROR_AUTHORITY_SECRET is set without CHAT_MIRROR_AUTHORITY_PROJECT: \
+                 mirror RPC stays disabled"
+            ),
+            (None, None) => {}
+        }
+
+        Self { project_id, secret }
+    }
+
+    fn credential(&self) -> Option<&str> {
+        match (&self.project_id, &self.secret) {
+            (Some(project), Some(secret)) if !project.is_empty() && !secret.is_empty() => {
+                Some(secret)
+            }
+            _ => None,
+        }
+    }
+
+    /// True for the exact project whose legacy mint is fenced.
+    ///
+    /// Deliberately independent of `credential()`: a half-provisioned enrolment
+    /// must not leave the LWT mint available for the authority namespace.
+    fn is_authority_project(&self, project_id: &str) -> bool {
+        self.project_id.as_deref() == Some(project_id)
+    }
+}
+
+/// Header carrying the authority-specific credential.
+///
+/// This is separate from `authorization: Bearer <service secret>`: the shared
+/// service secret authenticates every business RPC and must not be sufficient
+/// to write supplied canonical identities.
+const AUTHORITY_CREDENTIAL_HEADER: &str = "x-authority-credential";
+
 pub struct ChatServiceImpl {
     session: Arc<Session>,
     queries: Arc<crate::Queries>,
+    mirror_authority: MirrorAuthorityConfig,
 }
 
 impl ChatServiceImpl {
     pub fn new(session: Arc<Session>, queries: Arc<crate::Queries>) -> Self {
-        Self { session, queries }
+        Self {
+            session,
+            queries,
+            mirror_authority: MirrorAuthorityConfig::from_env(),
+        }
     }
+
+    /// Validates the dedicated authority credential for the mirror RPC.
+    ///
+    /// The generic gRPC interceptor has already checked the shared service
+    /// secret. This adds the second, authority-specific factor required by the
+    /// mirror trust boundary, and works the same when `ALLOW_INSECURE_GRPC=1`.
+    fn authorize_authority<T>(
+        &self,
+        request: &Request<T>,
+    ) -> Result<&MirrorAuthorityConfig, Status> {
+        let Some(expected) = self.mirror_authority.credential() else {
+            return Err(Status::permission_denied(
+                "mirror claim identity is not enabled on this service",
+            ));
+        };
+
+        let presented = request
+            .metadata()
+            .get(AUTHORITY_CREDENTIAL_HEADER)
+            .map(|value| value.as_bytes())
+            .ok_or_else(|| Status::unauthenticated("missing authority credentials"))?;
+
+        if constant_time_eq(expected.as_bytes(), presented) {
+            Ok(&self.mirror_authority)
+        } else {
+            Err(Status::unauthenticated("invalid authority credentials"))
+        }
+    }
+}
+
+/// Constant-time byte comparison for a credential, with no early exit on a
+/// differing byte. The length check is not secret-dependent.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+
+    difference == 0
 }
 
 /// Bounds enforced again here, not only at the gateway: a caller holding the
@@ -1528,6 +1649,17 @@ impl ChatService for ChatServiceImpl {
     ) -> Result<Response<ClaimMessageIdentityResponse>, Status> {
         let req = request.into_inner();
 
+        // Once an authority project is enrolled, the legacy minting path is
+        // fenced for that exact project on this instance. A second minter here
+        // would create a canonical id the enrolled authority does not know,
+        // making parallel mixed authority possible for one namespace. Other
+        // projects keep the unchanged path.
+        if self.mirror_authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "legacy claim minting is disabled for the enrolled authority project",
+            ));
+        }
+
         if !within_id_bound(&req.project_id)
             || !within_id_bound(&req.sender_id)
             || !within_id_bound(&req.destination_id)
@@ -1596,6 +1728,140 @@ impl ChatService for ChatServiceImpl {
             }
             Err(ClaimError::Backend(error)) => {
                 Err(backend_status("claim message identity failed", &*error))
+            }
+        }
+    }
+
+    async fn mirror_claim_identity(
+        &self,
+        request: Request<MirrorClaimIdentityRequest>,
+    ) -> Result<Response<MirrorClaimIdentityResponse>, Status> {
+        // The authority credential is checked before the request body is read,
+        // so a disabled or unauthorised caller learns nothing about the
+        // configured project or its stored claims.
+        let authority = self.authorize_authority(&request)?;
+        let req = request.into_inner();
+
+        // This RPC can only write the one explicitly enrolled disposable
+        // namespace. It is not a general write path for other projects.
+        if !authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "project is not the enrolled authority scope",
+            ));
+        }
+
+        if !within_id_bound(&req.project_id)
+            || !within_id_bound(&req.sender_id)
+            || !within_id_bound(&req.destination_id)
+        {
+            return Err(Status::invalid_argument(
+                "project_id, sender_id and destination_id are required",
+            ));
+        }
+
+        if !within_content_bound(&req.content) {
+            return Err(Status::invalid_argument("content is too long"));
+        }
+
+        let kind = match MessageKind::try_from(req.kind) {
+            Ok(MessageKind::Direct) => KIND_DIRECT,
+            Ok(MessageKind::Room) => KIND_ROOM,
+            Ok(MessageKind::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("kind must be DIRECT or ROOM"));
+            }
+        };
+
+        if kind == KIND_DIRECT && req.sender_id == req.destination_id {
+            return Err(Status::invalid_argument(
+                "sender_id and destination_id must differ for a direct message",
+            ));
+        }
+
+        let client_message_id = parse_client_message_id(&req.client_message_id)?;
+
+        let message_id = Uuid::parse_str(&req.message_id)
+            .map_err(|_| Status::invalid_argument("message_id must be a UUID"))?;
+        if !is_timeuuid(message_id) {
+            return Err(Status::invalid_argument(
+                "message_id must be an RFC 4122 v1 (time) UUID",
+            ));
+        }
+
+        let embedded_timestamp = ms_from_timeuuid(message_id).ok_or_else(|| {
+            Status::invalid_argument("message_id must be an RFC 4122 v1 (time) UUID")
+        })?;
+        if req.timestamp != embedded_timestamp {
+            return Err(Status::invalid_argument(
+                "timestamp does not match the canonical message_id",
+            ));
+        }
+
+        // Keep the same event-time policy as the business writes. A historical
+        // replay is allowed; a far-future supplied id is not.
+        ensure_event_time_within_bounds(message_id)?;
+
+        if req.payload_fingerprint.len() != 32 {
+            return Err(Status::invalid_argument(
+                "payload_fingerprint must be exactly 32 bytes",
+            ));
+        }
+
+        let scope = ClaimScope {
+            project_id: &req.project_id,
+            sender_id: &req.sender_id,
+            kind,
+            destination_id: &req.destination_id,
+            client_message_id,
+        };
+
+        let supplied = SuppliedIdentity {
+            message_id,
+            timestamp: req.timestamp,
+            payload_fingerprint: &req.payload_fingerprint,
+        };
+
+        match mirror_claim_identity(&self.session, &self.queries, &scope, supplied, &req.content)
+            .await
+        {
+            Ok(outcome) => {
+                let (identity, created) = match outcome {
+                    ClaimOutcome::Created(identity) => (identity, true),
+                    ClaimOutcome::Existing(identity) => (identity, false),
+                };
+
+                Ok(Response::new(MirrorClaimIdentityResponse {
+                    message_id: identity.message_id.to_string(),
+                    timestamp: identity.created_at.0,
+                    created,
+                }))
+            }
+            Err(MirrorClaimError::InvalidIdentity) => Err(Status::invalid_argument(
+                "message_id and timestamp are not a canonical v1 identity",
+            )),
+            Err(MirrorClaimError::FingerprintMismatch) => Err(Status::invalid_argument(
+                "payload_fingerprint does not match the content and scope",
+            )),
+            // A hard integrity conflict. The stored row is retained unchanged;
+            // the caller must stop and escalate, never retry with another id.
+            Err(MirrorClaimError::Conflict) => {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    sender_id = %req.sender_id,
+                    kind,
+                    destination_id = %req.destination_id,
+                    message_id = %message_id,
+                    "canonical identity conflict: stored claim does not match supplied identity"
+                );
+                Err(Status::failed_precondition(
+                    "canonical identity conflict: stored claim does not match the supplied id, \
+                     timestamp and fingerprint",
+                ))
+            }
+            Err(MirrorClaimError::NotVisible) => Err(Status::unavailable(
+                "canonical identity is not readable yet",
+            )),
+            Err(MirrorClaimError::Backend(error)) => {
+                Err(backend_status("mirror claim identity failed", &*error))
             }
         }
     }

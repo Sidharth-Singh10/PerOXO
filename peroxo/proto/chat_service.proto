@@ -51,6 +51,19 @@ service ChatService {
   rpc ClaimMessageIdentity(ClaimMessageIdentityRequest)
   returns (ClaimMessageIdentityResponse);
 
+  // Create or verify a canonical identity supplied by an enrolled, trusted
+  // authority. The server never mints, renames, or remaps here: it either
+  // inserts the exact supplied identity or proves the stored row matches it.
+  // A mismatch is a hard conflict, never a second identity.
+  //
+  // Disabled by default. It is enabled only when this instance is explicitly
+  // provisioned with one disposable authority project and that authority's
+  // dedicated credential. The credential is presented in the
+  // `x-authority-credential` metadata header; the generic service bearer secret
+  // (and ALLOW_INSECURE_GRPC) does not grant this RPC.
+  rpc MirrorClaimIdentity(MirrorClaimIdentityRequest)
+  returns (MirrorClaimIdentityResponse);
+
 }
 
 message WriteDMRequest {
@@ -311,5 +324,38 @@ message ClaimMessageIdentityResponse {
   // True only for the caller whose insert won; false when an existing claim
   // was read back. Both outcomes are success: a false still returns the
   // canonical identity, so the caller can proceed or retry its write.
+  bool   created    = 3;
+}
+
+message MirrorClaimIdentityRequest {
+  string      project_id        = 1;
+  string      sender_id         = 2;
+  MessageKind kind              = 3;
+  // Recipient user id for DIRECT, room id for ROOM.
+  string      destination_id    = 4;
+  // Client-generated idempotency key; must be a non-nil UUID.
+  string      client_message_id = 5;
+  // Payload, hashed server-side and never stored. The server recomputes the
+  // production-exact fingerprint and requires `payload_fingerprint` to match.
+  string      content           = 6;
+  // Canonical RFC 4122 v1 (time) UUID assigned by the authority. Never
+  // generated, renamed, or remapped by this RPC.
+  string      message_id        = 7;
+  // Unix milliseconds. Must equal the v1 timestamp embedded in `message_id`.
+  int64       timestamp         = 8;
+  // Exactly 32 bytes: SHA-256 over the exact scope and content using the
+  // production `peroxo.message-identity.v1` framing. A length or digest
+  // mismatch is rejected before any database access.
+  bytes       payload_fingerprint = 9;
+}
+
+message MirrorClaimIdentityResponse {
+  // The supplied canonical id, echoed only after the stored row was proven to
+  // match it.
+  string message_id = 1;
+  // Unix milliseconds derived from `message_id`.
+  int64  timestamp  = 2;
+  // True only when this call's conditional insert won; false when an existing
+  // identical claim was verified. Both outcomes are success.
   bool   created    = 3;
 }

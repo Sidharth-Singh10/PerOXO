@@ -1465,6 +1465,143 @@ pub async fn claim_message_identity(
     Ok(ClaimOutcome::Existing(stored))
 }
 
+/// A canonical identity supplied by an enrolled authority for create-or-verify.
+///
+/// Unlike [`claim_message_identity`], the server does not mint this id: it must
+/// be an RFC 4122 v1 UUID whose embedded milliseconds equal `timestamp`, and
+/// `payload_fingerprint` must be the production-exact digest of the exact scope
+/// and content.
+pub struct SuppliedIdentity<'a> {
+    pub message_id: Uuid,
+    pub timestamp: i64,
+    pub payload_fingerprint: &'a [u8],
+}
+
+/// Why a supplied canonical identity could not be created or verified.
+pub enum MirrorClaimError {
+    /// The supplied id is not a v1 UUID, or its embedded time is not the
+    /// supplied timestamp.
+    InvalidIdentity,
+    /// The supplied fingerprint is not the server's content-bound digest.
+    FingerprintMismatch,
+    /// The exact scope is already bound to a different id, timestamp, or
+    /// fingerprint. This is a hard integrity conflict: never overwrite,
+    /// round, or remap either side.
+    Conflict,
+    /// The conditional insert applied but the row cannot be read back yet.
+    NotVisible,
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl std::fmt::Debug for MirrorClaimError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MirrorClaimError::InvalidIdentity => {
+                formatter.write_str("MirrorClaimError::InvalidIdentity")
+            }
+            MirrorClaimError::FingerprintMismatch => {
+                formatter.write_str("MirrorClaimError::FingerprintMismatch")
+            }
+            MirrorClaimError::Conflict => formatter.write_str("MirrorClaimError::Conflict"),
+            MirrorClaimError::NotVisible => formatter.write_str("MirrorClaimError::NotVisible"),
+            MirrorClaimError::Backend(error) => {
+                write!(formatter, "MirrorClaimError::Backend({error})")
+            }
+        }
+    }
+}
+
+/// Creates or verifies a canonical identity supplied by an enrolled authority.
+///
+/// This reuses the existing claim LWT (`q_claim_identity`, `LocalSerial`) and
+/// typed lookup. The conditional insert supplies the authority's id instead of
+/// minting one, so the write still has exactly one winner. The read-back then
+/// proves the stored row is the supplied identity; any difference is
+/// [`MirrorClaimError::Conflict`], never a remap onto the stored value.
+pub async fn mirror_claim_identity(
+    session: &Session,
+    queries: &crate::Queries,
+    scope: &ClaimScope<'_>,
+    supplied: SuppliedIdentity<'_>,
+    content: &str,
+) -> Result<ClaimOutcome, MirrorClaimError> {
+    if !is_timeuuid(supplied.message_id) {
+        return Err(MirrorClaimError::InvalidIdentity);
+    }
+
+    let Some(event_ms) = ms_from_timeuuid(supplied.message_id) else {
+        return Err(MirrorClaimError::InvalidIdentity);
+    };
+
+    if event_ms != supplied.timestamp {
+        return Err(MirrorClaimError::InvalidIdentity);
+    }
+
+    let fingerprint = payload_fingerprint(scope, content);
+    if supplied.payload_fingerprint != fingerprint.as_slice() {
+        return Err(MirrorClaimError::FingerprintMismatch);
+    }
+
+    // The stored timestamp is derived from the id, not taken from the request,
+    // even though the equality check above makes the two identical. That keeps
+    // the canonical binding a function of the canonical id alone.
+    let created_at = CqlTimestamp(event_ms);
+
+    let result = session
+        .execute_unpaged(
+            &queries.q_claim_identity,
+            (
+                scope.project_id,
+                scope.sender_id,
+                scope.kind,
+                scope.destination_id,
+                scope.client_message_id,
+                CqlTimeuuid::from(supplied.message_id),
+                created_at,
+                fingerprint.as_slice(),
+            ),
+        )
+        .await
+        .map_err(|error| MirrorClaimError::Backend(Box::new(error)))?;
+
+    // `[applied]` is the one-winner decision. ScyllaDB sends `[applied]` plus
+    // the existing row; Cassandra sends only `[applied]`. The authoritative row
+    // is still read back separately below, so only the Boolean is decoded here.
+    let rows = result
+        .into_rows_result()
+        .map_err(|error| MirrorClaimError::Backend(Box::new(error)))?;
+    let row = rows
+        .first_row::<Row>()
+        .map_err(|error| MirrorClaimError::Backend(Box::new(error)))?;
+    let applied = match row.columns.first() {
+        Some(Some(CqlValue::Boolean(applied))) => *applied,
+        other => {
+            return Err(MirrorClaimError::Backend(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected conditional-insert result: {other:?}"),
+            ))));
+        }
+    };
+
+    let stored = lookup_claim(session, queries, scope)
+        .await
+        .map_err(MirrorClaimError::Backend)?
+        .ok_or(MirrorClaimError::NotVisible)?;
+
+    if stored.message_id != supplied.message_id
+        || stored.created_at.0 != event_ms
+        || stored.payload_fingerprint != fingerprint
+    {
+        return Err(MirrorClaimError::Conflict);
+    }
+
+    if applied {
+        Ok(ClaimOutcome::Created(stored))
+    } else {
+        Ok(ClaimOutcome::Existing(stored))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

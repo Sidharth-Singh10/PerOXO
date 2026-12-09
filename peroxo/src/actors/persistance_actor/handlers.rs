@@ -1596,6 +1596,13 @@ mod tests {
         ) -> Result<Response<crate::ClaimMessageIdentityResponse>, Status> {
             Err(Status::unimplemented("fake"))
         }
+
+        async fn mirror_claim_identity(
+            &self,
+            _request: Request<crate::MirrorClaimIdentityRequest>,
+        ) -> Result<Response<crate::MirrorClaimIdentityResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
     }
 
     /// A v1 id whose embedded time is `millis` (+ `extra_100ns`), so ordering
