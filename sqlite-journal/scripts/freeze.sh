@@ -18,6 +18,16 @@ fi
 
 RUN_ID="${1:-frozen-$(date -u +%Y%m%dT%H%M%SZ)}"
 CAMPAIGN_ID="${CAMPAIGN_ID:-ACC-2026-12-08-001}"
+WARMUP_S="${WARMUP_S:-30}"
+DURATION_S="${DURATION_S:-1800}"
+case "$WARMUP_S" in
+  ''|*[!0-9]*) echo "freeze: WARMUP_S must be an integer" >&2; exit 2 ;;
+esac
+case "$DURATION_S" in
+  ''|*[!0-9]*) echo "freeze: DURATION_S must be an integer" >&2; exit 2 ;;
+esac
+[[ "$WARMUP_S" -ge 30 ]] || { echo "freeze: WARMUP_S is below the approved 30 s floor" >&2; exit 2; }
+[[ "$DURATION_S" -ge 1800 ]] || { echo "freeze: DURATION_S is below the approved 1800 s floor" >&2; exit 2; }
 TARGET="$PREREG_DIR/$RUN_ID.json"
 if [[ -e "$TARGET" ]]; then
   echo "freeze: refusing to overwrite $TARGET" >&2
@@ -26,7 +36,7 @@ fi
 
 PROVENANCE="$("$BIN" \
   --print-provenance --campaign-id "$CAMPAIGN_ID" \
-  --rate 1000 --warmup 30 --duration 1800 \
+  --rate 1000 --warmup "$WARMUP_S" --duration "$DURATION_S" \
   --producers 8 --queue-capacity 1024 --sample-queue-capacity 65536 \
   --size-mode mix --duplicate-per-mille 20 --duplicate-lag 1 \
   --completion-mode balanced --completion-batch 64 --completion-delay-ms 0 \
@@ -37,17 +47,20 @@ PROVENANCE="$("$BIN" \
   --checkpoint-busy-timeout-ms 100 --writer-busy-timeout-ms 50 \
   --storage-check-interval 256 --completion-reserve-mb 128 --overshoot-mb 64 \
   --disk-reserve-mb 640 --max-storage-mb 8192 --max-identities 3000000 --max-outstanding-targets 4096 \
-  --readers 0 --reader-hold-ms 0)"
+  --readers 0 --reader-hold-ms 0 \
+  --resource-interval-ms 1000 --resource-detail-every 5)"
 
 SOURCE_TREE="$(printf '%s' "$PROVENANCE" | sed -n 's/.*"source_tree":"\([^"]*\)".*/\1/p')"
 SOURCE_SHA="$(printf '%s' "$PROVENANCE" | sed -n 's/.*"source_manifest_sha256":"\([^"]*\)".*/\1/p')"
 CONFIG_SHA="$(printf '%s' "$PROVENANCE" | sed -n 's/.*"configuration_bundle_sha256":"\([^"]*\)".*/\1/p')"
+CONFIG_SCHEMA="$(printf '%s' "$PROVENANCE" | sed -n 's/.*"configuration_bundle_schema":"\([^"]*\)".*/\1/p')"
+[[ -n "$CONFIG_SCHEMA" ]] || { echo "freeze: provenance lacks configuration_bundle_schema" >&2; exit 2; }
 BINARY_SHA="$(printf '%s' "$PROVENANCE" | sed -n 's/.*"binary_sha256":"\([^"]*\)".*/\1/p')"
 CRASH_SHA="$(printf '%s' "$PROVENANCE" | sed -n 's/.*"crash_oracle_binary_sha256":"\([^"]*\)".*/\1/p')"
 
-python3 - "$TARGET" "$SOURCE_SHA" "$CONFIG_SHA" "$BINARY_SHA" "$CRASH_SHA" "$CAMPAIGN_ID" "$SOURCE_TREE" <<'PY'
+python3 - "$TARGET" "$SOURCE_SHA" "$CONFIG_SHA" "$CONFIG_SCHEMA" "$BINARY_SHA" "$CRASH_SHA" "$CAMPAIGN_ID" "$SOURCE_TREE" "$WARMUP_S" "$DURATION_S" <<'PY'
 import json, sys
-target, source, config, binary, crash, campaign, tree = sys.argv[1:]
+target, source, config, config_schema, binary, crash, campaign, tree, warmup, duration = sys.argv[1:]
 doc = {
   "campaign_id": campaign,
   "policy_revision": 6,
@@ -57,8 +70,8 @@ doc = {
   "performance_targets_approved": False,
   "owner_approval": "pending",
   "rate": 1000,
-  "warmup_s": 30,
-  "duration_s": 1800,
+  "warmup_s": int(warmup),
+  "duration_s": int(duration),
   "completion_reserve_bytes": 134217728,
   "total_reserve_bytes": 671088640,
   "overshoot_bytes": 67108864,
@@ -70,6 +83,7 @@ doc = {
   "source_manifest_sha256": source,
   "source_tree": tree,
   "configuration_bundle_sha256": config,
+  "configuration_bundle_schema": config_schema,
   "bench_binary_sha256": binary,
   "crash_oracle_binary_sha256": crash,
   "crash_approved": False,

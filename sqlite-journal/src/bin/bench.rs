@@ -51,7 +51,8 @@ use sqlite_journal::workload::{
     SizeMode, WorkloadConfig, fixture_manifest, intended_offset_ns, request_for_with,
 };
 
-const HARNESS_VERSION: &str = "sqlite-journal-eval/3";
+const HARNESS_VERSION: &str = "sqlite-journal-eval/4";
+const CONFIG_BUNDLE_SCHEMA: &str = "peroxo.config-bundle.v2";
 
 /// Provisional absolute gates. They are never relaxed by this harness or by a
 /// preregistration file; a preregistration may only be stricter.
@@ -60,7 +61,20 @@ const GATE_P95_NS: u64 = 1_000_000; // 1 ms
 const GATE_P99_NS: u64 = 2_000_000; // 2 ms
 const REQUIRED_RATE: u64 = 1_000;
 const REQUIRED_DURATION_S: u64 = 1_800;
-const REQUIRED_WARMUP_S: u64 = 60;
+// The approved policy, every prior preregistration and the sustained wrapper
+// all use a 30 s warmup. A preregistration may still demand a longer one; the
+// effective value is max(prereg, this floor).
+const REQUIRED_WARMUP_S: u64 = 30;
+// M-18 allows the physical file high-water to exceed physical_hard by the
+// preregistered diagnostic margin. This is not a new threshold: it is the
+// existing 256 MiB + 8 MiB ceiling expressed once.
+const M18_PHYSICAL_MARGIN_BYTES: u64 = 8 * 1024 * 1024;
+// The required M-18 cell is the frozen policy cell, not whatever limits a
+// focused diagnostic happens to pass. A focused cell may report telemetry, but
+// it cannot satisfy the gate.
+const M18_REQUIRED_PHYSICAL_SOFT_MB: u64 = 64;
+const M18_REQUIRED_PHYSICAL_HARD_MB: u64 = 256;
+const M18_POLICY_PHYSICAL_HARD_BYTES: u64 = 256 * 1024 * 1024;
 
 const OUT_ACCEPTED: u8 = 1;
 const OUT_DUPLICATE: u8 = 2;
@@ -863,6 +877,7 @@ struct SinkCounts {
     duplicate: u64,
     rejected: u64,
     rejected_by_reason: [u64; 13],
+    rejected_by_reason_measured: [u64; 13],
     accepted_measured: u64,
     duplicate_measured: u64,
     rejected_measured: u64,
@@ -1000,6 +1015,7 @@ fn sample_writer(
                             counts.rejected_by_reason[reason] += 1;
                             if sample.intended_window {
                                 counts.rejected_measured += 1;
+                                counts.rejected_by_reason_measured[reason] += 1;
                                 rejected.add(sample.latency_ns);
                             }
                         }
@@ -2222,7 +2238,7 @@ fn print_provenance(args: &Args) {
         .unwrap_or_default();
     let crash_oracle = exe.with_file_name("crash_oracle");
     println!(
-        "{{\"harness_version\":{},\"generated_at_ms\":{},\"campaign_id\":{},\"source_commit\":{},\"source_tree\":{},\"source_worktree_clean\":{},\"source_manifest_sha256\":{},\"configuration_bundle_sha256\":{},\"source_files\":{},\"binary\":{},\"binary_sha256\":{},\"crash_oracle_binary_sha256\":{},\"sqlite_version\":{},\"sqlite_version_number\":{},\"sqlite_source_id\":{},\"fixture_count\":{},\"fixture_digest\":{},\"fixture_streams\":{},\"fixture_duplicates\":{},\"fixture_size_counts\":{},\"policy\":{},\"gates\":{{\"accepted_p50_ns_max\":{},\"accepted_p95_ns_max\":{},\"accepted_p99_ns_max\":{},\"zero_violations\":true}}}}",
+        "{{\"harness_version\":{},\"generated_at_ms\":{},\"campaign_id\":{},\"source_commit\":{},\"source_tree\":{},\"source_worktree_clean\":{},\"source_manifest_sha256\":{},\"configuration_bundle_sha256\":{},\"configuration_bundle_schema\":{},\"source_files\":{},\"binary\":{},\"binary_sha256\":{},\"crash_oracle_binary_sha256\":{},\"sqlite_version\":{},\"sqlite_version_number\":{},\"sqlite_source_id\":{},\"fixture_count\":{},\"fixture_digest\":{},\"fixture_streams\":{},\"fixture_duplicates\":{},\"fixture_size_counts\":{},\"policy\":{},\"gates\":{{\"accepted_p50_ns_max\":{},\"accepted_p95_ns_max\":{},\"accepted_p99_ns_max\":{},\"zero_violations\":true}}}}",
         json_string(HARNESS_VERSION),
         now_ms(),
         json_string(&args.campaign_id),
@@ -2231,6 +2247,7 @@ fn print_provenance(args: &Args) {
         source.clean,
         json_string(&source_digest),
         json_string(&config_digest),
+        json_string(CONFIG_BUNDLE_SCHEMA),
         hashes_json(&source.hashes),
         json_string(&exe_name),
         json_string(&sha256_file(&exe)),
@@ -2301,11 +2318,11 @@ fn run_measured(args: Args) -> i32 {
                         args.duration_s,
                         prereg.duration_s.max(REQUIRED_DURATION_S)
                     ));
-                } else if args.warmup_s < prereg.warmup_s.max(REQUIRED_WARMUP_S) {
+                } else if args.warmup_s < required_warmup_s(prereg.warmup_s) {
                     blocked = Some(format!(
                         "warmup {}s is below the pre-registered/required {}s",
                         args.warmup_s,
-                        prereg.warmup_s.max(REQUIRED_WARMUP_S)
+                        required_warmup_s(prereg.warmup_s)
                     ));
                 } else if args.max_storage_mb == 0 {
                     blocked = Some("a finite --max-storage-mb is mandatory for acceptance".into());
@@ -2772,10 +2789,32 @@ fn run_measured(args: Args) -> i32 {
         baseline.cpu_seconds / baseline.messages as f64
     };
     let writer_cpu_estimate = writer_cpu_seconds_value;
+    // The expectation flag is an instruction, not evidence. Only observed
+    // typed capacity rejections count, and this evidence is needed before the
+    // exploratory exit path can be decided.
+    let capacity_evidence = capacity_observed(
+        analysis.counts.rejected_by_reason[REASON_STORAGE_CAP as usize],
+        analysis.counts.rejected_by_reason[REASON_IDENTITY_CAP as usize],
+        stats.storage_cap,
+        stats.identity_cap,
+    );
 
     let mut violations: Vec<String> = Vec::new();
     if let Some(fatal) = &counters.fatal {
         violations.push(fatal.clone());
+    }
+    if args.expect_capacity_rejection {
+        if !capacity_evidence {
+            violations.push(
+                "expected capacity rejection was requested but no typed capacity rejection was observed"
+                    .into(),
+            );
+        }
+        if pending_incomplete_end != 0 {
+            violations.push(format!(
+                "expected capacity run ended with {pending_incomplete_end} unsettled items"
+            ));
+        }
     }
     if counters.sink_errors > 0 {
         violations.push(format!("{} sample-sink errors", counters.sink_errors));
@@ -2855,11 +2894,6 @@ fn run_measured(args: Args) -> i32 {
     let hard_backlog_bytes = args.hard_backlog_mb.saturating_mul(1024 * 1024);
     let overshoot_bytes = args.overshoot_mb.saturating_mul(1024 * 1024);
     let backlog_allowed = hard_backlog_bytes.saturating_add(overshoot_bytes);
-    let capacity_exercised = args.expect_capacity_rejection
-        || analysis.counts.rejected_by_reason[REASON_STORAGE_CAP as usize] > 0
-        || analysis.counts.rejected_by_reason[REASON_IDENTITY_CAP as usize] > 0
-        || stats.storage_cap > 0
-        || stats.identity_cap > 0;
     let sqlite_version_number = runtime
         .as_ref()
         .map(|runtime| runtime.sqlite_version_number as u64)
@@ -2873,6 +2907,30 @@ fn run_measured(args: Args) -> i32 {
     } else {
         "incomplete"
     };
+    let close_checkpoint_max_wal_bytes = close_report
+        .as_ref()
+        .map(|report| report.checkpoint.max_wal_bytes)
+        .unwrap_or(0);
+    let close_final_checkpoint_error = close_report
+        .as_ref()
+        .and_then(|report| report.final_checkpoint.as_ref())
+        .and_then(|report| report.error.clone());
+    let close_checkpoint_join_panic = close_report
+        .as_ref()
+        .and_then(|report| report.checkpoint.last_join_panic.clone());
+    let m18_frozen = m18_frozen_required_config(&args, prereg.as_ref());
+    let m18_ceiling_bytes = m18_policy_ceiling_bytes();
+    let m18_peak_bytes = m18_physical_peak(
+        resources.wal_peak,
+        checkpoint_stats.max_wal_bytes,
+        close_checkpoint_max_wal_bytes,
+    );
+    // Prefer measured-window typed rejection counts. Whole-run core counters
+    // are reported separately and are not mixed into this measured label.
+    let m18_storage_cap_rejects_measured =
+        analysis.counts.rejected_by_reason_measured[REASON_STORAGE_CAP as usize];
+    let m18_wal_pressure_rejects_measured =
+        analysis.counts.rejected_by_reason_measured[REASON_WAL_PRESSURE as usize];
     let mut gates = vec![
         gate_ge(
             "bundled_sqlite_version_number_min",
@@ -2938,6 +2996,70 @@ fn run_measured(args: Args) -> i32 {
             overlap.max_full_per_10s,
             true,
         ),
+        // M-18 sub-checks. Each is reported separately so a green WAL ceiling
+        // cannot hide a missing restart, a reset-stall cohort, or a typed
+        // rejection in the required balanced cell.
+        Gate {
+            name: "m18_frozen_required_config",
+            class: "mandatory",
+            threshold: 1,
+            actual: u64::from(m18_frozen),
+            status: if m18_frozen { "pass" } else { "incomplete" },
+            blocks_phase_d: true,
+        },
+        Gate {
+            name: "m18_physical_wal_peak_bytes",
+            class: "mandatory",
+            threshold: m18_ceiling_bytes,
+            actual: m18_peak_bytes,
+            status: m18_physical_status(m18_peak_bytes, m18_ceiling_bytes),
+            blocks_phase_d: true,
+        },
+        Gate {
+            name: "m18_successful_restarts",
+            class: "mandatory",
+            threshold: 1,
+            actual: checkpoint_stats.reset_ok,
+            status: m18_restart_status(
+                m18_frozen,
+                checkpoint_stats.reset_attempts,
+                checkpoint_stats.reset_ok,
+            ),
+            blocks_phase_d: true,
+        },
+        Gate {
+            name: "m18_healthy_typed_rejects_measured_window",
+            class: "mandatory",
+            threshold: 0,
+            actual: m18_storage_cap_rejects_measured
+                .saturating_add(m18_wal_pressure_rejects_measured),
+            status: m18_typed_reject_status(
+                m18_frozen,
+                m18_storage_cap_rejects_measured,
+                m18_wal_pressure_rejects_measured,
+            ),
+            blocks_phase_d: true,
+        },
+        Gate {
+            name: "m18_reset_latency_reported",
+            class: "mandatory",
+            threshold: 1,
+            actual: overlap.restart_latency_count,
+            status: m18_reset_latency_status(m18_frozen, overlap.restart_latency_count),
+            blocks_phase_d: true,
+        },
+        // `frames_appended` is an observational estimate, not an exact
+        // logical-WAL-byte count. Missing exact evidence is an incomplete
+        // mandatory proof, not a pass. The estimate is emitted separately in
+        // the summary and is never used to pass the count gate.
+        Gate {
+            name: "m18_reset_count_bound_exact_evidence",
+            class: "mandatory",
+            threshold: 0,
+            actual: 0,
+            status: "incomplete",
+            blocks_phase_d: true,
+        },
         Gate {
             name: "m16_reserve_cost_proof",
             class: "mandatory",
@@ -2989,19 +3111,15 @@ fn run_measured(args: Args) -> i32 {
             },
             threshold: 0,
             actual: if args.expect_capacity_rejection {
-                u64::from(!(capacity_exercised && pending_incomplete_end == 0))
+                u64::from(!(capacity_evidence && pending_incomplete_end == 0))
             } else {
                 0
             },
-            status: if args.expect_capacity_rejection {
-                if capacity_exercised && pending_incomplete_end == 0 {
-                    "pass"
-                } else {
-                    "fail"
-                }
-            } else {
-                "not_run"
-            },
+            status: capacity_settlement_status(
+                args.expect_capacity_rejection,
+                capacity_evidence,
+                pending_incomplete_end,
+            ),
             blocks_phase_d: args.expect_capacity_rejection,
         },
         Gate {
@@ -3024,14 +3142,8 @@ fn run_measured(args: Args) -> i32 {
                 "companion"
             },
             threshold: 0,
-            actual: if capacity_exercised { 0 } else { 1 },
-            status: if capacity_exercised {
-                "pass"
-            } else if args.expect_capacity_rejection {
-                "fail"
-            } else {
-                "not_run"
-            },
+            actual: if capacity_evidence { 0 } else { 1 },
+            status: capacity_path_status(args.expect_capacity_rejection, capacity_evidence),
             blocks_phase_d: args.expect_capacity_rejection,
         },
         // Provisional P-02/P-03/P-08. A miss is reported; P-01 is the only
@@ -3083,7 +3195,7 @@ fn run_measured(args: Args) -> i32 {
             "wal_high_water_bytes",
             "provisional",
             268_435_456,
-            resources.wal_peak,
+            m18_peak_bytes,
             false,
         ),
         gate_le(
@@ -3206,6 +3318,10 @@ fn run_measured(args: Args) -> i32 {
         runtime: runtime.as_ref(),
         checkpoint_runtime: checkpoint_runtime.as_ref(),
         checkpoint: &checkpoint_stats,
+        close_checkpoint_max_wal_bytes,
+        close_report_available: close_report.is_some(),
+        close_final_checkpoint_error: close_final_checkpoint_error.as_deref(),
+        close_checkpoint_join_panic: close_checkpoint_join_panic.as_deref(),
         analysis: &analysis,
         overlap: &overlap,
         resources: &resources,
@@ -3464,6 +3580,7 @@ struct CheckpointBucket {
     physical_after: u64,
     stalled: bool,
     escalated: bool,
+    reset_attempts: u32,
     count: u64,
     hist: LogHist,
 }
@@ -3478,6 +3595,11 @@ struct CheckpointOverlap {
     per_second_during: Vec<(u64, u64, u64)>, // second, max_ns, count
     execution: LogHist,
     execution_count: u64,
+    /// Duration of checkpoint passes that attempted at least one reset,
+    /// including escalated attempts and busy failures. This is the M-18
+    /// reset-stall cohort.
+    restart_latency: LogHist,
+    restart_latency_count: u64,
     max_backlog_bytes: u64,
     restart_on_soft: u64,
     truncate_during_load: u64,
@@ -3536,6 +3658,10 @@ fn analyze_checkpoint_overlap(
                 idle: fields[15] != "0",
                 wal_after: fields[20].parse().unwrap_or(0),
                 error: fields[24].to_string(),
+                reset_attempts: fields
+                    .get(25)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
             };
             overlap.max_backlog_bytes = overlap.max_backlog_bytes.max(row.backlog_bytes);
             if row.stalled {
@@ -3623,10 +3749,20 @@ fn analyze_checkpoint_overlap(
             physical_after: event.wal_after,
             stalled: event.stalled,
             escalated: event.escalated,
+            reset_attempts: event.reset_attempts,
             count: 0,
             hist: LogHist::new(96),
         })
         .collect();
+    overlap.restart_latency = LogHist::new(256);
+    for bucket in &overlap.per_checkpoint {
+        // A reset attempt can be escalated to FULL or TRUNCATE; the final mode
+        // alone would hide that stall. Count any pass that attempted a reset.
+        if bucket.reset_attempts > 0 {
+            overlap.restart_latency.add(bucket.duration_ns);
+            overlap.restart_latency_count += 1;
+        }
+    }
 
     let end_window = warmup_ns.saturating_add(measurement_ns);
     let mut per_second_during: Vec<LogHist> = (0..window_count).map(|_| LogHist::new(96)).collect();
@@ -3727,6 +3863,7 @@ struct CheckpointEventRow {
     idle: bool,
     wal_after: u64,
     error: String,
+    reset_attempts: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -3804,6 +3941,202 @@ fn gate_ge(
     }
 }
 
+/// Effective warmup floor. A preregistration may be stricter, never looser
+/// than the approved 30 s policy.
+fn required_warmup_s(prereg_warmup_s: u64) -> u64 {
+    prereg_warmup_s.max(REQUIRED_WARMUP_S)
+}
+
+/// M-18 is defined for the required balanced-completion workload. Other cells
+/// may report telemetry, but they cannot substitute for that proof.
+fn m18_balanced_cell(mode: CompletionMode) -> bool {
+    matches!(mode, CompletionMode::Balanced)
+}
+
+/// The frozen required configuration for M-18. Focused or unfrozen cells are
+/// explicitly not eligible, even when their local WAL behaviour is healthy.
+fn m18_frozen_required_config(args: &Args, prereg: Option<&Prereg>) -> bool {
+    if !args.acceptance {
+        return false;
+    }
+    let Some(prereg) = prereg else {
+        return false;
+    };
+    if !prereg.approved
+        || !prereg.engineering_approved
+        || prereg.source_manifest_sha256.is_none()
+        || prereg.configuration_bundle_sha256.is_none()
+        || prereg.bench_binary_sha256.is_none()
+    {
+        return false;
+    }
+    if prereg.campaign_id.as_deref() != Some(args.campaign_id.as_str()) {
+        return false;
+    }
+    if prereg.rate != REQUIRED_RATE
+        || args.rate != REQUIRED_RATE
+        || prereg.duration_s < REQUIRED_DURATION_S
+        || args.duration_s < prereg.duration_s
+    {
+        return false;
+    }
+    if args.warmup_s < required_warmup_s(prereg.warmup_s)
+        || !m18_balanced_cell(args.completion_mode)
+    {
+        return false;
+    }
+    if args.physical_soft_mb != M18_REQUIRED_PHYSICAL_SOFT_MB
+        || args.physical_hard_mb != M18_REQUIRED_PHYSICAL_HARD_MB
+    {
+        return false;
+    }
+    if args.max_storage_mb == 0
+        || args.max_identities == 0
+        || !args.reclaim
+        || args.readers != 0
+        || args.expect_capacity_rejection
+    {
+        return false;
+    }
+    true
+}
+
+/// Existing M-18 policy ceiling: physical_hard + 8 MiB. This is a restatement
+/// of the frozen policy, not a new threshold.
+fn m18_physical_ceiling(physical_hard_bytes: u64) -> u64 {
+    physical_hard_bytes.saturating_add(M18_PHYSICAL_MARGIN_BYTES)
+}
+
+fn m18_policy_ceiling_bytes() -> u64 {
+    m18_physical_ceiling(M18_POLICY_PHYSICAL_HARD_BYTES)
+}
+
+/// Combine all independent live observations: the resource sampler, the
+/// pre-close checkpoint stats, and the final close-path checkpoint stats.
+/// None alone is a complete high-water measurement.
+fn m18_physical_peak(
+    resource_peak_bytes: u64,
+    checkpoint_peak_bytes: u64,
+    close_checkpoint_peak_bytes: u64,
+) -> u64 {
+    resource_peak_bytes
+        .max(checkpoint_peak_bytes)
+        .max(close_checkpoint_peak_bytes)
+}
+
+fn m18_physical_status(peak_bytes: u64, ceiling_bytes: u64) -> &'static str {
+    if peak_bytes == 0 {
+        "incomplete"
+    } else if peak_bytes > ceiling_bytes {
+        "fail"
+    } else {
+        // A sampled value at or below the ceiling is an observation, not a
+        // certified high-water proof.
+        "incomplete"
+    }
+}
+
+fn m18_physical_classification(frozen: bool, peak_bytes: u64, ceiling_bytes: u64) -> &'static str {
+    if peak_bytes == 0 {
+        "not_observed"
+    } else if peak_bytes > ceiling_bytes {
+        "exceeded_policy_ceiling"
+    } else if !frozen {
+        "not_frozen_required_config"
+    } else {
+        "observed_below_ceiling_diagnostic"
+    }
+}
+
+fn m18_restart_status(frozen: bool, reset_attempts: u64, reset_ok: u64) -> &'static str {
+    if !frozen {
+        "incomplete"
+    } else if reset_ok > 0 {
+        "pass"
+    } else if reset_attempts > 0 {
+        "fail"
+    } else {
+        // No RESTART was attempted, so there is no positive evidence that the
+        // reset path works. Do not turn absence into a pass.
+        "incomplete"
+    }
+}
+
+fn m18_typed_reject_status(
+    frozen: bool,
+    storage_cap_rejects: u64,
+    wal_pressure_rejects: u64,
+) -> &'static str {
+    if !frozen {
+        "incomplete"
+    } else if storage_cap_rejects == 0 && wal_pressure_rejects == 0 {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+fn m18_reset_latency_status(frozen: bool, restart_samples: u64) -> &'static str {
+    if !frozen || restart_samples == 0 {
+        "incomplete"
+    } else {
+        "pass"
+    }
+}
+
+/// A capacity expectation is an instruction to exercise a path, never
+/// evidence that the path was exercised. Only an observed typed capacity
+/// rejection counts.
+fn capacity_observed(
+    sample_storage_cap: u64,
+    sample_identity_cap: u64,
+    core_storage_cap: u64,
+    core_identity_cap: u64,
+) -> bool {
+    sample_storage_cap > 0
+        || sample_identity_cap > 0
+        || core_storage_cap > 0
+        || core_identity_cap > 0
+}
+
+fn capacity_settlement_status(expect: bool, observed: bool, pending: i64) -> &'static str {
+    if !expect {
+        "not_run"
+    } else if observed && pending == 0 {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+fn capacity_path_status(expect: bool, observed: bool) -> &'static str {
+    if observed {
+        "pass"
+    } else if expect {
+        "fail"
+    } else {
+        "not_run"
+    }
+}
+
+/// Diagnostic only. `frames_appended` is an observational estimate, not an
+/// exact logical-byte count. It can overcount on a missing or racy generation,
+/// so it cannot satisfy M-18's reset-count bound. The mandatory gate stays
+/// `incomplete` until certified exact evidence or a certified lower bound
+/// exists.
+fn m18_reset_count_bound_observational_estimate(
+    frames_appended: u64,
+    page_size: u64,
+    soft_bytes: u64,
+) -> u64 {
+    if soft_bytes == 0 {
+        return 0;
+    }
+    let bytes = (frames_appended as u128).saturating_mul(page_size as u128);
+    let soft = soft_bytes as u128;
+    (bytes.div_ceil(soft) + 2).min(u64::MAX as u128) as u64
+}
+
 fn gates_json(gates: &[Gate], status: &str) -> String {
     let mut out = String::new();
     out.push_str("{\"status\":");
@@ -3854,6 +4187,10 @@ struct SummaryInput<'a> {
     runtime: Option<&'a sqlite_journal::config::RuntimeInfo>,
     checkpoint_runtime: Option<&'a sqlite_journal::config::RuntimeInfo>,
     checkpoint: &'a sqlite_journal::checkpoint::CheckpointStats,
+    close_checkpoint_max_wal_bytes: u64,
+    close_report_available: bool,
+    close_final_checkpoint_error: Option<&'a str>,
+    close_checkpoint_join_panic: Option<&'a str>,
     analysis: &'a Analysis,
     overlap: &'a CheckpointOverlap,
     resources: &'a ResourceSummary,
@@ -3914,9 +4251,37 @@ struct SummaryInput<'a> {
 
 fn summary_json(input: &SummaryInput) -> String {
     let a = input.args;
+    let m18_peak_bytes = m18_physical_peak(
+        input.resources.wal_peak,
+        input.checkpoint.max_wal_bytes,
+        input.close_checkpoint_max_wal_bytes,
+    );
+    let m18_ceiling_bytes = m18_policy_ceiling_bytes();
+    let m18_frozen = m18_frozen_required_config(a, input.prereg);
+    let m18_storage_cap_measured =
+        input.analysis.counts.rejected_by_reason_measured[REASON_STORAGE_CAP as usize];
+    let m18_wal_pressure_measured =
+        input.analysis.counts.rejected_by_reason_measured[REASON_WAL_PRESSURE as usize];
+    let m18_storage_cap_whole_run =
+        input.analysis.counts.rejected_by_reason[REASON_STORAGE_CAP as usize];
+    let m18_wal_pressure_whole_run =
+        input.analysis.counts.rejected_by_reason[REASON_WAL_PRESSURE as usize];
+    let close_final_checkpoint_error = input
+        .close_final_checkpoint_error
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_string());
+    let close_checkpoint_join_panic = input
+        .close_checkpoint_join_panic
+        .map(json_string)
+        .unwrap_or_else(|| "null".to_string());
     let mut out = String::new();
     out.push('{');
     kv_str(&mut out, "harness_version", HARNESS_VERSION);
+    kv_str(
+        &mut out,
+        "configuration_bundle_schema",
+        CONFIG_BUNDLE_SCHEMA,
+    );
     kv_str(&mut out, "status", input.status);
     kv_str(
         &mut out,
@@ -4601,6 +4966,131 @@ fn summary_json(input: &SummaryInput) -> String {
     kv_num(&mut out, "data_after_bytes", input.data_after);
     kv_num(&mut out, "db_peak_bytes", input.resources.db_peak);
     kv_num(&mut out, "wal_peak_bytes", input.resources.wal_peak);
+    kv_num(
+        &mut out,
+        "checkpoint_max_wal_bytes_observation",
+        input.checkpoint.max_wal_bytes,
+    );
+    kv_num(
+        &mut out,
+        "close_checkpoint_max_wal_bytes",
+        input.close_checkpoint_max_wal_bytes,
+    );
+    kv_bool(
+        &mut out,
+        "close_report_available",
+        input.close_report_available,
+    );
+    kv_bool(
+        &mut out,
+        "close_final_checkpoint_errored",
+        input.close_final_checkpoint_error.is_some(),
+    );
+    kv_raw(
+        &mut out,
+        "close_final_checkpoint_error",
+        &close_final_checkpoint_error,
+    );
+    kv_raw(
+        &mut out,
+        "close_checkpoint_join_panic",
+        &close_checkpoint_join_panic,
+    );
+    kv_num(&mut out, "m18_physical_wal_peak_bytes", m18_peak_bytes);
+    kv_num(
+        &mut out,
+        "m18_physical_wal_ceiling_bytes",
+        m18_ceiling_bytes,
+    );
+    kv_str(&mut out, "m18_physical_wal_peak_scope", "whole_run");
+    kv_str(
+        &mut out,
+        "m18_physical_wal_peak_classification",
+        m18_physical_classification(m18_frozen, m18_peak_bytes, m18_ceiling_bytes),
+    );
+    kv_bool(&mut out, "m18_frozen_required_config", m18_frozen);
+    kv_bool(
+        &mut out,
+        "m18_required_balanced_cell",
+        m18_balanced_cell(a.completion_mode),
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_restarts_ok",
+        input.checkpoint.reset_ok,
+    );
+    kv_num(
+        &mut out,
+        "checkpoint_frames_appended_observational_estimate",
+        input.checkpoint.frames_appended,
+    );
+    kv_num(
+        &mut out,
+        "m18_reset_count_bound_observational_diagnostic",
+        m18_reset_count_bound_observational_estimate(
+            input.checkpoint.frames_appended,
+            4_096,
+            a.physical_soft_mb.saturating_mul(1024 * 1024),
+        ),
+    );
+    kv_str(&mut out, "m18_typed_reject_scope", "measured_window");
+    kv_num(
+        &mut out,
+        "storage_cap_only_rejections_measured_window",
+        m18_storage_cap_measured,
+    );
+    kv_num(
+        &mut out,
+        "wal_pressure_rejections_measured_window",
+        m18_wal_pressure_measured,
+    );
+    kv_num(
+        &mut out,
+        "storage_cap_only_rejections_whole_run_samples",
+        m18_storage_cap_whole_run,
+    );
+    kv_num(
+        &mut out,
+        "wal_pressure_rejections_whole_run_samples",
+        m18_wal_pressure_whole_run,
+    );
+    kv_num(
+        &mut out,
+        "storage_cap_rejections_core_whole_run",
+        input.stats.storage_cap,
+    );
+    kv_num(
+        &mut out,
+        "wal_pressure_rejections_core_whole_run",
+        input.stats.wal_pressure,
+    );
+    kv_num(
+        &mut out,
+        "m18_reset_latency_count",
+        input.overlap.restart_latency_count,
+    );
+    kv_num(
+        &mut out,
+        "m18_reset_latency_p50_ns",
+        input.overlap.restart_latency.percentile(0.50),
+    );
+    kv_num(
+        &mut out,
+        "m18_reset_latency_p95_ns",
+        input.overlap.restart_latency.percentile(0.95),
+    );
+    kv_num(
+        &mut out,
+        "m18_reset_latency_p99_ns",
+        input.overlap.restart_latency.percentile(0.99),
+    );
+    kv_num(
+        &mut out,
+        "m18_reset_latency_max_ns",
+        input.overlap.restart_latency.max,
+    );
+    kv_str(&mut out, "m18_reset_latency_scope", "whole_run");
+    kv_bool(&mut out, "m18_reset_latency_includes_escalated", true);
     kv_num(&mut out, "shm_peak_bytes", input.resources.shm_peak);
     kv_num(&mut out, "total_peak_bytes", input.resources.total_peak);
     kv_num(&mut out, "free_min_bytes", input.resources.free_min);
@@ -4646,6 +5136,21 @@ fn summary_json(input: &SummaryInput) -> String {
         &mut out,
         "free_below_safety_floor_samples",
         input.resources.free_below_floor_samples,
+    );
+    kv_bool(
+        &mut out,
+        "capacity_expectation_requested",
+        a.expect_capacity_rejection,
+    );
+    kv_bool(
+        &mut out,
+        "capacity_observed",
+        capacity_observed(
+            input.analysis.counts.rejected_by_reason[REASON_STORAGE_CAP as usize],
+            input.analysis.counts.rejected_by_reason[REASON_IDENTITY_CAP as usize],
+            input.stats.storage_cap,
+            input.stats.identity_cap,
+        ),
     );
     let identity_growth_slope = if input.resources.identities_at_1m
         > input.resources.identities_at_100k
@@ -4761,7 +5266,7 @@ fn summary_json(input: &SummaryInput) -> String {
 
 fn stats_json(stats: &sqlite_journal::journal::JournalStats) -> String {
     format!(
-        "{{\"admits\":{},\"duplicates\":{},\"conflicts\":{},\"persisted\":{},\"published\":{},\"quarantined\":{},\"reclaimed\":{},\"reclaim_runs\":{},\"busy\":{},\"storage_pressure\":{},\"storage_cap\":{},\"backlog_pressure\":{},\"physical_soft_alarms\":{},\"physical_hard_alarms\":{},\"stat_failures\":{},\"identity_cap\":{},\"ambiguous_commits\":{},\"publication_runs\":{},\"publication_stalled\":{},\"invalid_transitions\":{}}}",
+        "{{\"admits\":{},\"duplicates\":{},\"conflicts\":{},\"persisted\":{},\"published\":{},\"quarantined\":{},\"reclaimed\":{},\"reclaim_runs\":{},\"busy\":{},\"storage_pressure\":{},\"storage_cap\":{},\"backlog_pressure\":{},\"wal_pressure\":{},\"physical_soft_alarms\":{},\"physical_hard_alarms\":{},\"stat_failures\":{},\"identity_cap\":{},\"ambiguous_commits\":{},\"publication_runs\":{},\"publication_stalled\":{},\"invalid_transitions\":{}}}",
         stats.admits,
         stats.duplicates,
         stats.conflicts,
@@ -4774,6 +5279,7 @@ fn stats_json(stats: &sqlite_journal::journal::JournalStats) -> String {
         stats.storage_pressure,
         stats.storage_cap,
         stats.backlog_pressure,
+        stats.wal_pressure,
         stats.physical_soft_alarms,
         stats.physical_hard_alarms,
         stats.stat_failures,
@@ -4989,7 +5495,7 @@ fn write_checkpoint_events(dir: &Path, events: &[CheckpointEvent], start: Instan
     let mut writer = BufWriter::new(file);
     let _ = writeln!(
         writer,
-        "start_offset_ns,duration_ns,mode,attempts,busy,log_frames,checkpointed_frames,backlog_frames,backlog_bytes,stalled,escalated,soft_triggered,hard_triggered,physical_soft_alarm,physical_hard_alarm,idle,pre_wal_bytes,pre_db_bytes,pre_total_bytes,pre_free_bytes,wal_bytes_after,db_bytes_after,total_bytes_after,free_bytes_after,error"
+        "start_offset_ns,duration_ns,mode,attempts,busy,log_frames,checkpointed_frames,backlog_frames,backlog_bytes,stalled,escalated,soft_triggered,hard_triggered,physical_soft_alarm,physical_hard_alarm,idle,pre_wal_bytes,pre_db_bytes,pre_total_bytes,pre_free_bytes,wal_bytes_after,db_bytes_after,total_bytes_after,free_bytes_after,error,reset_attempts,reset_ok,reset_busy"
     );
     for event in events {
         let start_offset = event
@@ -5000,7 +5506,7 @@ fn write_checkpoint_events(dir: &Path, events: &[CheckpointEvent], start: Instan
             .min(u64::MAX as u128) as u64;
         let _ = writeln!(
             writer,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             start_offset,
             event.duration.as_nanos(),
             event.mode,
@@ -5025,7 +5531,10 @@ fn write_checkpoint_events(dir: &Path, events: &[CheckpointEvent], start: Instan
             event.db_bytes_after,
             event.total_bytes_after,
             event.free_bytes_after,
-            event.error.as_deref().unwrap_or("").replace(',', ";")
+            event.error.as_deref().unwrap_or("").replace(',', ";"),
+            event.reset_attempts,
+            event.reset_ok as u8,
+            event.reset_busy as u8
         );
     }
 }
@@ -5462,20 +5971,29 @@ fn source_manifest_digest(hashes: &BTreeMap<String, String>) -> String {
 fn configuration_bundle_digest(args: &Args) -> String {
     let settle = SettleRetryPolicy::from_args(args);
     let canonical = format!(
-        "campaign={}\nrate={}\nwarmup_s={}\nduration_s={}\n\
+        "schema={}\ncampaign={}\nrate={}\nwarmup_s={}\nduration_s={}\nseed={}\n\
+         producers={}\ncache_kib={}\n\
          backlog_interval_ms={}\nidle_interval_ms={}\nsoft_backlog_mb={}\nhard_backlog_mb={}\n\
          resume_backlog_mb={}\nphysical_soft_mb={}\nphysical_hard_mb={}\n\
          journal_size_limit_mb={}\ncheckpoint_busy_timeout_ms={}\nwriter_busy_timeout_ms={}\n\
          storage_check_interval={}\ncompletion_reserve_mb={}\novershoot_mb={}\n\
-         disk_reserve_mb={}\nmax_storage_mb={}\nmax_identities={}\nmax_outstanding_targets={}\nreclaim_batch={}\n\
+         disk_reserve_mb={}\nmax_storage_mb={}\nmax_identities={}\nmax_outstanding_targets={}\n\
+         reclaim={}\nreclaim_batch={}\nmaintenance_interval_ms={}\nvacuum_after={}\n\
          queues={}/{}\nbusy_retries={}\nsize_mode={}\nduplicate_per_mille={}\n\
          duplicate_lag={}\ncompletion_mode={}\ncompletion_batch={}\ncompletion_delay_ms={}\n\
-         completion_max_batches={}\ntwo_phase={}\nreaders={}\nreader_hold_ms={}\n\
+         completion_max_batches={}\npublish_delay_ms={}\ntwo_phase={}\n\
+         readers={}\nreader_hold_ms={}\nreader_mode={}\n\
+         drain_timeout_s={}\nbaseline_s={}\nresource_interval_ms={}\n\
+         resource_detail_every={}\nwal_meta_probe={}\nexpect_capacity_rejection={}\n\
          settle_max_attempts={}\nsettle_retry_deadline_ms={}\n",
+        CONFIG_BUNDLE_SCHEMA,
         args.campaign_id,
         args.rate,
         args.warmup_s,
         args.duration_s,
+        args.seed,
+        args.producers,
+        args.cache_kib,
         args.backlog_interval_ms,
         args.idle_interval_ms,
         args.soft_backlog_mb,
@@ -5493,7 +6011,12 @@ fn configuration_bundle_digest(args: &Args) -> String {
         args.max_storage_mb,
         args.max_identities,
         args.max_outstanding_targets,
+        args.reclaim,
         args.reclaim_batch,
+        args.maintenance_interval_ms,
+        args.vacuum_after
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "none".to_string()),
         args.queue_capacity,
         args.sample_queue_capacity,
         args.busy_retries,
@@ -5504,9 +6027,17 @@ fn configuration_bundle_digest(args: &Args) -> String {
         completion_settings(args).0,
         completion_settings(args).1,
         completion_settings(args).2,
+        args.publish_delay_ms,
         args.two_phase,
         args.readers,
         args.reader_hold_ms,
+        args.reader_mode.as_str(),
+        args.drain_timeout_s,
+        args.baseline_s,
+        args.resource_interval_ms,
+        args.resource_detail_every,
+        args.wal_meta_probe,
+        args.expect_capacity_rejection,
         settle.max_attempts,
         settle.deadline.as_millis(),
     );
@@ -5556,7 +6087,7 @@ fn manifest_json(
             "{{\"harness_version\":{},\"generated_at_ms\":{},\"run_id\":{},\"run_dir\":{},\"data_dir\":{},",
             "\"argc\":{},\"cmdline\":{},\"source_commit\":{},\"source_tree\":{},\"source_clean\":{},\"source_dirty_paths\":{},",
             "\"source_identity_note\":\"sqlite-journal may be untracked; source_manifest_sha256 is the source identity\",",
-            "\"source_manifest_sha256\":{},\"source_files\":{},\"configuration_bundle_sha256\":{},\"campaign_id\":{},",
+            "\"source_manifest_sha256\":{},\"source_files\":{},\"configuration_bundle_sha256\":{},\"configuration_bundle_schema\":{},\"campaign_id\":{},",
             "\"binary_sha256\":{},\"rustc\":{},\"cargo\":{},\"rustc_verbose\":{},\"target_triple\":{},\"profile\":{},\"rustflags\":{},",
             "\"target_arch\":{},\"target_os\":{},\"sqlite_runtime\":{},\"sqlite_version_number\":{},",
             "\"sqlite_source_id\":{},\"sqlite_dep_versions\":{},\"sqlite_compile_options\":{},\"sqlite_amalgamation_sha256\":{},",
@@ -5581,6 +6112,7 @@ fn manifest_json(
         json_string(&source_digest),
         hashes_json(&hashes),
         json_string(&config_digest),
+        json_string(CONFIG_BUNDLE_SCHEMA),
         json_string(&args.campaign_id),
         json_string(&sha256_file(&std::env::current_exe().unwrap_or_default())),
         json_string(
@@ -6852,5 +7384,171 @@ mod completion_retry_tests {
             "exhausted failure samples must remain visible after recovery: {statuses:?}"
         );
         assert!(statuses.contains(&1), "{statuses:?}");
+    }
+}
+
+#[cfg(test)]
+mod bench_policy_tests {
+    use super::*;
+
+    #[test]
+    fn required_warmup_is_thirty_and_honors_a_stricter_prereg() {
+        assert_eq!(REQUIRED_WARMUP_S, 30);
+        assert_eq!(required_warmup_s(0), 30);
+        assert_eq!(required_warmup_s(30), 30);
+        assert_eq!(required_warmup_s(45), 45);
+    }
+
+    #[test]
+    fn configuration_digest_binds_behavior_fields_and_schema() {
+        assert_eq!(CONFIG_BUNDLE_SCHEMA, "peroxo.config-bundle.v2");
+        let base = configuration_bundle_digest(&Args::default());
+
+        let mut args = Args::default();
+        args.reclaim = false;
+        assert_ne!(base, configuration_bundle_digest(&args));
+
+        let mut args = Args::default();
+        args.maintenance_interval_ms = args.maintenance_interval_ms.saturating_add(1);
+        assert_ne!(base, configuration_bundle_digest(&args));
+
+        let mut args = Args::default();
+        args.publish_delay_ms = args.publish_delay_ms.saturating_add(1);
+        assert_ne!(base, configuration_bundle_digest(&args));
+
+        let mut args = Args::default();
+        args.reader_mode = ReaderMode::Starvation;
+        assert_ne!(base, configuration_bundle_digest(&args));
+
+        let mut args = Args::default();
+        args.vacuum_after = Some(1);
+        assert_ne!(base, configuration_bundle_digest(&args));
+
+        let mut args = Args::default();
+        args.seed = args.seed.saturating_add(1);
+        assert_ne!(base, configuration_bundle_digest(&args));
+
+        let mut args = Args::default();
+        args.cache_kib = args.cache_kib.saturating_add(1);
+        assert_ne!(base, configuration_bundle_digest(&args));
+    }
+
+    fn frozen_prereg() -> Prereg {
+        Prereg {
+            path: PathBuf::from("test-prereg.json"),
+            sha256: "test".to_string(),
+            approved: true,
+            rate: 1_000,
+            duration_s: 1_800,
+            warmup_s: 30,
+            p50: GATE_P50_NS,
+            p95: GATE_P95_NS,
+            p99: GATE_P99_NS,
+            zero_violations: true,
+            source_manifest_sha256: Some("source".to_string()),
+            configuration_bundle_sha256: Some("config".to_string()),
+            performance_targets_approved: false,
+            engineering_approved: true,
+            campaign_id: Some("ACC-2026-12-08-001".to_string()),
+            bench_binary_sha256: Some("bench".to_string()),
+            crash_oracle_binary_sha256: Some("crash".to_string()),
+            policy_revision: 6,
+            completion_reserve_bytes: 128 * 1024 * 1024,
+            total_reserve_bytes: 640 * 1024 * 1024,
+            overshoot_bytes: 64 * 1024 * 1024,
+            m16_reserve_cost_proof: false,
+        }
+    }
+
+    #[test]
+    fn m18_physical_peak_combines_all_observations_and_never_certifies_a_sample() {
+        let ceiling = m18_policy_ceiling_bytes();
+        assert_eq!(ceiling, 276_824_064);
+        assert_eq!(m18_physical_peak(100, 200, 150), 200);
+        assert_eq!(m18_physical_status(ceiling, ceiling), "incomplete");
+        assert_eq!(m18_physical_status(ceiling + 1, ceiling), "fail");
+        assert_eq!(m18_physical_status(0, ceiling), "incomplete");
+        assert_eq!(m18_physical_status(1, ceiling), "incomplete");
+        assert_eq!(
+            m18_physical_classification(true, ceiling, ceiling),
+            "observed_below_ceiling_diagnostic"
+        );
+        assert_eq!(
+            m18_physical_classification(true, ceiling + 1, ceiling),
+            "exceeded_policy_ceiling"
+        );
+    }
+
+    #[test]
+    fn m18_requires_the_frozen_required_config() {
+        let prereg = frozen_prereg();
+        let mut args = Args::default();
+        args.duration_s = 1_800;
+        args.warmup_s = 30;
+        assert!(!m18_frozen_required_config(&args, Some(&prereg)));
+        args.acceptance = true;
+        assert!(m18_frozen_required_config(&args, Some(&prereg)));
+        assert!(!m18_frozen_required_config(&args, None));
+
+        args.duration_s = 120;
+        assert!(!m18_frozen_required_config(&args, Some(&prereg)));
+        args.duration_s = 1_800;
+
+        args.physical_hard_mb = 128;
+        assert!(!m18_frozen_required_config(&args, Some(&prereg)));
+        args.physical_hard_mb = 256;
+
+        args.expect_capacity_rejection = true;
+        assert!(!m18_frozen_required_config(&args, Some(&prereg)));
+        args.expect_capacity_rejection = false;
+
+        let mut stricter = frozen_prereg();
+        stricter.duration_s = 2_400;
+        assert!(!m18_frozen_required_config(&args, Some(&stricter)));
+        args.duration_s = 2_400;
+        assert!(m18_frozen_required_config(&args, Some(&stricter)));
+    }
+
+    #[test]
+    fn capacity_expectation_flag_cannot_synthesize_evidence() {
+        assert_eq!(capacity_settlement_status(true, false, 0), "fail");
+        assert_eq!(capacity_path_status(true, false), "fail");
+        assert_eq!(capacity_settlement_status(true, true, 1), "fail");
+        assert_eq!(capacity_settlement_status(true, true, 0), "pass");
+        assert_eq!(capacity_settlement_status(false, false, 0), "not_run");
+        assert_eq!(capacity_path_status(false, false), "not_run");
+        assert!(capacity_observed(1, 0, 0, 0));
+        assert!(capacity_observed(0, 0, 0, 1));
+        assert!(!capacity_observed(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn m18_sub_checks_do_not_turn_absence_into_a_pass() {
+        assert_eq!(m18_restart_status(true, 0, 0), "incomplete");
+        assert_eq!(m18_restart_status(true, 1, 0), "fail");
+        assert_eq!(m18_restart_status(true, 1, 1), "pass");
+        assert_eq!(m18_restart_status(false, 1, 1), "incomplete");
+
+        assert_eq!(m18_typed_reject_status(true, 0, 0), "pass");
+        assert_eq!(m18_typed_reject_status(true, 1, 0), "fail");
+        assert_eq!(m18_typed_reject_status(true, 0, 1), "fail");
+        assert_eq!(m18_typed_reject_status(false, 0, 0), "incomplete");
+
+        assert_eq!(m18_reset_latency_status(true, 0), "incomplete");
+        assert_eq!(m18_reset_latency_status(true, 1), "pass");
+        assert_eq!(m18_reset_latency_status(false, 1), "incomplete");
+    }
+
+    #[test]
+    fn m18_frames_appended_is_only_an_observational_estimate() {
+        let soft = 64u64 * 1024 * 1024;
+        assert_eq!(
+            m18_reset_count_bound_observational_estimate(0, 4_096, soft),
+            2
+        );
+        assert_eq!(
+            m18_reset_count_bound_observational_estimate(16_384, 4_096, soft),
+            3
+        );
     }
 }
