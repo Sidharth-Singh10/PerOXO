@@ -111,6 +111,21 @@ configuration now carries the 128 MiB completion / 640 MiB total reserve, but M-
 proof, and no computed bound is claimed. No gate is passed, and no freeze, campaign approval, or
 acceptance is implied.
 
+**Correction note (Revision 11).** The `frames_appended` "lower bound" wording in Revisions 9 and
+10 is superseded and is retained only as history. Fresh review showed that `frames_appended` is an
+observational estimate that may **over- or undercount**: a missing generation can cause repeated
+additions, and header sampling races can pair an old frame count with a new salt. It is not a
+guaranteed lower bound and cannot certify M-18 by itself; see Revision 11 and CL-10.
+
+**Revision 11 (2026-12-09, pre-run evidence clarification; no numeric change).** Corrects the
+`frames_appended` characterization above without deleting it. The reset-count inequality is not
+established by the current observation; it requires an **exact producer** of appended
+frames/logical WAL bytes or a **separately certified conservative lower bound**. For the physical
+ceiling, a sampled peak below `physical_wal_max_bytes_lte` is **insufficient** to certify the peak,
+because an unobserved sample could be higher; a sampled value above the ceiling proves a violation.
+The fixed ceiling, all policy gates, approved thresholds, prior revisions and prior evidence are
+unchanged, and no gate pass, freeze, campaign approval, or acceptance is asserted.
+
 This policy replaces the draft defaults (250 ms PASSIVE, physical soft 16 MiB, physical hard
 128 MiB, RESTART at soft). Those defaults were wrong for three reasons: they used **physical WAL
 file size** as a backlog signal even though SQLite reuses the file; they issued **RESTART on every
@@ -596,8 +611,13 @@ The acceptance cell must include, in the same run or in preregistered companion 
   preceded by one bounded `ResetHandoff` gap limited by `writer_busy_timeout_ms`, and settlement or
   reclamation never waits on it; reset throughput is not per-pass; `reset_attempts/ok/busy`,
   `truncate_attempts/ok/busy`, and `physical_pressure_passes` reported; reset stalls in checkpoint
-  p99. `frames_appended` is an observational lower bound only: it is not a pass criterion and does
-  not certify this gate. The reset-count inequality remains a **requirement whose proof is still
+  p99. `frames_appended` is an observational estimate that may over- or undercount (a missing
+  generation can cause repeated additions, and header sampling races can pair an old frame count
+  with a new salt), so it is not a guaranteed lower bound, is not a pass criterion, and cannot
+  certify this gate. The reset-count inequality can be established only by an exact producer or a
+  separately certified conservative lower bound. For the physical ceiling, a sampled peak below
+  `physical_wal_max_bytes_lte` is insufficient to certify the peak, while a sampled value above it
+  proves a violation. The reset-count inequality remains a **requirement whose proof is still
   missing**; no sustained run has established it. `journal_size_limit` remains a hint. Post-patch
   validation is pending; the aborted baseline is not acceptance and no gate is passed.
 
@@ -804,7 +824,7 @@ approval or reconciliation record. They are not pass criteria and they do not re
 - **L-16** — The reserve covers a bounded accepted-unsettled set, not one completion batch, and is not proof that completion always succeeds. External disk consumers, filesystem failure and power loss are outside its assumptions. On a typed full condition, accepted work is retained and retryable after space resumes; it is never discarded.
 - **L-17** — Physical WAL reset by RESTART or TRUNCATE may briefly stall the writer and readers. That stall is measured in the checkpoint p99 cohort, not assumed free. A completed PASSIVE does not by itself bound the WAL under continuous writes; the reset trigger and post-patch validation are required. The aborted baseline is not acceptance evidence.
 - **L-18** — Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed only by an unchanged WAL-header salt generation with no live-cycle frame growth, not one per checkpoint pass; same-generation appends rearm, and unknown or older generations never suppress.
-- **L-19** — Reset suppression is a trigger-deduplication rule, not a proof of a reset bound. The bounded `ResetHandoff` before an attempt (limited by writer_busy_timeout_ms, condition-variable based, closed on shutdown, never waited on by settlement/reclamation) does not by itself bound the reset count either. `frames_appended` is an observational lower bound and is not a pass criterion or M-18 certification; the reset-count inequality and the physical WAL ceiling remain requirements whose proof is still missing until sustained validation establishes them.
+- **L-19** — Reset suppression is a trigger-deduplication rule, not a proof of a reset bound. The bounded `ResetHandoff` before an attempt (limited by writer_busy_timeout_ms, condition-variable based, closed on shutdown, never waited on by settlement/reclamation) does not by itself bound the reset count either. `frames_appended` is an observational estimate that may over- or undercount: a missing generation can cause repeated additions, and header sampling races can pair an old frame count with a new salt. It is not a guaranteed lower bound, not a pass criterion and not M-18 certification. The reset-count inequality requires an exact producer or a separately certified conservative lower bound. For the physical ceiling, a sampled peak below the ceiling is insufficient to certify the peak, while a sampled value above it proves a violation.
 
 ---
 
@@ -822,6 +842,7 @@ remains revision 2. They do not loosen latency or correctness criteria.
 - **CL-07** (P-08) — P-08 per-1 s bounds are strict. Any host-noise miss in a 1 s window is retained and reported; it is not trimmed, reclassified, or replaced by a better window.
 - **CL-08** (Warmup) — The canonical warmup is 30 s. A newer preregistration that requires a longer warmup is obeyed. The prior harness's fixed 60 s floor coerced the canonical value and was an implementation/policy mismatch; it is neither a policy change nor an approved threshold change.
 - **CL-09** (Reserve) — The configured 128 MiB completion / 640 MiB total reserve is a configuration match, not M-16 proof. The bounded outstanding-work cost model is unverified; no computed bound is claimed, and no gate passes on configuration alone.
+- **CL-10** (M-18, evidence) — `frames_appended` is an observational estimate, not a guaranteed lower bound: a missing generation can cause repeated additions and header sampling races can pair an old frame count with a new salt, so it may over- or undercount and cannot certify M-18. An exact producer or a separately certified conservative lower bound is sufficient for the reset-count inequality. A sampled physical peak below `physical_wal_max_bytes_lte` is insufficient to certify the ceiling; a sampled value above it proves a violation. No numeric ceiling or gate changes.
 
 ---
 

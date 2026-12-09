@@ -589,7 +589,7 @@
         "reset_throughput_not_per_pass": true
       },
       "comparator": "all_conditions",
-      "measurement": "Sustained validation after the reset patch: max physical WAL <= physical_hard + 8 MiB; reset_ok > 0; zero STORAGE_CAP and WalPressure rejects in the healthy balanced workload; physical-pressure passes only when live reset was impossible; reset stalls included in checkpoint p99 cohort. Suppression is generation plus no live-cycle frame growth; frames_appended is observational only and the reset-count inequality remains unproven until this sustained validation establishes it. Aborted baseline and the focused regression are not acceptance evidence.",
+      "measurement": "Sustained validation after the reset patch: max physical WAL <= physical_hard + 8 MiB; reset_ok > 0; zero STORAGE_CAP and WalPressure rejects in the healthy balanced workload; physical-pressure passes only when live reset was impossible; reset stalls included in checkpoint p99 cohort. Suppression is generation plus no live-cycle frame growth. frames_appended is an observational estimate that may over- or undercount (missing generation, header-sampling races) and cannot certify the reset-count inequality; an exact producer or a separately certified conservative lower bound is required. A sampled physical peak below the ceiling is insufficient to certify the peak; a sampled value above it proves a violation. Aborted baseline and the focused regression are not acceptance evidence.",
       "failure_action": "stop_campaign_no_integration"
     },
     {
@@ -1005,7 +1005,7 @@
       {
         "id": "R4",
         "scope": "Revision 7 file-size trigger caused 2,673 RESTARTs/120 s, 60 s p50, 514 s drain; aborted baseline reached 8,235,974,792 B / 1,999,023 frames and 1.09M STORAGE_CAP rejects",
-        "required": "logical-WAL-byte soft/hard triggers, one RESTART per WAL cycle via unchanged header salt generation plus no live-cycle frame growth, bounded ResetHandoff before an attempt, physical high-water diagnostic only, reset-count bound (proof still missing) and post-patch validation of WAL max and reset_ok; frames_appended is observational only",
+        "required": "logical-WAL-byte soft/hard triggers, one RESTART per WAL cycle via unchanged header salt generation plus no live-cycle frame growth, bounded ResetHandoff before an attempt, physical high-water diagnostic only, reset-count bound (proof still missing; observational frames_appended may over- or undercount and cannot certify it) and post-patch validation of WAL max and reset_ok",
         "status": "active_core_patched_post_patch_validation_pending"
       }
     ],
@@ -1013,14 +1013,13 @@
     "baseline_aborted_not_acceptance": true
   },
   "revision": {
-    "rev": 10,
-    "prior_rev": 8,
-    "prior_rev_note": "prior_rev is this machine artifact's previous revision. Policy-document revision 9 was recorded in CHECKPOINT_POLICY.md but had not been mirrored here before this reconciliation.",
-    "policy_document_revision": 10,
-    "reconciled_policy_document_revision": 9,
+    "rev": 11,
+    "prior_rev": 10,
+    "policy_document_revision": 11,
+    "reconciled_policy_document_revision": 10,
     "date": "2026-12-09",
-    "status": "pre_run_policy_consistency_revision",
-    "rationale": "Revision 9 was recorded in CHECKPOINT_POLICY.md but not previously mirrored here. This machine-policy revision reconciles the bounded ResetHandoff and the generation-plus-no-frame-growth reset suppression (a RESTART is suppressed only on an unchanged WAL-header salt generation with no live-cycle frame growth; unknown or older generations never suppress, same-generation appends rearm, TRUNCATE success clears the watermark). It also records the pre-run consistency decisions: the canonical warmup remains 30 s and a newer preregistration that requires a longer warmup is obeyed, while the prior fixed 60 s harness floor was an implementation/policy mismatch; the core now configures the 128 MiB completion / 640 MiB total reserve but M-16 is unverified and no computed bound is claimed; frames_appended is observational only; and the reset-count proof is still missing. No numeric threshold or approved condition changed, no gate is passed, and no freeze or campaign approval is implied.",
+    "status": "pre_run_evidence_clarification",
+    "rationale": "Fresh review disproved the claim that frames_appended is always a lower bound: a missing generation can cause repeated additions, and header sampling races can associate an old frame count with a new salt. frames_appended is an observational estimate that may over- or undercount and cannot certify M-18; the reset-count inequality requires an exact producer or a separately certified conservative lower bound. For the physical ceiling, a sampled peak below the fixed ceiling is insufficient to certify the peak, while a sampled value above it proves a violation. The fixed ceiling, all policy gates, approved thresholds, prior revisions and prior evidence are unchanged, and no gate pass, freeze, campaign approval, or acceptance is asserted.",
     "numeric_changes": [],
     "approved_threshold_revision": 4,
     "proposed_safety_revision": 6,
@@ -1045,7 +1044,7 @@
     "acceptance_run_completed": false,
     "reset_count_bound_proven": false,
     "frames_appended_certifies_reset_bound": false,
-    "note": "Revision 10 is a pre-run consistency record only. Configuration, prior aborted or failed runs, exploratory output and focused regressions are not gate passes."
+    "note": "Pre-run policy and evidence clarification only. Configuration, prior aborted or failed runs, exploratory output and focused regressions are not gate passes."
   },
   "campaign_pass_conditions": {
     "acceptance_run": {
@@ -1199,7 +1198,7 @@
     },
     {
       "id": "L-19",
-      "text": "Reset suppression is a trigger-deduplication rule, not a proof of a reset bound. The bounded ResetHandoff before an attempt (limited by writer_busy_timeout_ms, condition-variable based, closed on shutdown, never waited on by settlement/reclamation) does not by itself bound the reset count either. frames_appended is an observational lower bound and is not a pass criterion or M-18 certification; the reset-count inequality and the physical WAL ceiling remain requirements whose proof is still missing until sustained validation establishes them."
+      "text": "Reset suppression is a trigger-deduplication rule, not a proof of a reset bound. The bounded ResetHandoff before an attempt (limited by writer_busy_timeout_ms, condition-variable based, closed on shutdown, never waited on by settlement/reclamation) does not by itself bound the reset count either. frames_appended is an observational estimate that may over- or undercount: a missing generation can cause repeated additions, and header sampling races can pair an old frame count with a new salt. It is not a guaranteed lower bound, not a pass criterion and not M-18 certification. The reset-count inequality requires an exact producer or a separately certified conservative lower bound. For the physical ceiling, a sampled peak below the ceiling is insufficient to certify the peak, while a sampled value above it proves a violation."
     }
   ],
   "clarifications": [
@@ -1247,6 +1246,11 @@
       "id": "CL-09",
       "metric": "M-16",
       "text": "The configured 128 MiB completion / 640 MiB total reserve is a configuration match, not M-16 proof. The bounded outstanding-work cost model is unverified; no computed bound is claimed, and no gate passes on configuration alone."
+    },
+    {
+      "id": "CL-10",
+      "metric": "M-18",
+      "text": "frames_appended is an observational estimate, not a guaranteed lower bound: a missing generation can cause repeated additions and header sampling races can pair an old frame count with a new salt, so it may over- or undercount and cannot certify M-18. An exact producer or a separately certified conservative lower bound is sufficient for the reset-count inequality. A sampled physical peak below physical_wal_max_bytes_lte is insufficient to certify the ceiling; a sampled value above it proves a violation. No numeric ceiling or gate changes."
     }
   ],
   "provisional_assessment": {
@@ -1368,11 +1372,20 @@
     "focused_regression_is_acceptance": false,
     "sustained_1800s_run_completed": false,
     "crash_campaign_completed": false,
-    "frames_appended_role": "observational_lower_bound_only",
+    "frames_appended_role": "observational_estimate_may_over_or_undercount",
+    "frames_appended_is_guaranteed_lower_bound": false,
+    "frames_appended_can_overcount": true,
+    "frames_appended_can_undercount": true,
+    "frames_appended_overcount_cause": "missing_generation_can_cause_repeated_additions",
+    "frames_appended_attribution_race": "header_sampling_race_can_pair_old_frame_count_with_new_salt",
     "frames_appended_certifies_m18": false,
     "reset_count_bound_proven": false,
+    "reset_count_inequality_evidence_required": "exact_producer_or_separately_certified_conservative_lower_bound",
+    "frames_appended_alone_suffices_for_reset_count_inequality": false,
+    "sampled_physical_peak_below_ceiling_sufficient_to_certify": false,
+    "sampled_physical_peak_above_ceiling_proves_violation": true,
     "no_verified_hard_bound_from_suppression": true,
-    "note": "Revision 9's focused regression (6.9-7.3 MB peak, 137/137 resets, zero starved attempts) is a mechanics observation, not acceptance. Suppression plus bounded handoff do not prove the reset-count inequality; frames_appended is a lower bound and cannot be used as a pass observation."
+    "note": "Revision 9's focused regression (6.9-7.3 MB peak, 137/137 resets, zero starved attempts) is a mechanics observation, not acceptance. Suppression plus bounded handoff do not prove the reset-count inequality. frames_appended is an observational estimate that may over- or undercount and cannot be used as a pass observation or as M-18 certification; an exact producer or a separately certified conservative lower bound is required. A sampled physical peak below the ceiling does not certify the peak; a sampled value above the ceiling proves a violation."
   },
   "checkpoint_observability": {
     "stats": [
