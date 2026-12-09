@@ -5,6 +5,7 @@ edition = "2024"
 description = "A highly reactive chat_server"
 license = "MIT"
 repository = "https://github.com/Sidharth-Singh10/PerOXO"
+default-run = "per_oxo"
 
 [lib]
 path = "src/lib.rs"

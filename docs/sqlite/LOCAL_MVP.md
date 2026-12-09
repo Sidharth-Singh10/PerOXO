@@ -1,10 +1,9 @@
-# Local SQLite MVP packaging
+# Local SQLite MVP packaging and runbook
 
-**Status:** packaging and static configuration only. This change was not
-built, started, or runtime-verified. It makes no acceptance, performance,
-recovery, or production-readiness claim. The local DIRECT admission commit
-`fa5fda6` compiled but was not run; ROOM admission, sync/publication and
-historical import remain incomplete.
+**Status:** local, disposable packaging only. Nothing here was built, started,
+tested, or runtime-verified by this change. It makes no acceptance, recovery,
+performance, migration, or production-readiness claim. Status is stated per
+commit below; none of these paths was run by this change.
 
 ## 1. What this overlay is for
 
@@ -25,32 +24,31 @@ It is deliberately **not** production configuration:
 - do not treat the local journal as a backup, a sync source, or a replacement
   for the production authority.
 
-## 2. Current implementation boundary
+## 2. Current implementation status
 
-Only the local **DIRECT** admission path is present. The baseline commit
-`fa5fda6` compiled but was not run. It still requires the normal authenticated
-user session and the existing chat-service write path before an acknowledgement
-is honest.
+| Area | Commit | What is present | Limit |
+| --- | --- | --- | --- |
+| Local DIRECT admission | `fa5fda6` | Journal-backed admission, best-effort live fan-out, and the legacy `Persisted` acknowledgement after the exact row reaches state 2/3. | Compiled, not run. |
+| Local ROOM admission | `393915e` | Journal admission gated by point-in-time **live open-channel membership**, plus live fan-out. | Live membership only: no durable membership check. Room catch-up/publication remains in flight. Compiled, not run. |
+| `wal_events_v1` | `495fe7b` | Opt-in session capability. Accepted only for protocol version 1 and the exact local project. Adds `LocallyAccepted`; it does not replace the legacy `MessageAck`. | Compiled, not run. Legacy clients keep receiving legacy frames only. |
+| `DirectSyncV1` | `495fe7b`, `e9cc6fd` | Gateway catch-up request/response over the P2 direct projection. The server derives caller/peer streams, uses an opaque cursor, and caps the page at 200. | Local authority project only; no fallback to the legacy TimeUUID sync path. Compiled, not run. |
+| Direct publisher | `579882b` | Redrive publishes persisted (`state == 2`) DIRECT rows one at a time to `PublishDirectSync` and confirms the remote head locally. | ROOM rows stay persisted-only. A publication conflict is retained locally. Committed; not run. |
+| Offline identity staging | `2490bf0` | `identity_import stage/verify/inspect` writes a claims-only `IMPT` staging artifact. | Separate track; not a journal and not activation. No runtime import. Committed; not run. |
+| Journal backup/admin | `3f6650c` | `journal_admin initialize/backup/verify/restore`. | Restore does not fence an old writer; snapshots have an RPO gap. Compiled; not run. |
+| Offline direct-sync bootstrap | `6978b58` | `peroxo/src/bin/local_sync_bootstrap.rs` provides `verify`, `publish`, and `contract` under the exact inactive-epoch contract. | Cargo check reported green; not invoked; not included in the MVP image. |
 
-The following are **not runnable through this MVP** and need forthcoming
-wiring; do not include them in a smoke test yet:
+**Historical activation is unimplemented.** `identity_import` stages claims
+only; it does not import binding-only orphans into the real journal, seed the
+clock high-water, fence legacy mints, or activate an authority. Do not treat a
+completed stage as a cutover or as evidence that history is complete.
 
-| Area | Status |
-| --- | --- |
-| Local ROOM admission | Disabled until membership is checked before admission. |
-| Sync / P2 publication | Projection RPCs exist in the draft, but there is no end-to-end runnable sync path or production cursor. |
-| Historical import | Not implemented for this MVP; the core still lacks the orphan/import-complete representation described in `IDENTITY_AND_RETENTION.md`. |
-| Multi-writer / failover | Not provided. Run exactly one `per-oxo` against the volume. |
-| Production migration or cutover | Not authorized and not packaged here. |
-
-The gateway also still requires `auth-service`, which in turn requires its
-existing `.env`, Postgres and Redis configuration. Those dependencies are
-inherited from `docker-compose.yaml` and are **not** provisioned by this
-overlay.
+The gateway still requires `auth-service`, which in turn requires its existing
+`.env`, Postgres and Redis configuration. Those are inherited from
+`docker-compose.yaml` and are **not** provisioned by this overlay.
 
 Setting `CHAT_MIRROR_AUTHORITY_SECRET` also makes the current chat-service
 startup run the draft P2 projection CQL migration. That is existing draft
-behaviour; it does not make sync or publication runnable end to end.
+behaviour; it does not make sync or publication production-ready.
 
 ## 3. Environment contract
 
@@ -103,8 +101,9 @@ docker compose -f docker-compose.yaml -f docker-compose.sqlite-mvp.yaml \
 ```
 
 `journal_admin initialize` refuses an existing output, including sidecar and
-lock files. To deliberately discard the local journal and start over, remove
-the named volume (this destroys the local data) and run the initializer again:
+lock files. Never run it against a populated journal. To deliberately discard
+the local journal and start over, remove the named volume first (this destroys
+local data):
 
 ```bash
 docker compose -f docker-compose.yaml -f docker-compose.sqlite-mvp.yaml \
@@ -117,8 +116,8 @@ with `docker volume ls` before removing anything.
 
 ## 5. Run commands
 
-Run from the repository root. All commands below are documented packaging
-steps; they were not executed as part of this change.
+Run from the repository root. These are documented commands, not executed
+commands.
 
 ```bash
 export LOCAL_MVP_AUTHORITY_SECRET="$(openssl rand -hex 32)"
@@ -156,31 +155,191 @@ The check needs the same exported variables and the existing
 `auth-service/.env`; a missing prerequisite fails before the SQLite overlay is
 exercised.
 
-If the journal is missing, `per-oxo` must fail startup rather than create it.
-That failure is the intended fail-closed behavior, not a reason to run the
-initializer from the gateway entrypoint.
+`peroxo/Cargo.toml` sets `default-run = "per_oxo"`, so plain `cargo run`
+remains the gateway even when the offline binary is present. Use an explicit
+`--bin` for admin tools.
 
-## 6. Readiness and shutdown
+## 6. Client opt-in and catch-up
+
+Legacy clients need no change: without capability negotiation they receive the
+existing acknowledgement contract only.
+
+For an authenticated session in the exact `local-mvp` project, send:
+
+```json
+{"NegotiateCapabilities":{"protocol_version":1,"capabilities":["wal_events_v1"]}}
+```
+
+A successful response reports `accepted: ["wal_events_v1"]` and
+`locally_accepted: "LocalJournalCommitted"`. While negotiated, a fresh local
+admission may send an additive `LocallyAccepted` frame. That frame means the
+full record is committed to the local journal; mirror, database persistence and
+publication may still be outstanding. It is **not** `Persisted` and is not a
+delivery or read guarantee. The legacy `MessageAck` still follows, with
+`Persisted` only when the exact journal row reaches state 2/3.
+
+After `wal_events_v1`, a client may request direct catch-up:
+
+```json
+{"DirectSyncV1":{"peer_user_id":"peer","cursor":[],"limit":200}}
+```
+
+`peer_user_id` is required and must not be the caller. `limit` is capped at
+200; `cursor` is opaque and capped at 1024 bytes. The server derives the
+caller/peer streams and returns `DirectSyncV1Response` with messages,
+`next_cursor`, `has_more`, or a stable error code. This path requires the exact
+local authority project and has no legacy fallback. Do not treat it as a
+production migration cursor.
+
+## 7. Offline and administrative tools
+
+These tools are not part of the Compose startup path. Only
+`/app/journal_admin` is in the MVP image; `identity_import` and
+`local_sync_bootstrap` must be built separately. None was run by this
+packaging.
+
+### Journal administration (`3f6650c`)
+
+The gateway image contains `/app/journal_admin`:
+
+```text
+journal_admin backup  --journal <existing-journal> --output <new-backup> \
+  --authority-id <32-hex> --dataset-epoch <u64>
+journal_admin verify  --journal <quiescent-database> \
+  --authority-id <32-hex> --dataset-epoch <u64>
+journal_admin restore --backup <quiescent-backup> --output <new-journal> \
+  --authority-id <32-hex> --dataset-epoch <u64>
+```
+
+`backup` uses SQLite's online backup API. `verify` and `restore` refuse a
+database with `-wal`, `-shm` or `-journal` sidecars. Outputs must not exist.
+Restore does not fence an old writer or advance an authority generation; a
+backup is a snapshot with an RPO gap, not proof that later acknowledged writes
+are present.
+
+### Offline identity staging (`2490bf0`)
+
+`sqlite-journal/src/bin/identity_import.rs` provides:
+
+```text
+identity_import stage  --manifest <snapshot-manifest> --data <claims> --db <new-staging.db>
+identity_import verify --db <staging.db> [--manifest <...> --data <...>]
+identity_import inspect --db <staging.db>
+```
+
+The output is a claims-only `IMPT` staging database, not a `PERX` journal. It
+contains no payload, admission sequence, stream or authority metadata.
+Incomplete output is never admissible. Activation remains unimplemented.
+
+### Offline direct-sync bootstrap (`6978b58`)
+
+`peroxo/src/bin/local_sync_bootstrap.rs` provides:
+
+```text
+local_sync_bootstrap verify  --manifest <manifest> --data <export>
+local_sync_bootstrap publish --manifest <manifest> --data <export> \
+  --endpoint http://127.0.0.1:50052 \
+  --confirm-target-epoch-inactive --offline-actor-stopped
+local_sync_bootstrap contract
+```
+
+`verify` checks the strict manifest, count, digest and ordering. The manifest
+is flat `key=value`, LF-only, with no blank lines, comments, duplicate or
+unknown keys, and fixed values:
+
+```text
+format=peroxo.direct-sync-bootstrap-export
+format_version=1
+encoding=hex-fields-v1
+ordering=pair-bytes-timeuuid-v1
+record_type=direct-message
+source=direct_messages
+deployment=disposable-local
+target_epoch_state=inactive
+offline_actor=stopped
+```
+
+It also requires exactly `project_id=<lowercase hex>`,
+`dataset_epoch=<positive decimal>`, `snapshot_id=<1..=128 graphic chars>`,
+`expected_count=<positive decimal>` and `expected_digest=<64 lowercase hex>`.
+`expected_digest` is SHA-256 over
+`peroxo.direct-sync-bootstrap.export.v1`, then for every row in file order
+`peroxo.direct-sync-bootstrap.row.v1 ||
+LP64(project) || LP64(sender) || LP64(recipient) || message_id[16]`. The data
+file has exactly `expected_count` LF-terminated lines of five tab-separated
+fields:
+
+```text
+direct <project_hex> <sender_hex> <recipient_hex> <message_id_hex>
+```
+
+IDs are lowercase hex of their exact UTF-8 bytes; sender and recipient must
+differ; `message_id` must be an RFC 4122 v1 TimeUUID. Rows must already be
+sorted by byte-sorted participant pair and then by the full 16-byte TimeUUID.
+Dense `stream_seq=1..B_pair` follows that file order; ids are never renumbered.
+The export count/digest is checked before any RPC.
+
+**Inactive-epoch rules are mandatory.** The manifest must contain
+`target_epoch_state=inactive` and `offline_actor=stopped`, and `publish` must
+also receive both `--confirm-target-epoch-inactive` and
+`--offline-actor-stopped`. These are **operator attestations, not proof**:
+stop the gateway/actor and confirm no other publisher uses the target epoch
+before publishing. If a remote head exceeds the supplied pair end, the run
+fails rather than claiming completeness.
+
+`publish` accepts only an explicit loopback HTTP endpoint with an explicit
+port (`localhost`, `127.0.0.1`, or `::1`). It refuses remote hosts, paths,
+query/fragment components and non-HTTP schemes. The dedicated authority
+credential comes from an environment variable, never argv, and is never
+printed.
+
+This tool does **not** activate a route, install `HEADS_INSTALLED`, reset or
+mutate a cursor, import identity claims, open the journal, or write a progress
+file. Only pairs with at least one exported row are covered; an empty pair has
+no zero head installed or asserted. A complete run still reports
+`route_activation_ready=false` and `activation=not_performed`. There is no
+resume file: re-running `publish` replays the exact rows from stream position 1
+for every pair, and the server verifies covered rows idempotently. The binary
+is not part of the MVP image; its cargo check is reported green, but it was not
+invoked for this runbook.
+
+## 8. Stop, retention and rollback
+
+- Stop the gateway without deleting the journal:
+  `docker compose ... stop per-oxo`. `docker compose ... down` also keeps the
+  named volume by default; do **not** use `down -v` or `docker volume rm`
+  while accepted work may still be pending.
+- Restart the same authority with the same volume, authority id and dataset
+  epoch. Do not run `per-oxo-init` again over an existing journal.
+- Do not disable the local authority or switch that project back to remote
+  minting while journal rows from accepted messages are still pending. The
+  current code has no safe demotion or cutover path for those rows.
+- If startup fails because the journal is missing, initialize only an empty
+  volume. That fail-closed startup is intentional, not a reason to delete data.
+- A backup or restore is an administrative action, not a rollback of already
+  acknowledged writes. There is no automated historical activation.
+
+## 9. Readiness and shutdown
 
 - **chat-service:** the existing compose healthcheck is retained. It probes
   the real gRPC health service with `grpc_health_probe -addr=localhost:50052`.
-- **per-oxo:** this service has no HTTP health endpoint. Do not invent one in
-  compose. The authority readiness signal is the authenticated
-  `CheckMirrorAuthority` gRPC probe performed during gateway startup, before
-  the existing journal is opened.
+- **per-oxo:** this service has no HTTP health endpoint. The authority
+  readiness signal is the authenticated `CheckMirrorAuthority` gRPC probe
+  performed during gateway startup, before the existing journal is opened.
 - **shutdown:** the overlay sets `stop_grace_period: 60s`, a finite container
-  stop bound. The runtime drains ingress, then the local redrive, then admitted
+  stop bound. The runtime drains ingress, then local redrive, then admitted
   persistence work, then closes the journal. This is packaging, not a proof
   that every shutdown path completes within the bound.
 - **restart:** the overlay sets `restart: "no"` so a skipped initialization or
-  a failed authority probe is visible instead of restart-looping.
+  failed authority probe is visible instead of restart-looping.
 
-## 7. Build entry points and verification
+## 10. Build entry points and verification
 
 - `docker-compose_prebuilt.yaml` and the production-oriented services in
   `docker-compose.yaml` keep their existing images and settings.
-- The gateway step in `.github/workflows/docker-image.yml` now uses
-  `context: .` and `file: ./peroxo/Dockerfile`. Its trigger, push settings and
-  the other image steps are unchanged.
+- The gateway step in `.github/workflows/docker-image.yml` uses `context: .`
+  and `file: ./peroxo/Dockerfile`. Its trigger, push settings and the other
+  image steps are unchanged.
 - No container was started, no image was built, and no test or runtime
-  verification was performed.
+  verification was performed. Historical activation and production use remain
+  out of scope.
