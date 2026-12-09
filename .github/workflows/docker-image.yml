@@ -33,7 +33,10 @@ jobs:
       - name: Build and push Peroxo (Persistence) image
         uses: docker/build-push-action@v6
         with:
-          context: ./peroxo
+          # The gateway path-depends on ../sqlite-journal, so the build needs
+          # the repository-root context and the Dockerfile path within it.
+          context: .
+          file: ./peroxo/Dockerfile
           push: true
           tags: sidharthsingh7/per_oxo:persistence
           build-args: |

@@ -1,0 +1,21 @@
+# Dockerfile-specific build-context allowlist (BuildKit).
+#
+# peroxo/Dockerfile is built with the repository root as context because the
+# gateway path-depends on ../sqlite-journal. Everything not explicitly
+# re-included below stays out of the context, including .env files, secrets,
+# target directories, harness data and other services.
+*
+!peroxo
+!peroxo/Dockerfile
+!peroxo/Cargo.toml
+!peroxo/Cargo.lock
+!peroxo/build.rs
+!peroxo/src
+!peroxo/src/**
+!peroxo/proto
+!peroxo/proto/**
+!sqlite-journal
+!sqlite-journal/Cargo.toml
+!sqlite-journal/Cargo.lock
+!sqlite-journal/src
+!sqlite-journal/src/**

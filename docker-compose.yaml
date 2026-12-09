@@ -66,8 +66,9 @@ services:
 
   per-oxo:
     build:
-      context: ./peroxo
-      dockerfile: Dockerfile
+      # Root context: the gateway path-depends on ../sqlite-journal.
+      context: .
+      dockerfile: peroxo/Dockerfile
     container_name: per-oxo
     # Up to 15s for sessions, then 15s for admitted persistence work.
     stop_grace_period: 35s
