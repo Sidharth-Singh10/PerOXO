@@ -3,20 +3,17 @@
 //! Legacy semantics are unchanged: `MessageStatus::Persisted` still means the
 //! chat-service canonical write and its required side effects are confirmed.
 //! A local append is a different milestone (`LocallyAccepted`) and must never
-//! be reported as `Persisted`. The synthetic-local path is not wired:
-//! capabilities default to legacy and no runtime token exists yet, so this
-//! module cannot emit an early acceptance event.
+//! be reported as `Persisted`. Capabilities default to legacy; an authenticated
+//! session must negotiate `wal_events_v1` before any additive event is sent.
 
 use crate::chat::{ChatMessage, MessageStatus};
 use uuid::Uuid;
 
-/// Versioned client capability for the additive WAL acceptance events.
-pub const WAL_EVENTS_V1: &str = "wal_events_v1";
+pub use crate::chat::WAL_EVENTS_V1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptanceCapability {
-    /// Default until an authenticated negotiation exists. Only legacy
-    /// `MessageAck` frames are allowed.
+    /// Default. Only legacy `MessageAck` frames are allowed.
     Legacy,
     /// The client negotiated `wal_events_v1`. This permits additive events; it
     /// does not activate local identity or local admission.
@@ -29,15 +26,14 @@ pub struct SessionCapabilities {
 }
 
 impl SessionCapabilities {
-    /// The only capability state reachable from the current session entry
-    /// points. No versioned handshake exists yet.
+    /// Default state until the client negotiates `wal_events_v1`.
     pub const fn legacy() -> Self {
         Self {
             acceptance: AcceptanceCapability::Legacy,
         }
     }
 
-    /// Entry point for a future authenticated negotiation. Passing
+    /// Result of a successful authenticated negotiation. Passing
     /// `WalEventsV1` changes only which additive events may be produced; it
     /// never enables the local authority by itself.
     pub const fn negotiated(acceptance: AcceptanceCapability) -> Self {

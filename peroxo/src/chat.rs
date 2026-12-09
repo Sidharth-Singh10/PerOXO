@@ -3,9 +3,78 @@ use uuid::Uuid;
 
 use crate::tenant::TenantUserId;
 
+/// Versioned capability for additive local-acceptance events.
+pub const WAL_EVENTS_V1: &str = "wal_events_v1";
+
+/// Stable disclosure of what `LocallyAccepted` means. It is not a delivery,
+/// read, mirror or persistence claim.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LocallyAcceptedSemantics {
+    /// The full record is committed to the local SQLite journal. Mirror,
+    /// database persistence and publication may still be outstanding.
+    LocalJournalCommitted,
+}
+
+/// Persistence state carried by a `LocallyAccepted` event.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LocalPersistenceState {
+    /// No storage confirmation exists yet. A legacy `MessageAck` with
+    /// `Persisted` may follow after real storage confirmation.
+    Deferred,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ChatMessage {
     // client to server (naming from client POV, can be improved)
+    /// Versioned capability negotiation. Absent by default; a legacy client
+    /// never sends this and remains on the existing acknowledgement contract.
+    NegotiateCapabilities {
+        protocol_version: u32,
+        capabilities: Vec<String>,
+    },
+    // server to client
+    /// Response to `NegotiateCapabilities`. `locally_accepted` is present only
+    /// when the capability is active for this authenticated session/project.
+    CapabilitiesNegotiated {
+        protocol_version: u32,
+        accepted: Vec<String>,
+        rejected: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locally_accepted: Option<LocallyAcceptedSemantics>,
+    },
+    /// Additive local-append milestone. Never replaces or reinterprets the
+    /// existing `MessageAck`/`MessageStatus::Persisted` contract.
+    LocallyAccepted {
+        client_message_id: Uuid,
+        /// Exact canonical server id from the committed journal admission.
+        message_id: Uuid,
+        /// Exact canonical timestamp from the committed admission.
+        timestamp: i64,
+        deduplicated: bool,
+        persistence: LocalPersistenceState,
+    },
+    /// Versioned direct catch-up request for the configured local authority
+    /// project. The project and caller are taken from the authenticated
+    /// session; the client supplies only the peer and opaque stream cursor.
+    DirectSyncV1 {
+        peer_user_id: String,
+        #[serde(default)]
+        cursor: Vec<u8>,
+        #[serde(default)]
+        limit: i32,
+    },
+    /// Versioned direct catch-up response. `next_cursor` is the server's exact
+    /// opaque cursor and advances only through rows actually returned.
+    DirectSyncV1Response {
+        messages: Vec<ResponseDirectMessage>,
+        #[serde(default)]
+        next_cursor: Vec<u8>,
+        has_more: bool,
+        /// Stable local failure code; absent on success. No cursor advancement
+        /// accompanies an error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     SendDirectMessage {
         /// Accepted for backwards compatibility and ignored. The server
         /// resolves the conversation from the authenticated sender and `to`,
@@ -133,6 +202,11 @@ pub enum ChatMessage {
         /// `false`.
         #[serde(default)]
         has_more: bool,
+        /// Present only when the legacy request cannot serve this scope. For
+        /// an enrolled local direct project this is `direct_sync_v1_required`;
+        /// non-local behavior leaves it absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

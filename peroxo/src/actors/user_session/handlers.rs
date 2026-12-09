@@ -6,7 +6,7 @@ use crate::actors::user_session::identity::{
 use crate::actors::user_session::local_authority::{
     LocalDirectAdmissionError, LocalDirectAuthority, LocalSettleOutcome,
 };
-use crate::chat::ChatMessage;
+use crate::chat::{ChatMessage, LocalPersistenceState};
 use crate::local_journal::{JournalError, LocalJournalError};
 use crate::metrics::Metrics;
 use crate::tenant::TenantUserId;
@@ -61,6 +61,7 @@ impl<'a> SessionMessagingContext<'a> {
         )
     }
 
+    #[cfg(test)]
     pub fn with_local_authority(
         tenant_user_id: &'a TenantUserId,
         router_sender: &'a mpsc::Sender<RouterMessage>,
@@ -69,15 +70,33 @@ impl<'a> SessionMessagingContext<'a> {
         ack_gate: &'a Arc<Semaphore>,
         local_authority: Option<&'a Arc<LocalDirectAuthority>>,
     ) -> Self {
+        Self::with_capabilities(
+            tenant_user_id,
+            router_sender,
+            ack_sender,
+            identity_claimer,
+            ack_gate,
+            local_authority,
+            SessionCapabilities::legacy(),
+        )
+    }
+
+    pub fn with_capabilities(
+        tenant_user_id: &'a TenantUserId,
+        router_sender: &'a mpsc::Sender<RouterMessage>,
+        ack_sender: &'a mpsc::Sender<ChatMessage>,
+        identity_claimer: &'a Arc<dyn IdentityClaimer>,
+        ack_gate: &'a Arc<Semaphore>,
+        local_authority: Option<&'a Arc<LocalDirectAuthority>>,
+        capabilities: SessionCapabilities,
+    ) -> Self {
         Self {
             tenant_user_id,
             router_sender,
             ack_sender,
             identity_claimer,
             ack_gate,
-            // No authenticated capability negotiation exists yet. Every
-            // session remains on the legacy acknowledgement contract.
-            capabilities: SessionCapabilities::legacy(),
+            capabilities,
             local_authority,
         }
     }
@@ -180,6 +199,8 @@ pub async fn handle_local_direct_message(
         message_id: Uuid::from_bytes(admission.server_message_id),
         timestamp: admission.canonical_timestamp_ms,
     };
+
+    emit_locally_accepted(&context, client_message_id, identity, deduplicated);
 
     // A duplicate resolves the same identity and must not emit a second live
     // copy. Only a fresh committed append is eligible for best-effort live.
@@ -353,6 +374,8 @@ pub async fn handle_local_room_message(
         timestamp: admission.canonical_timestamp_ms,
     };
 
+    emit_locally_accepted(&context, client_message_id, identity, deduplicated);
+
     // Only a fresh committed append fans out. The room actor applies the
     // stricter live/open-channel membership check again at dispatch time.
     if !deduplicated {
@@ -433,6 +456,28 @@ pub async fn handle_local_room_message(
     });
 
     Ok(())
+}
+
+fn emit_locally_accepted(
+    context: &SessionMessagingContext<'_>,
+    client_message_id: Uuid,
+    identity: ClaimedIdentity,
+    deduplicated: bool,
+) {
+    if !context.capabilities().accepts_wal_events_v1() {
+        return;
+    }
+
+    let event = ChatMessage::LocallyAccepted {
+        client_message_id,
+        message_id: identity.message_id,
+        timestamp: identity.timestamp,
+        deduplicated,
+        persistence: LocalPersistenceState::Deferred,
+    };
+    if context.ack_sender.try_send(event).is_err() {
+        Metrics::websocket_message_dropped("locally_accepted_queue_full");
+    }
 }
 
 fn journal_error_is_conflict(error: &LocalJournalError) -> bool {

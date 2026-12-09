@@ -1,8 +1,11 @@
 use crate::actors::message_router::RouterMessage;
+use crate::actors::user_session::acceptance::{
+    AcceptanceCapability, SessionCapabilities, WAL_EVENTS_V1,
+};
 use crate::actors::user_session::handlers;
 use crate::actors::user_session::identity::{ClaimKey, IdentityClaimer};
 use crate::actors::user_session::local_authority::LocalDirectAuthority;
-use crate::chat::ChatMessage;
+use crate::chat::{ChatMessage, LocallyAcceptedSemantics};
 use crate::metrics::Metrics;
 use crate::tenant::TenantUserId;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -13,6 +16,9 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use tracing::{debug, error};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const DIRECT_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DIRECT_SYNC_CURSOR_BYTES: usize = 1024;
+const MAX_DIRECT_SYNC_LIMIT: i32 = 200;
 const LOCAL_ROOM_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(90);
@@ -71,6 +77,49 @@ async fn reject_room_sender_mismatch(
         ))
         .await;
     true
+}
+
+fn direct_sync_error(code: &'static str) -> ChatMessage {
+    ChatMessage::DirectSyncV1Response {
+        messages: Vec::new(),
+        next_cursor: Vec::new(),
+        has_more: false,
+        error: Some(code.to_string()),
+    }
+}
+
+fn map_direct_sync_response(
+    response: crate::ReadDirectSyncResponse,
+) -> Result<ChatMessage, &'static str> {
+    let mut messages = Vec::with_capacity(response.messages.len());
+    for message in response.messages {
+        let message_id = uuid::Uuid::parse_str(&message.message_id)
+            .map_err(|_| "direct_sync_invalid_response")?;
+        let client_message_id = if message.client_message_id.is_empty() {
+            None
+        } else {
+            Some(
+                uuid::Uuid::parse_str(&message.client_message_id)
+                    .map_err(|_| "direct_sync_invalid_response")?,
+            )
+        };
+        messages.push(crate::chat::ResponseDirectMessage {
+            conversation_id: message.conversation_id,
+            message_id,
+            sender_id: message.sender_id,
+            recipient_id: message.recipient_id,
+            message_text: message.message_text,
+            created_at: message.created_at,
+            client_message_id,
+        });
+    }
+
+    Ok(ChatMessage::DirectSyncV1Response {
+        messages,
+        next_cursor: response.next_cursor,
+        has_more: response.has_more,
+        error: None,
+    })
 }
 
 pub struct UserSession {
@@ -260,14 +309,7 @@ impl UserSession {
         let local_authority = local_authority.clone();
 
         let mut recv_task = tokio::spawn(async move {
-            let context = handlers::SessionMessagingContext::with_local_authority(
-                &tenant_user_id_clone,
-                &router_sender_clone,
-                &ack_sender,
-                &identity_claimer,
-                &ack_gate,
-                local_authority.as_ref(),
-            );
+            let mut capabilities = SessionCapabilities::legacy();
 
             // One bucket per connection: a client that floods is cut off
             // without affecting other sessions sharing the process.
@@ -303,7 +345,117 @@ impl UserSession {
                     break;
                 }
 
+                // Capabilities are session-scoped and re-read for every frame,
+                // so a successful negotiation affects subsequent sends only.
+                let context = handlers::SessionMessagingContext::with_capabilities(
+                    &tenant_user_id_clone,
+                    &router_sender_clone,
+                    &ack_sender,
+                    &identity_claimer,
+                    &ack_gate,
+                    local_authority.as_ref(),
+                    capabilities,
+                );
+
                 match serde_json::from_str::<ChatMessage>(&text) {
+                    Ok(ChatMessage::NegotiateCapabilities {
+                        protocol_version,
+                        capabilities: requested,
+                    }) => {
+                        let local_project = local_authority.as_ref().is_some_and(|authority| {
+                            authority.project_id() == tenant_user_id_clone.project_id.as_str()
+                        });
+                        let accepted_wal = protocol_version == 1
+                            && local_project
+                            && requested
+                                .iter()
+                                .any(|capability| capability.as_str() == WAL_EVENTS_V1);
+
+                        let accepted = if accepted_wal {
+                            vec![WAL_EVENTS_V1.to_string()]
+                        } else {
+                            Vec::new()
+                        };
+                        let rejected: Vec<String> = requested
+                            .iter()
+                            .filter(|capability| !accepted.iter().any(|a| a == *capability))
+                            .cloned()
+                            .collect();
+
+                        capabilities = if accepted_wal {
+                            SessionCapabilities::negotiated(AcceptanceCapability::WalEventsV1)
+                        } else {
+                            SessionCapabilities::legacy()
+                        };
+
+                        let response = ChatMessage::CapabilitiesNegotiated {
+                            protocol_version: 1,
+                            accepted,
+                            rejected,
+                            locally_accepted: accepted_wal
+                                .then_some(LocallyAcceptedSemantics::LocalJournalCommitted),
+                        };
+                        let _ = ack_sender.try_send(response);
+                    }
+                    Ok(ChatMessage::DirectSyncV1 {
+                        peer_user_id,
+                        cursor,
+                        limit,
+                    }) => {
+                        let Some(local) =
+                            context.local_authority_for_project(&tenant_user_id_clone.project_id)
+                        else {
+                            let _ =
+                                ack_sender.try_send(direct_sync_error("direct_sync_not_enabled"));
+                            continue;
+                        };
+
+                        if crate::validate::validate_id(&peer_user_id).is_err()
+                            || peer_user_id == tenant_user_id_clone.user_id
+                        {
+                            let _ =
+                                ack_sender.try_send(direct_sync_error("direct_sync_peer_invalid"));
+                            continue;
+                        }
+                        if cursor.len() > MAX_DIRECT_SYNC_CURSOR_BYTES {
+                            let _ = ack_sender
+                                .try_send(direct_sync_error("direct_sync_cursor_too_large"));
+                            continue;
+                        }
+                        if limit < 0 {
+                            let _ =
+                                ack_sender.try_send(direct_sync_error("direct_sync_limit_invalid"));
+                            continue;
+                        }
+
+                        let caller_user_id = tenant_user_id_clone.user_id.clone();
+                        let local = local.clone();
+                        let ack_sender = ack_sender.clone();
+                        tokio::spawn(async move {
+                            match local
+                                .read_direct_sync(
+                                    &caller_user_id,
+                                    &peer_user_id,
+                                    cursor,
+                                    limit.min(MAX_DIRECT_SYNC_LIMIT),
+                                    DIRECT_SYNC_TIMEOUT,
+                                )
+                                .await
+                            {
+                                Ok(response) => {
+                                    let frame = match map_direct_sync_response(response) {
+                                        Ok(frame) => frame,
+                                        Err(code) => direct_sync_error(code),
+                                    };
+                                    let _ = ack_sender.send(frame).await;
+                                }
+                                Err(error) => {
+                                    let _ =
+                                        ack_sender.send(direct_sync_error(error.as_code())).await;
+                                }
+                            }
+                        });
+                    }
                     Ok(ChatMessage::SendDirectMessage {
                         conversation_id: _,
                         to,
@@ -723,6 +875,25 @@ impl UserSession {
                                     messages: Vec::new(),
                                     read_state: Vec::new(),
                                     has_more: false,
+                                    error: None,
+                                })
+                                .await;
+                            continue;
+                        }
+
+                        // An enrolled local direct project must use the
+                        // versioned direct catch-up; never fall back to the
+                        // legacy TimeUUID sync path for this epoch.
+                        if context
+                            .local_authority_for_project(&tenant_user_id_clone.project_id)
+                            .is_some()
+                        {
+                            let _ = ack_sender
+                                .send(ChatMessage::SyncMessagesResponse {
+                                    messages: Vec::new(),
+                                    read_state: Vec::new(),
+                                    has_more: false,
+                                    error: Some("direct_sync_v1_required".to_string()),
                                 })
                                 .await;
                             continue;
@@ -756,6 +927,7 @@ impl UserSession {
                                             messages: payload.messages,
                                             read_state: payload.read_state,
                                             has_more: payload.has_more,
+                                            error: None,
                                         };
                                         let _ = ack_sender_clone.send(response_msg).await;
                                     }
@@ -772,6 +944,7 @@ impl UserSession {
                                                 messages: Vec::new(),
                                                 read_state: Vec::new(),
                                                 has_more: false,
+                                                error: None,
                                             })
                                             .await;
                                     }

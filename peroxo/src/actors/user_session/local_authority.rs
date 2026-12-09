@@ -430,8 +430,10 @@ impl LocalAuthorityRuntime {
 /// `AdmitOutcome::Accepted`.
 pub struct LocalDirectAuthority {
     project_id: String,
+    dataset_epoch: u64,
     journal: LocalJournalHandle,
     mirror: MirrorAuthoritySettings,
+    chat_client: ChatClient,
     failed: AtomicBool,
     diagnostic: OnceLock<&'static str>,
 }
@@ -439,6 +441,10 @@ pub struct LocalDirectAuthority {
 impl LocalDirectAuthority {
     pub fn project_id(&self) -> &str {
         &self.project_id
+    }
+
+    pub fn dataset_epoch(&self) -> u64 {
+        self.dataset_epoch
     }
 
     /// Dedicated mirror settings for the independent redrive worker. The
@@ -498,6 +504,48 @@ impl LocalDirectAuthority {
             })
             .await
             .map_err(LocalDirectAdmissionError::Journal)
+    }
+
+    /// Bounded direct catch-up through the enrolled chat-service projection.
+    ///
+    /// The project and caller are supplied by the authenticated session; this
+    /// method only forwards the exact peer, opaque cursor and capped limit. It
+    /// never mints, maps or advances a cursor locally.
+    pub async fn read_direct_sync(
+        &self,
+        caller_user_id: &str,
+        peer_user_id: &str,
+        cursor: Vec<u8>,
+        limit: i32,
+        timeout: Duration,
+    ) -> Result<crate::ReadDirectSyncResponse, LocalDirectSyncError> {
+        let dataset_epoch =
+            i64::try_from(self.dataset_epoch).map_err(|_| LocalDirectSyncError::InvalidEpoch)?;
+        let credential: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = self
+            .mirror
+            .credential()
+            .parse()
+            .map_err(|_| LocalDirectSyncError::InvalidCredential)?;
+
+        let mut request = tonic::Request::new(crate::ReadDirectSyncRequest {
+            project_id: self.project_id.clone(),
+            dataset_epoch,
+            caller_user_id: caller_user_id.to_string(),
+            peer_user_id: peer_user_id.to_string(),
+            cursor,
+            limit,
+        });
+        request
+            .metadata_mut()
+            .insert(MIRROR_CREDENTIAL_HEADER, credential);
+        request.set_timeout(timeout);
+
+        let mut client = self.chat_client.clone();
+        match tokio::time::timeout(timeout, client.read_direct_sync(request)).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(_)) => Err(LocalDirectSyncError::Rejected),
+            Err(_) => Err(LocalDirectSyncError::TimedOut),
+        }
     }
 
     /// Request shutdown and wait for the writer thread to close.
@@ -659,6 +707,9 @@ pub async fn activate(
     let project_id = startup
         .project_id()
         .ok_or(LocalAuthorityActivationError::NotConfigured)?;
+    let dataset_epoch = startup
+        .dataset_epoch()
+        .ok_or(LocalAuthorityActivationError::NotConfigured)?;
     let mirror = startup
         .mirror_authority()
         .ok_or(LocalAuthorityActivationError::NotConfigured)?;
@@ -697,8 +748,10 @@ pub async fn activate(
 
     Ok(LocalDirectAuthority {
         project_id: project_id.to_string(),
+        dataset_epoch,
         journal: runtime.into_journal(),
         mirror,
+        chat_client: chat_client.clone(),
         failed: AtomicBool::new(false),
         diagnostic: OnceLock::new(),
     })
@@ -709,6 +762,27 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Bounded direct catch-up failure. Stable codes are sent to the client; no
+/// cursor is advanced on any failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDirectSyncError {
+    InvalidEpoch,
+    InvalidCredential,
+    Rejected,
+    TimedOut,
+}
+
+impl LocalDirectSyncError {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::InvalidEpoch => "direct_sync_invalid_epoch",
+            Self::InvalidCredential => "direct_sync_credential",
+            Self::Rejected => "direct_sync_unavailable",
+            Self::TimedOut => "direct_sync_timeout",
+        }
+    }
 }
 
 /// Startup activation failure. No project, path, credential or gRPC status
