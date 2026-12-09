@@ -306,6 +306,7 @@ impl PerOxoStateBuilder {
                 let worker = match LocalPersistenceWorker::new(
                     LocalPersistenceConfig {
                         project_id: authority.project_id().to_string(),
+                        dataset_epoch: authority.dataset_epoch(),
                         ..Default::default()
                     },
                     authority.journal().clone(),

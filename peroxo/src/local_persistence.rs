@@ -10,14 +10,22 @@
 //!
 //! * This is a redrive worker. It never routes a message live, never emits a
 //!   client frame, and never mints or remaps an id or timestamp.
-//! * `state == 2` means "persisted", not "published". This worker skips state
-//!   2/4 rows and never calls `simulate_publish_*` or `reclaim`. Publication is
-//!   a separate, later obligation.
+//! * State 1 rows are mirrored, written and marked persisted. Persisted
+//!   (`state == 2`) DIRECT rows are then published one exact row at a time to
+//!   the chat-service P2 direct projection and locally confirmed through
+//!   [`LocalJournalHandle::confirm_remote_publication`].
+//! * Persisted ROOM rows remain persisted-only. This worker never synthesizes
+//!   room publication, room history or a sync cursor, and never calls
+//!   `simulate_publish_*` or `reclaim`.
+//! * A publication proof conflict for one stream is logged and left pending;
+//!   it does not halt direct persistence or other streams. Authority-credential
+//!   failures still fence.
 //! * The worker does not open the journal. The lead owns module declaration,
 //!   startup, task spawning and shutdown wiring.
 //! * `LocalJournalHandle::pending_unsettled_page` returns states 1, 2 and 4.
-//!   This worker filters to state 1 in memory. It does not shrink the page or
-//!   recompute the cursor, so the adapter's page advancement is unchanged.
+//!   This worker processes state 1 and state 2 DIRECT in memory. It does not
+//!   shrink the page or recompute the cursor, so the adapter's page advancement
+//!   is unchanged.
 //!
 //! # Bounds and invariants
 //!
@@ -62,7 +70,7 @@ use uuid::{Uuid, Variant, Version};
 use crate::grpc_auth::ChatClient;
 use crate::local_journal::{
     JournalError, LocalJournalError, LocalJournalHandle, PendingEnvelope, PendingPage,
-    SettleBinding,
+    RemotePublicationConfirmation, SettleBinding, StreamPublication,
 };
 
 /// Stable diagnostic: chat-service proved a different canonical identity.
@@ -96,8 +104,15 @@ pub const DIAGNOSTIC_IDENTITY_INVALID: &str =
 pub const DIAGNOSTIC_KIND_INVALID: &str =
     "local persistence authority fenced: journal message kind is neither DIRECT nor ROOM";
 
+/// Stable diagnostic: the dedicated direct-sync authority credential was
+/// rejected. This is the same trust boundary as the mirror credential and
+/// fails closed.
+pub const DIAGNOSTIC_PUBLISH_AUTH: &str =
+    "local persistence authority fenced: direct sync authority authorization failed";
+
 /// Journal state values used by the committed adapter/core contract.
 const JOURNAL_STATE_ADMITTED: i64 = 1;
+const JOURNAL_STATE_PERSISTED: i64 = 2;
 
 /// Message kind values shared by the journal and the chat_service proto.
 const JOURNAL_KIND_DIRECT: u8 = 1;
@@ -130,6 +145,10 @@ const AUTHORITY_CREDENTIAL_HEADER: &str = "x-authority-credential";
 pub struct LocalPersistenceConfig {
     /// The configured local authority project.
     pub project_id: String,
+    /// The activated local authority's dataset epoch. The same value is sent
+    /// to the P2 direct publication RPC and checked by the local journal
+    /// confirmation.
+    pub dataset_epoch: u64,
     /// Rows requested per journal page. Must be `1..=1024`.
     pub page_limit: usize,
     /// Maximum raw rows scanned in one pass, including skipped state 2/4 rows.
@@ -160,6 +179,7 @@ impl Default for LocalPersistenceConfig {
     fn default() -> Self {
         Self {
             project_id: String::new(),
+            dataset_epoch: 0,
             page_limit: 64,
             max_rows_per_pass: 256,
             max_rpc_rows_per_pass: 64,
@@ -182,6 +202,11 @@ impl LocalPersistenceConfig {
         if !valid_authority_id(&self.project_id) {
             return Err(LocalPersistenceConfigError(
                 "local persistence project_id is invalid",
+            ));
+        }
+        if self.dataset_epoch > i64::MAX as u64 {
+            return Err(LocalPersistenceConfigError(
+                "dataset_epoch must fit the signed P2 wire field",
             ));
         }
         if self.page_limit == 0 || self.page_limit > MAX_PENDING_PAGE {
@@ -293,6 +318,15 @@ impl MirrorAuthorityCredential {
                 )
             })?;
         Ok(Self { value })
+    }
+
+    /// Attach the dedicated authority credential to an existing signed
+    /// request. The generic service `authorization` header is added separately
+    /// by the [`ChatClient`] interceptor.
+    fn attach<T>(&self, request: &mut tonic::Request<T>) {
+        request
+            .metadata_mut()
+            .insert(AUTHORITY_CREDENTIAL_HEADER, self.value.clone());
     }
 }
 
@@ -429,9 +463,7 @@ impl ChatServiceMirror {
             timestamp: request.timestamp,
             payload_fingerprint: request.payload_fingerprint.to_vec(),
         });
-        tonic_request
-            .metadata_mut()
-            .insert(AUTHORITY_CREDENTIAL_HEADER, self.credential.value.clone());
+        self.credential.attach(&mut tonic_request);
         tonic_request.set_timeout(rpc_timeout);
 
         let response = match timeout(rpc_timeout, client.mirror_claim_identity(tonic_request)).await
@@ -575,14 +607,20 @@ struct WorkerCounters {
     pages: AtomicU64,
     rows_scanned: AtomicU64,
     rows_skipped_not_admitted: AtomicU64,
+    rows_skipped_room_publication: AtomicU64,
     rows_foreign_project: AtomicU64,
     rows_invalid: AtomicU64,
     rows_missing_envelope: AtomicU64,
     rows_persisted: AtomicU64,
+    rows_published: AtomicU64,
     rows_unresolved: AtomicU64,
+    rows_publication_retained: AtomicU64,
     mirror_attempts: AtomicU64,
     write_attempts: AtomicU64,
     mark_attempts: AtomicU64,
+    publish_attempts: AtomicU64,
+    publication_confirm_attempts: AtomicU64,
+    publication_head_below_target: AtomicU64,
     journal_page_failures: AtomicU64,
 }
 
@@ -593,14 +631,26 @@ impl WorkerCounters {
             pages: self.pages.load(Ordering::Relaxed),
             rows_scanned: self.rows_scanned.load(Ordering::Relaxed),
             rows_skipped_not_admitted: self.rows_skipped_not_admitted.load(Ordering::Relaxed),
+            rows_skipped_room_publication: self
+                .rows_skipped_room_publication
+                .load(Ordering::Relaxed),
             rows_foreign_project: self.rows_foreign_project.load(Ordering::Relaxed),
             rows_invalid: self.rows_invalid.load(Ordering::Relaxed),
             rows_missing_envelope: self.rows_missing_envelope.load(Ordering::Relaxed),
             rows_persisted: self.rows_persisted.load(Ordering::Relaxed),
+            rows_published: self.rows_published.load(Ordering::Relaxed),
             rows_unresolved: self.rows_unresolved.load(Ordering::Relaxed),
+            rows_publication_retained: self.rows_publication_retained.load(Ordering::Relaxed),
             mirror_attempts: self.mirror_attempts.load(Ordering::Relaxed),
             write_attempts: self.write_attempts.load(Ordering::Relaxed),
             mark_attempts: self.mark_attempts.load(Ordering::Relaxed),
+            publish_attempts: self.publish_attempts.load(Ordering::Relaxed),
+            publication_confirm_attempts: self
+                .publication_confirm_attempts
+                .load(Ordering::Relaxed),
+            publication_head_below_target: self
+                .publication_head_below_target
+                .load(Ordering::Relaxed),
             journal_page_failures: self.journal_page_failures.load(Ordering::Relaxed),
         }
     }
@@ -614,14 +664,23 @@ pub struct LocalPersistenceStats {
     pub pages: u64,
     pub rows_scanned: u64,
     pub rows_skipped_not_admitted: u64,
+    /// Persisted ROOM rows are intentionally not published by this worker.
+    pub rows_skipped_room_publication: u64,
     pub rows_foreign_project: u64,
     pub rows_invalid: u64,
     pub rows_missing_envelope: u64,
     pub rows_persisted: u64,
+    /// Persisted DIRECT rows confirmed through the P2 publication path.
+    pub rows_published: u64,
     pub rows_unresolved: u64,
+    /// DIRECT publication rows left in state 2 after a retry/proof failure.
+    pub rows_publication_retained: u64,
     pub mirror_attempts: u64,
     pub write_attempts: u64,
     pub mark_attempts: u64,
+    pub publish_attempts: u64,
+    pub publication_confirm_attempts: u64,
+    pub publication_head_below_target: u64,
     pub journal_page_failures: u64,
 }
 
@@ -654,6 +713,7 @@ impl LocalPersistenceWorker {
         }
 
         let rpc_gate = Arc::new(Semaphore::new(config.max_in_flight_rpc));
+        let publish_credential = mirror_credential.clone();
         let mirror = ChatServiceMirror::new(chat.clone(), mirror_credential);
         Ok(Self {
             inner: Arc::new(WorkerInner {
@@ -661,6 +721,7 @@ impl LocalPersistenceWorker {
                 journal,
                 chat,
                 mirror,
+                publish_credential,
                 rpc_gate,
                 fence: AuthorityFence::default(),
                 counters: WorkerCounters::default(),
@@ -699,9 +760,11 @@ impl LocalPersistenceWorker {
 struct WorkerInner {
     config: LocalPersistenceConfig,
     journal: LocalJournalHandle,
-    /// Signed client for the existing business write RPCs.
+    /// Signed client for the existing business write RPCs and P2 publication.
     chat: ChatClient,
     mirror: ChatServiceMirror,
+    /// Dedicated authority credential for the private direct-sync RPC.
+    publish_credential: MirrorAuthorityCredential,
     rpc_gate: Arc<Semaphore>,
     fence: AuthorityFence,
     counters: WorkerCounters,
@@ -743,7 +806,11 @@ enum MarkCallResult {
 
 enum RowOutcome {
     Persisted,
+    Published,
     Unresolved { retryable: bool, reason: String },
+    /// A DIRECT publication row remained state 2. This is isolated to the
+    /// stream/row; direct persistence and other streams continue.
+    PublicationRetained { retryable: bool, reason: String },
     Fenced { diagnostic: &'static str },
     Fatal(LocalPersistenceFatal),
     Shutdown,
@@ -804,6 +871,7 @@ impl WorkerInner {
         let mut scanned = 0usize;
         let mut attempted = 0usize;
         let mut persisted_any = false;
+        let mut published_any = false;
         let mut page_failed = false;
 
         'pass: loop {
@@ -867,20 +935,30 @@ impl WorkerInner {
                 self.counters.rows_scanned.fetch_add(1, Ordering::Relaxed);
                 last_scanned = Some(row.admission_seq);
 
-                // The adapter returns states 1, 2 and 4. Only state 1 needs
-                // external persistence; state 2 is persisted but not published
-                // and state 4 is quarantined. Skipping them in memory must not
-                // change page advancement.
-                if row.state != JOURNAL_STATE_ADMITTED {
-                    self.counters
-                        .rows_skipped_not_admitted
-                        .fetch_add(1, Ordering::Relaxed);
+                // State 1 needs external persistence. Persisted DIRECT rows
+                // are the P2 publication work. Persisted ROOM rows stay
+                // persisted-only, and quarantined rows are never completed.
+                let redrive_direct = row.state == JOURNAL_STATE_ADMITTED;
+                let publish_direct = row.state == JOURNAL_STATE_PERSISTED
+                    && row.kind == JOURNAL_KIND_DIRECT;
+                if !redrive_direct && !publish_direct {
+                    if row.state == JOURNAL_STATE_PERSISTED
+                        && row.kind == JOURNAL_KIND_ROOM
+                    {
+                        self.counters
+                            .rows_skipped_room_publication
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.counters
+                            .rows_skipped_not_admitted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
 
                 // A foreign-project row is a configuration/scope failure, not
                 // an RPC row. Counting it here would let another project's
-                // backlog consume this pass's mirror/write budget.
+                // backlog consume this pass's persistence/publication budget.
                 if row.project_id != self.config.project_id {
                     self.counters
                         .rows_foreign_project
@@ -896,8 +974,13 @@ impl WorkerInner {
                 attempted += 1;
                 let row_deadline =
                     std::cmp::min(Instant::now() + self.config.row_deadline, pass_deadline);
+                let outcome = if redrive_direct {
+                    self.redrive_row(&row, row_deadline).await
+                } else {
+                    self.publish_row(&row, row_deadline).await
+                };
 
-                match self.redrive_row(&row, row_deadline).await {
+                match outcome {
                     RowOutcome::Persisted => {
                         persisted_any = true;
                         self.counters.rows_persisted.fetch_add(1, Ordering::Relaxed);
@@ -905,6 +988,16 @@ impl WorkerInner {
                             admission_seq = row.admission_seq,
                             kind = row.kind,
                             "pending message marked persisted"
+                        );
+                    }
+                    RowOutcome::Published => {
+                        published_any = true;
+                        self.counters.rows_published.fetch_add(1, Ordering::Relaxed);
+                        debug!(
+                            admission_seq = row.admission_seq,
+                            stream_seq = row.stream_seq,
+                            kind = row.kind,
+                            "direct message confirmed published"
                         );
                     }
                     RowOutcome::Unresolved { retryable, reason } => {
@@ -917,6 +1010,19 @@ impl WorkerInner {
                             retryable = retryable,
                             reason = %reason,
                             "pending message left unresolved"
+                        );
+                    }
+                    RowOutcome::PublicationRetained { retryable, reason } => {
+                        self.counters
+                            .rows_publication_retained
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            admission_seq = row.admission_seq,
+                            stream_seq = row.stream_seq,
+                            kind = row.kind,
+                            retryable = retryable,
+                            reason = %reason,
+                            "direct publication retained pending; local state 2 unchanged"
                         );
                     }
                     RowOutcome::Fenced { diagnostic } => {
@@ -967,11 +1073,12 @@ impl WorkerInner {
 
         self.cursor.store(cursor, Ordering::Relaxed);
 
-        // Continue immediately only when this pass actually persisted rows.
-        // Rows that exhausted their retries are behind the cursor and are
-        // retried on the next sweep, so a pass made only of unresolved rows
-        // idles instead of hammering the mirror. A page failure also idles.
-        if persisted_any && !page_failed {
+        // Continue immediately only when this pass persisted or published a
+        // row. Rows that exhausted retries or hit a proof conflict are behind
+        // the cursor and are retried on the next sweep, so a pass made only of
+        // retained/unresolved rows idles instead of hammering the RPCs. A page
+        // failure also idles.
+        if (persisted_any || published_any) && !page_failed {
             Ok(PassOutcome::Worked)
         } else {
             Ok(PassOutcome::Idle)
@@ -1134,6 +1241,268 @@ impl WorkerInner {
             MarkCallResult::Fenced { diagnostic } => RowOutcome::Fenced { diagnostic },
             MarkCallResult::Fatal(fatal) => RowOutcome::Fatal(fatal),
             MarkCallResult::Shutdown => RowOutcome::Shutdown,
+        }
+    }
+
+    /// Publish one persisted DIRECT row and confirm the exact local binding.
+    ///
+    /// One row per RPC keeps the remote proof and the local confirmation
+    /// aligned. The same request object is reused for every retry, so the
+    /// canonical id and stream position cannot move.
+    async fn publish_row(&self, row: &PendingEnvelope, deadline: Instant) -> RowOutcome {
+        if row.kind != JOURNAL_KIND_DIRECT || row.state != JOURNAL_STATE_PERSISTED {
+            return RowOutcome::PublicationRetained {
+                retryable: false,
+                reason: "row is not a persisted direct message".to_string(),
+            };
+        }
+        if row.project_id != self.config.project_id {
+            return RowOutcome::PublicationRetained {
+                retryable: false,
+                reason: "pending row is outside the configured local authority project".to_string(),
+            };
+        }
+
+        let message_id = match validate_canonical_identity(row) {
+            Ok(message_id) => message_id,
+            Err(diagnostic) => return RowOutcome::Fenced { diagnostic },
+        };
+        let dataset_epoch = match i64::try_from(self.config.dataset_epoch) {
+            Ok(epoch) => epoch,
+            Err(_) => {
+                return RowOutcome::Fatal(LocalPersistenceFatal::JournalRejected {
+                    message: "local authority dataset epoch exceeds i64".to_string(),
+                });
+            }
+        };
+        let request = crate::PublishDirectSyncRequest {
+            project_id: row.project_id.clone(),
+            dataset_epoch,
+            batch: vec![crate::DirectSyncBatchEntry {
+                stream_seq: row.stream_seq,
+                sender_id: row.sender_id.clone(),
+                recipient_id: row.destination_id.clone(),
+                message_id: message_id.to_string(),
+            }],
+        };
+
+        let mut attempts = 0u8;
+        loop {
+            if Instant::now() >= deadline {
+                return RowOutcome::PublicationRetained {
+                    retryable: true,
+                    reason: "row deadline elapsed before direct publication".to_string(),
+                };
+            }
+            let permit = match self.acquire_rpc(deadline).await {
+                Ok(permit) => permit,
+                Err(reason) => {
+                    return RowOutcome::PublicationRetained {
+                        retryable: true,
+                        reason,
+                    };
+                }
+            };
+
+            attempts = attempts.saturating_add(1);
+            self.counters
+                .publish_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let rpc_timeout = self.config.rpc_timeout.min(remaining);
+            let outcome = if rpc_timeout.is_zero() {
+                Err(PublishDirectError::Retryable(
+                    "row deadline elapsed".to_string(),
+                ))
+            } else {
+                self.publish_direct_sync(&request, rpc_timeout).await
+            };
+            drop(permit);
+
+            match outcome {
+                Ok(response) => {
+                    let remote_head = response.published_through_seq;
+                    if remote_head < row.stream_seq {
+                        self.counters
+                            .publication_head_below_target
+                            .fetch_add(1, Ordering::Relaxed);
+                        return RowOutcome::PublicationRetained {
+                            retryable: true,
+                            reason: format!(
+                                "remote published head {remote_head} is below target stream_seq {}",
+                                row.stream_seq
+                            ),
+                        };
+                    }
+                    let confirmation = RemotePublicationConfirmation {
+                        binding: (
+                            row.admission_seq,
+                            row.server_message_id,
+                            row.payload_fingerprint,
+                        ),
+                        dataset_epoch: self.config.dataset_epoch,
+                        remote_stream: StreamPublication {
+                            project_id: row.project_id.clone(),
+                            kind: JOURNAL_KIND_DIRECT,
+                            party_a: row.party_a.clone(),
+                            party_b: row.party_b.clone(),
+                            through_stream_seq: remote_head,
+                        },
+                    };
+                    return self
+                        .confirm_publication_with_retry(confirmation, deadline)
+                        .await;
+                }
+                Err(PublishDirectError::Authorization) => {
+                    return RowOutcome::Fenced {
+                        diagnostic: DIAGNOSTIC_PUBLISH_AUTH,
+                    };
+                }
+                Err(error) => {
+                    let retryable = error.retryable();
+                    if !retryable || attempts >= self.config.max_attempts {
+                        return RowOutcome::PublicationRetained {
+                            retryable,
+                            reason: error.to_string(),
+                        };
+                    }
+                    let delay =
+                        backoff_delay(attempts, self.config.backoff_base, self.config.backoff_cap);
+                    if Instant::now() + delay >= deadline {
+                        return RowOutcome::PublicationRetained {
+                            retryable,
+                            reason: error.to_string(),
+                        };
+                    }
+                    warn!(
+                        attempt = attempts,
+                        stream_seq = row.stream_seq,
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        error = %error,
+                        "direct publication attempt failed; retrying the exact same row"
+                    );
+                    sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    async fn publish_direct_sync(
+        &self,
+        request: &crate::PublishDirectSyncRequest,
+        rpc_timeout: Duration,
+    ) -> Result<crate::PublishDirectSyncResponse, PublishDirectError> {
+        let mut client = self.chat.clone();
+        let mut tonic_request = tonic::Request::new(request.clone());
+        self.publish_credential.attach(&mut tonic_request);
+        tonic_request.set_timeout(rpc_timeout);
+        match timeout(rpc_timeout, client.publish_direct_sync(tonic_request)).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(map_publish_status(status)),
+            Err(_) => Err(PublishDirectError::Retryable(
+                "direct sync publication timed out".to_string(),
+            )),
+        }
+    }
+
+    /// Confirm the exact verified local row after the P2 RPC returned a head
+    /// covering it. The core clamps confirmation to the exact next verified
+    /// row; the remote head is evidence, never a local watermark jump.
+    async fn confirm_publication_with_retry(
+        &self,
+        confirmation: RemotePublicationConfirmation,
+        deadline: Instant,
+    ) -> RowOutcome {
+        let mut attempts = 0u8;
+        loop {
+            if Instant::now() >= deadline {
+                return RowOutcome::PublicationRetained {
+                    retryable: true,
+                    reason: "row deadline elapsed before local publication confirmation".to_string(),
+                };
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = self.config.journal_timeout.min(remaining);
+            if wait.is_zero() {
+                return RowOutcome::PublicationRetained {
+                    retryable: true,
+                    reason: "row deadline elapsed before local publication confirmation".to_string(),
+                };
+            }
+
+            self.counters
+                .publication_confirm_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            let outcome = match timeout(
+                wait,
+                self.journal
+                    .confirm_remote_publication(confirmation.clone()),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(LocalJournalError::TimedOut),
+            };
+
+            match outcome {
+                Ok(_report) => return RowOutcome::Published,
+                Err(error) => {
+                    if matches!(&error, &LocalJournalError::Unavailable) {
+                        if self.journal.is_shutdown_requested() {
+                            return RowOutcome::Shutdown;
+                        }
+                        return RowOutcome::Fatal(
+                            LocalPersistenceFatal::JournalUnavailable {
+                                message: "local journal writer is unavailable".to_string(),
+                            },
+                        );
+                    }
+                    if publication_confirmation_fences(&error) {
+                        return RowOutcome::Fenced {
+                            diagnostic: DIAGNOSTIC_JOURNAL_CORRUPT,
+                        };
+                    }
+                    if mark_error_is_fatal(&error) {
+                        return RowOutcome::Fatal(
+                            LocalPersistenceFatal::JournalRejected {
+                                message: error.to_string(),
+                            },
+                        );
+                    }
+                    if !error.is_retryable() {
+                        // Isolated stream proof conflicts (gap, binding
+                        // mismatch, quarantine/transition race) keep the row
+                        // in state 2 and do not stop other streams.
+                        return RowOutcome::PublicationRetained {
+                            retryable: false,
+                            reason: error.to_string(),
+                        };
+                    }
+
+                    attempts = attempts.saturating_add(1);
+                    if attempts >= self.config.max_attempts {
+                        return RowOutcome::PublicationRetained {
+                            retryable: true,
+                            reason: error.to_string(),
+                        };
+                    }
+                    let delay =
+                        backoff_delay(attempts, self.config.backoff_base, self.config.backoff_cap);
+                    if Instant::now() + delay >= deadline {
+                        return RowOutcome::PublicationRetained {
+                            retryable: true,
+                            reason: error.to_string(),
+                        };
+                    }
+                    warn!(
+                        attempt = attempts,
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        error = %error,
+                        "local publication confirmation failed; retrying without an RPC permit"
+                    );
+                    sleep(delay).await;
+                }
+            }
         }
     }
 
@@ -1506,6 +1875,52 @@ impl fmt::Display for WriteFailure {
     }
 }
 
+/// Failure of one direct-sync publication RPC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PublishDirectError {
+    /// Dedicated authority credential/project rejected; fence.
+    Authorization,
+    /// Transport/coordinator failure; retry the exact same row.
+    Retryable(String),
+    /// Deterministic proof/validation failure; retain state 2 and continue.
+    Permanent(String),
+}
+
+impl PublishDirectError {
+    fn retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
+}
+
+impl fmt::Display for PublishDirectError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authorization => {
+                formatter.write_str("direct sync authority authorization failed")
+            }
+            Self::Retryable(message) | Self::Permanent(message) => {
+                formatter.write_str(message.as_str())
+            }
+        }
+    }
+}
+
+fn map_publish_status(status: tonic::Status) -> PublishDirectError {
+    match status.code() {
+        Code::PermissionDenied | Code::Unauthenticated => PublishDirectError::Authorization,
+        code if status_is_retryable(code) => PublishDirectError::Retryable(format!(
+            "direct sync publication failed ({}): {}",
+            status.code(),
+            status.message()
+        )),
+        _ => PublishDirectError::Permanent(format!(
+            "direct sync publication failed ({}): {}",
+            status.code(),
+            status.message()
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -1547,6 +1962,19 @@ fn journal_error_fences(error: &LocalJournalError) -> bool {
             JournalError::BindingMismatch { .. }
                 | JournalError::UnknownCompletion { .. }
                 | JournalError::Corrupt(_)
+        )
+    )
+}
+
+/// Local publication-confirmation failures that prove journal corruption or
+/// a vanished row. Binding/proof conflicts such as `NotPublished` and
+/// `BindingMismatch` are deliberately *not* here: they stay isolated to the
+/// stream row and are retained for a later sweep.
+fn publication_confirmation_fences(error: &LocalJournalError) -> bool {
+    matches!(
+        error,
+        LocalJournalError::Journal(
+            JournalError::UnknownCompletion { .. } | JournalError::Corrupt(_)
         )
     )
 }
