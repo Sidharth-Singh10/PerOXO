@@ -8,6 +8,7 @@ pub mod config;
 pub mod connections;
 mod grpc_auth;
 mod handlers;
+pub mod local_journal;
 pub mod metrics;
 #[cfg(feature = "mongo_db")]
 pub mod mongo_db;
