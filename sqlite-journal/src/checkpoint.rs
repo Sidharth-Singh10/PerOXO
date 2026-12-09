@@ -14,6 +14,14 @@
 //!   threshold after the configured starvation interval;
 //! * a still-busy emergency sets an admission pressure latch.
 //!
+//! Reset progress: a starved RESTART is retried after the local writer offers
+//! a gap between transactions ([`ResetHandoff`]). The writer parks only
+//! between transactions, both sides wait on a condition variable bounded by
+//! `writer_busy_timeout_ms`, and an external reader or writer still yields an
+//! honest Busy. This bounds how long the local write stream can starve a
+//! reset; it is not a universal hard bound, because external locks, in-flight
+//! SQLite work and the observation cadence still apply.
+//!
 //! Stronger modes are otherwise controlled only:
 //! * FULL: starvation escape after sustained `done < log`;
 //! * RESTART: explicit request, only after a complete PASSIVE, rate limited;
@@ -30,7 +38,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -110,6 +118,16 @@ pub struct CheckpointEvent {
     pub pre_done_frames: i64,
     pub pre_backlog_frames: i64,
     pub pre_backlog_bytes: u64,
+    /// Freshest active-cycle frame count used by the emergency and pressure
+    /// decisions. Taken from the last reset attempt of the pass, because a
+    /// starved RESTART can consume the whole busy budget and leave the
+    /// pre-reset PASSIVE sample stale. PASSIVE accounting stays on
+    /// `log_frames`/`checkpointed_frames`.
+    pub active_log_frames: i64,
+    /// `max(0, active_log_frames - active_done_frames)`.
+    pub active_backlog_frames: i64,
+    /// WAL header generation observed with `active_log_frames`.
+    pub wal_generation: Option<(u32, u32)>,
     pub pre_wal_bytes: u64,
     pub pre_db_bytes: u64,
     pub pre_total_bytes: u64,
@@ -155,6 +173,7 @@ pub struct CheckpointStats {
     pub min_free_bytes: u64,
     pub last_log_frames: i64,
     pub last_done_frames: i64,
+
     pub last_backlog_frames: i64,
     pub last_backlog_bytes: u64,
     pub max_backlog_frames: i64,
@@ -162,9 +181,164 @@ pub struct CheckpointStats {
     /// Newly backfilled frames, derived from monotonic `done` deltas so a
     /// repeated cumulative value is never double counted.
     pub frames_checkpointed: u64,
+    /// Frames the live WAL gained, counted across WAL generations.
+    ///
+    /// Observational only, and a **lower bound**: it is sampled at pass
+    /// boundaries, so a cycle that both starts and ends between two
+    /// observations is missed. `done` deltas lose a whole cycle at every reset
+    /// (backfill returns to zero), so the reset cadence is checked against this
+    /// instead of `frames_checkpointed`. It is not an acceptance measurement
+    /// and does not certify the M-18 logical-bytes expression.
+    pub frames_appended: u64,
     pub event_ring_dropped: u64,
     pub last_stop_wait_ns: u128,
     pub last_error: Option<String>,
+}
+
+/// Bounded in-process rendezvous between the periodic RESTART and the local
+/// writer.
+///
+/// A RESTART only has a real chance when no local write transaction is in
+/// flight: otherwise SQLite's write lock and the writer's own read mark can
+/// starve the reset for the whole checkpoint busy budget, and the WAL keeps
+/// growing while the resetter waits. The checkpoint worker asks for a gap
+/// before attempting a controlled RESTART; the writer parks *between*
+/// transactions, never while holding a transaction or a SQLite lock; the
+/// worker then attempts the reset with the busy handler disabled, because the
+/// local contention is known to be gone. Anything still holding the WAL is
+/// external and is reported as an honest Busy.
+///
+/// Both directions wait on the same condition variable (no polling, no fixed
+/// sleep) and both are bounded by the writer's existing lock tolerance
+/// (`writer_busy_timeout_ms`). Closing the handoff wakes both sides, so it can
+/// never delay shutdown or strand a writer.
+pub(crate) struct ResetHandoff {
+    state: Mutex<HandoffState>,
+    wake: Condvar,
+    gap_timeout: Duration,
+}
+
+#[derive(Default)]
+struct HandoffState {
+    requested: bool,
+    parked: bool,
+    closed: bool,
+}
+
+impl ResetHandoff {
+    fn new(gap_timeout: Duration) -> Self {
+        Self {
+            state: Mutex::new(HandoffState::default()),
+            wake: Condvar::new(),
+            gap_timeout,
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, HandoffState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writer side. Called between write transactions, never while holding a
+    /// transaction or lock. Returns once the request is withdrawn, and is
+    /// bounded so a dead peer can never strand the writer.
+    pub(crate) fn writer_gap(&self) {
+        let deadline = Instant::now() + self.gap_timeout;
+        let mut state = self.lock_state();
+        if !state.requested || state.closed {
+            return;
+        }
+        state.parked = true;
+        self.wake.notify_all();
+        while state.requested && !state.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // The peer never came back. Withdraw its request instead of
+                // stalling every later admission.
+                state.requested = false;
+                break;
+            }
+            let (next, _) = self
+                .wake
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        state.parked = false;
+    }
+
+    /// Worker side. Asks the writer for a gap and waits, bounded, for a local
+    /// writer to park. Returns true when one did; the caller must then always
+    /// call [`Self::release`].
+    pub(crate) fn await_gap(&self) -> bool {
+        let deadline = Instant::now() + self.gap_timeout;
+        let mut state = self.lock_state();
+        if state.closed {
+            return false;
+        }
+        state.requested = true;
+        self.wake.notify_all();
+        while !state.parked && !state.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = self
+                .wake
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+        state.parked
+    }
+
+    /// Worker side. Withdraws the request and wakes a parked writer.
+    pub(crate) fn release(&self) {
+        let mut state = self.lock_state();
+        state.requested = false;
+        state.parked = false;
+        self.wake.notify_all();
+    }
+
+    /// Wakes both sides for shutdown.
+    pub(crate) fn close(&self) {
+        let mut state = self.lock_state();
+        state.closed = true;
+        state.requested = false;
+        self.wake.notify_all();
+    }
+}
+
+/// Reset bookkeeping for the live WAL cycle.
+///
+/// `log_frames` is the frame count the successful reset actually covered, and
+/// `generation` is sampled so that it refers to the same cycle. A mark whose
+/// generation is unknown, or older than the live one, never suppresses.
+#[derive(Debug, Clone, Copy)]
+struct ResetMark {
+    generation: Option<(u32, u32)>,
+    log_frames: i64,
+}
+
+/// A reset is suppressed only when the WAL header generation is unchanged
+/// **and** the live cycle gained no frames.
+///
+/// A successful RESTART clears the way for the writer's own reset but does not
+/// itself change the header salt, so appends that happen in the same
+/// generation must rearm the attempt instead of being treated as a duplicate
+/// reset. Unknown generations never suppress.
+fn reset_is_suppressed(
+    mark: Option<ResetMark>,
+    generation: Option<(u32, u32)>,
+    log_frames: i64,
+) -> bool {
+    match (mark, generation) {
+        (Some(mark), Some(generation)) => {
+            mark.generation == Some(generation) && log_frames <= mark.log_frames
+        }
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -173,6 +347,9 @@ struct Shared {
     stats: CheckpointStats,
     runtime: Option<RuntimeInfo>,
     seen_free: bool,
+    /// Previous active-cycle observation, used only to count `frames_appended`.
+    last_generation: Option<(u32, u32)>,
+    last_active_log_frames: i64,
 }
 
 pub struct CheckpointWorker {
@@ -182,6 +359,7 @@ pub struct CheckpointWorker {
     physical_pressure: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
+    handoff: Arc<ResetHandoff>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -194,6 +372,12 @@ impl CheckpointWorker {
         let physical_pressure = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Shared::default()));
+        // Bounded by the writer's own lock tolerance: the same budget a local
+        // write transaction may spend waiting for a SQLite lock.
+        let handoff = Arc::new(ResetHandoff::new(Duration::from_millis(
+            config.writer_busy_timeout_ms,
+        )));
+        let worker_handoff = handoff.clone();
         let worker_stop = stop.clone();
         let worker_restart = restart_requested.clone();
         let worker_truncate = truncate_requested.clone();
@@ -254,6 +438,7 @@ impl CheckpointWorker {
                     &policy,
                     page_size,
                     &path,
+                    &worker_handoff,
                     &worker_stop,
                     &worker_restart,
                     &worker_truncate,
@@ -272,6 +457,7 @@ impl CheckpointWorker {
                 physical_pressure,
                 alive,
                 shared,
+                handoff,
                 handle: Some(handle),
             }),
             Ok(Err(error)) => {
@@ -324,6 +510,12 @@ impl CheckpointWorker {
         self.physical_pressure.load(Ordering::SeqCst)
     }
 
+    /// Shared with the journal writer so a starved RESTART can get a real gap
+    /// between local write transactions.
+    pub(crate) fn reset_handoff(&self) -> Arc<ResetHandoff> {
+        self.handoff.clone()
+    }
+
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
@@ -350,6 +542,7 @@ impl CheckpointWorker {
     pub fn stop(mut self) -> CheckpointStats {
         let started = Instant::now();
         self.stop.store(true, Ordering::SeqCst);
+        self.handoff.close();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -366,6 +559,7 @@ impl Drop for CheckpointWorker {
     fn drop(&mut self) {
         let started = Instant::now();
         self.stop.store(true, Ordering::SeqCst);
+        self.handoff.close();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -383,6 +577,7 @@ fn run_loop(
     policy: &CheckpointPolicy,
     page_size: u64,
     db_path: &Path,
+    handoff: &ResetHandoff,
     stop: &AtomicBool,
     restart_requested: &AtomicBool,
     truncate_requested: &AtomicBool,
@@ -392,7 +587,7 @@ fn run_loop(
     let wal_path = sidecar_path(db_path, "-wal");
     let mut hard_since: Option<Instant> = None;
     let mut reset_starved_since: Option<Instant> = None;
-    let mut last_reset_generation: Option<(u32, u32)> = None;
+    let mut last_reset: Option<ResetMark> = None;
     let mut last_full = Instant::now() - policy.full_min_interval;
     let mut last_restart = Instant::now() - policy.restart_min_interval;
 
@@ -404,9 +599,10 @@ fn run_loop(
             db_path,
             &wal_path,
             shared,
+            handoff,
             &mut hard_since,
             &mut reset_starved_since,
-            &mut last_reset_generation,
+            &mut last_reset,
             &mut last_full,
             &mut last_restart,
             restart_requested,
@@ -465,6 +661,9 @@ fn run_loop(
         pre_done_frames: -1,
         pre_backlog_frames: 0,
         pre_backlog_bytes: 0,
+        active_log_frames: -1,
+        active_backlog_frames: 0,
+        wal_generation: None,
         pre_wal_bytes: try_file_size(&wal_path).unwrap_or(0),
         pre_db_bytes: try_file_size(db_path).unwrap_or(0),
         pre_total_bytes: 0,
@@ -509,9 +708,10 @@ fn run_once(
     db_path: &Path,
     wal_path: &Path,
     shared: &Arc<Mutex<Shared>>,
+    handoff: &ResetHandoff,
     hard_since: &mut Option<Instant>,
     reset_starved_since: &mut Option<Instant>,
-    last_reset_generation: &mut Option<(u32, u32)>,
+    last_reset: &mut Option<ResetMark>,
     last_full: &mut Instant,
     last_restart: &mut Instant,
     restart_requested: &AtomicBool,
@@ -569,6 +769,9 @@ fn run_once(
         pre_done_frames: -1,
         pre_backlog_frames: 0,
         pre_backlog_bytes: 0,
+        active_log_frames: -1,
+        active_backlog_frames: 0,
+        wal_generation: None,
         pre_wal_bytes: pre_wal,
         pre_db_bytes: pre_db,
         pre_total_bytes: pre_total,
@@ -579,6 +782,13 @@ fn run_once(
         free_bytes_after: pre_free,
         error: None,
     };
+
+    // Freshest active-cycle observation. Filled from the PASSIVE sample, then
+    // replaced by the last reset attempt when one ran. Emergency and pressure
+    // decisions use it; PASSIVE accounting keeps using the event fields.
+    let mut active_log: i64 = -1;
+    let mut active_done: i64 = -1;
+    let mut current_generation: Option<(u32, u32)> = None;
 
     if pre_wal > 0 {
         // Measure the backlog before doing work so a completing PASSIVE does
@@ -611,9 +821,11 @@ fn run_once(
         let passive_complete =
             event.log_frames >= 0 && event.checkpointed_frames >= event.log_frames;
         let logical_wal_bytes = event.log_frames.max(0) as u64 * page_size;
-        let current_generation = wal_generation(wal_path);
+        current_generation = wal_generation(wal_path);
         let already_reset_this_cycle =
-            current_generation.is_some() && current_generation == *last_reset_generation;
+            reset_is_suppressed(*last_reset, current_generation, event.log_frames);
+        active_log = event.log_frames;
+        active_done = event.checkpointed_frames;
         if passive_complete
             && event.log_frames > 0
             && logical_wal_bytes >= policy.physical_soft_bytes
@@ -621,15 +833,47 @@ fn run_once(
         {
             event.reset_attempts = event.reset_attempts.saturating_add(1);
             event.attempts = event.attempts.saturating_add(1);
-            match run_checkpoint(connection, CheckpointMode::Restart) {
-                Ok((0, _, _)) => {
+            // Ask the local writer for one gap between transactions. PASSIVE
+            // above stays independent of this handoff.
+            let parked = handoff.await_gap();
+            // With the writer parked the live generation cannot move, so this
+            // sample pairs with the frames the attempt actually covers. Without
+            // a park the writer may reset between the sample and the attempt;
+            // an older generation only rearms the next attempt, it never
+            // suppresses live work.
+            let reset_generation = if parked {
+                wal_generation(wal_path)
+            } else {
+                current_generation
+            };
+            let result = if parked {
+                // The local writer is parked, so the write lock and its read
+                // mark are out of the way. Any remaining contention is
+                // external: report it as Busy instead of waiting on it.
+                run_checkpoint_without_wait(connection, CheckpointMode::Restart)
+            } else {
+                run_checkpoint(connection, CheckpointMode::Restart)
+            };
+            handoff.release();
+            match result {
+                Ok((0, log, done)) => {
+                    active_log = log;
+                    active_done = done;
                     event.reset_ok = true;
                     *reset_starved_since = None;
-                    *last_reset_generation = current_generation;
+                    // Record what the successful reset covered, not the earlier
+                    // PASSIVE sample: frames written between the sample and the
+                    // park are included in the returned count.
+                    *last_reset = Some(ResetMark {
+                        generation: reset_generation,
+                        log_frames: log,
+                    });
                     physical_pressure.store(false, Ordering::SeqCst);
                     event.mode = stronger(event.mode, CheckpointMode::Restart);
                 }
-                Ok(_) => {
+                Ok((_, log, done)) => {
+                    active_log = log;
+                    active_done = done;
                     event.reset_busy = true;
                     reset_starved_since.get_or_insert_with(Instant::now);
                     event.mode = stronger(event.mode, CheckpointMode::Restart);
@@ -643,7 +887,11 @@ fn run_once(
             }
         }
 
-        if logical_wal_bytes >= policy.physical_hard_bytes
+        // Use the freshest observation: a starved RESTART may have spent the
+        // whole busy budget, so the pre-reset PASSIVE sample can be a full
+        // window stale and would let the emergency path miss.
+        let active_logical_bytes = active_log.max(0) as u64 * page_size;
+        if active_logical_bytes >= policy.physical_hard_bytes
             && reset_starved_since
                 .map(|started| started.elapsed() >= policy.full_escalation_starvation)
                 .unwrap_or(false)
@@ -652,13 +900,19 @@ fn run_once(
             event.attempts = event.attempts.saturating_add(1);
             event.mode = stronger(event.mode, CheckpointMode::Truncate);
             match run_checkpoint(connection, CheckpointMode::Truncate) {
-                Ok((0, _, _)) => {
+                Ok((0, log, done)) => {
+                    active_log = log;
+                    active_done = done;
                     event.truncate_ok = true;
                     *reset_starved_since = None;
-                    *last_reset_generation = current_generation;
+                    // TRUNCATE empties the WAL: clear the watermark instead of
+                    // suppressing the next cycle with the old frame count.
+                    *last_reset = None;
                     physical_pressure.store(false, Ordering::SeqCst);
                 }
-                Ok(_) => {
+                Ok((_, log, done)) => {
+                    active_log = log;
+                    active_done = done;
                     event.truncate_busy = true;
                     physical_pressure.store(true, Ordering::SeqCst);
                 }
@@ -736,10 +990,15 @@ fn run_once(
             0
         }
     };
-    let logical_after_pass = event.log_frames.max(0) as u64 * page_size;
+    event.active_log_frames = active_log;
+    event.active_backlog_frames = (active_log - active_done).max(0);
+    event.wal_generation = current_generation;
+    // Latch and clear on the freshest active-cycle size, never on the retained
+    // file high-water and never on the stale pre-reset PASSIVE sample.
+    let logical_after_pass = active_log.max(0) as u64 * page_size;
     if event.reset_ok
         || event.truncate_ok
-        || (event.log_frames >= 0 && logical_after_pass < policy.physical_hard_bytes)
+        || (active_log >= 0 && logical_after_pass < policy.physical_hard_bytes)
     {
         *reset_starved_since = None;
         physical_pressure.store(false, Ordering::SeqCst);
@@ -795,6 +1054,22 @@ fn wal_generation(path: &Path) -> Option<(u32, u32)> {
     ))
 }
 
+/// One checkpoint attempt with the busy handler disabled.
+///
+/// Used only for the cooperative retry: the local writer is parked, so
+/// anything still holding the WAL is external and must be reported as Busy
+/// rather than waited on. The previous timeout is restored even on failure.
+fn run_checkpoint_without_wait(
+    connection: &Connection,
+    mode: CheckpointMode,
+) -> rusqlite::Result<(i64, i64, i64)> {
+    let restore_ms = pragma_i64(connection, "busy_timeout").unwrap_or(0).max(0);
+    connection.busy_timeout(Duration::ZERO)?;
+    let result = run_checkpoint(connection, mode);
+    let _ = connection.busy_timeout(Duration::from_millis(restore_ms as u64));
+    result
+}
+
 fn run_checkpoint(
     connection: &Connection,
     mode: CheckpointMode,
@@ -832,6 +1107,18 @@ fn record_event(shared: &Arc<Mutex<Shared>>, event: CheckpointEvent, capacity: u
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let seen_free = guard.seen_free;
     let ring_full = guard.events.len() >= capacity.max(1);
+    // Frames the live WAL gained since the previous observation. A generation
+    // change restarts the frame count, so everything then present is new.
+    let appended = if event.active_log_frames >= 0 {
+        match (event.wal_generation, guard.last_generation) {
+            (Some(generation), Some(previous)) if generation == previous => {
+                (event.active_log_frames - guard.last_active_log_frames).max(0) as u64
+            }
+            _ => event.active_log_frames.max(0) as u64,
+        }
+    } else {
+        0
+    };
     let stats = &mut guard.stats;
     stats.passes += 1;
     if !event.idle {
@@ -914,6 +1201,7 @@ fn record_event(shared: &Arc<Mutex<Shared>>, event: CheckpointEvent, capacity: u
             .max(event.backlog_bytes)
             .max(event.pre_backlog_bytes);
     }
+    stats.frames_appended = stats.frames_appended.saturating_add(appended);
     if event.mode == CheckpointMode::Truncate && event.wal_bytes_after == 0 {
         stats.resets += 1;
     }
@@ -945,6 +1233,10 @@ fn record_event(shared: &Arc<Mutex<Shared>>, event: CheckpointEvent, capacity: u
     if ring_full {
         stats.event_ring_dropped += 1;
     }
+    if event.active_log_frames >= 0 {
+        guard.last_generation = event.wal_generation;
+        guard.last_active_log_frames = event.active_log_frames;
+    }
     if !seen_free {
         guard.seen_free = true;
     }
@@ -962,4 +1254,32 @@ pub fn checkpoint_paths(db_path: &Path) -> [PathBuf; 3] {
         sidecar_path(db_path, "-wal"),
         sidecar_path(db_path, "-shm"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResetMark, reset_is_suppressed};
+
+    #[test]
+    fn reset_suppression_requires_unchanged_generation_and_no_frame_growth() {
+        let generation = Some((7, 11));
+        let mark = Some(ResetMark {
+            generation,
+            log_frames: 900,
+        });
+        // Same generation, no new frames: the previous reset already covered it.
+        assert!(reset_is_suppressed(mark, generation, 900));
+        assert!(reset_is_suppressed(mark, generation, 0));
+        // Same generation, but the live cycle gained frames: rearm.
+        assert!(!reset_is_suppressed(mark, generation, 901));
+        // A new generation, an unknown generation, or no prior reset: rearm.
+        assert!(!reset_is_suppressed(mark, Some((7, 12)), 900));
+        assert!(!reset_is_suppressed(mark, None, 900));
+        assert!(!reset_is_suppressed(None, generation, 900));
+        let unknown_mark = Some(ResetMark {
+            generation: None,
+            log_frames: 900,
+        });
+        assert!(!reset_is_suppressed(unknown_mark, generation, 900));
+    }
 }

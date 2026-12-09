@@ -26,6 +26,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{
@@ -33,7 +34,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::checkpoint::{CheckpointStats, CheckpointWorker};
+use crate::checkpoint::{CheckpointStats, CheckpointWorker, ResetHandoff};
 use crate::config::{
     APPLICATION_ID, ConfigError, JournalConfig, RuntimeInfo, apply_pragmas_with,
     check_runtime_version, pragma_i64, pragma_text, verify_directory,
@@ -494,6 +495,8 @@ pub struct Journal {
     config: JournalConfig,
     meta: Meta,
     checkpoint: Option<CheckpointWorker>,
+    /// Present only while a checkpoint worker owns the reset handoff.
+    reset_handoff: Option<Arc<ResetHandoff>>,
     stats: JournalStats,
     open_report: OpenReport,
     schema_cookie: i64,
@@ -670,6 +673,7 @@ impl Journal {
         } else {
             None
         };
+        let reset_handoff = checkpoint.as_ref().map(CheckpointWorker::reset_handoff);
 
         Ok(Self {
             connection,
@@ -677,6 +681,7 @@ impl Journal {
             config,
             meta,
             checkpoint,
+            reset_handoff,
             stats: JournalStats::default(),
             open_report,
             schema_cookie,
@@ -807,6 +812,14 @@ impl Journal {
         // Only a genuinely new identity consumes capacity.
         let incoming = request_estimate(&request);
         self.check_storage(incoming)?;
+
+        // No local write is in flight here: the prefetch read transaction is
+        // committed and the write transaction has not started. Offer a starved
+        // periodic RESTART exactly this gap. Duplicates returned above and
+        // admissions rejected above never wait here.
+        if let Some(handoff) = &self.reset_handoff {
+            handoff.writer_gap();
+        }
 
         let transaction = begin_immediate(&mut self.connection, &mut self.stats)?;
 

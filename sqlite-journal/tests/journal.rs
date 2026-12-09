@@ -1882,9 +1882,13 @@ fn physical_wal_reset_stabilizes_size_under_load() {
         .reset_attempts
         .saturating_sub(before_new.reset_attempts);
     let passes = after_new.passes.saturating_sub(before_new.passes);
+    // Frames the live WAL gained, not `frames_checkpointed`: a completed
+    // reset returns backfill to zero, so `done` deltas lose a whole cycle and
+    // collapse the denominator exactly when resets succeed. The soft-cycle
+    // divisor and slack are unchanged.
     let frames = after_new
-        .frames_checkpointed
-        .saturating_sub(before_new.frames_checkpointed);
+        .frames_appended
+        .saturating_sub(before_new.frames_appended);
     let soft_frames = (2 * 1024 * 1024) / 4096;
     let expected_cycles = frames / soft_frames + 2;
     assert!(
@@ -1895,6 +1899,170 @@ fn physical_wal_reset_stabilizes_size_under_load() {
         attempts < passes,
         "reset ran on every pass (attempts={attempts}, passes={passes})"
     );
+    journal.close().unwrap();
+}
+
+#[test]
+fn local_writer_gap_keeps_reset_attempts_successful() {
+    let dir = directory("wal-reset-gap");
+    let mut config = config(&dir);
+    config.start_checkpoint = true;
+    config.checkpoint = CheckpointPolicy {
+        backlog_interval: Duration::from_millis(20),
+        idle_interval: Duration::from_millis(20),
+        soft_backlog_bytes: 64 * 1024 * 1024,
+        hard_backlog_bytes: 64 * 1024 * 1024,
+        resume_backlog_bytes: 32 * 1024 * 1024,
+        physical_soft_bytes: 512 * 1024,
+        physical_hard_bytes: 8 * 1024 * 1024,
+        journal_size_limit_bytes: 8 * 1024 * 1024,
+        full_escalation_starvation: Duration::from_millis(100),
+        full_min_interval: Duration::from_millis(100),
+        restart_min_interval: Duration::from_millis(50),
+        event_capacity: 4_096,
+        page_size_bytes: 4096,
+    };
+    let mut journal = Journal::initialize(config).unwrap();
+    for index in 0..3_000u64 {
+        journal.admit(bulk_request(index)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let stats = journal.checkpoint_stats();
+    assert!(
+        stats.reset_ok > 0,
+        "no controlled reset under load: {stats:?}"
+    );
+    // The local writer offers a gap, so an attempt must not have to fall back
+    // on the checkpoint busy handler and be recorded as starved.
+    assert_eq!(
+        stats.reset_attempts, stats.reset_ok,
+        "a reset attempt was starved by the local writer: {stats:?}"
+    );
+    assert_eq!(stats.reset_busy, 0, "reset fell back to Busy: {stats:?}");
+    assert_eq!(stats.truncate, 0, "TRUNCATE must not run on the load path");
+    assert!(
+        stats.max_wal_bytes <= 8 * 1024 * 1024 + 8 * 1024 * 1024,
+        "WAL grew past the hard margin: {} ({stats:?})",
+        stats.max_wal_bytes
+    );
+    journal.close().unwrap();
+}
+
+#[test]
+fn held_reader_latches_logical_backlog_pressure_and_recovers() {
+    let dir = directory("wal-reset-held-reader-pressure");
+    let mut config = config(&dir);
+    config.start_checkpoint = true;
+    config.storage_check_interval = 1;
+    config.checkpoint = CheckpointPolicy {
+        backlog_interval: Duration::from_millis(10),
+        // The first worker wake runs on the post-init WAL and then sleeps; the
+        // held-reader setup below runs inside that window, so the reader is
+        // guaranteed to take a read mark instead of reading straight from the
+        // database.
+        idle_interval: Duration::from_secs(1),
+        // Above the uncheckpointed setup burst, so only the held reader can
+        // push the live backlog into pressure.
+        soft_backlog_bytes: 4 * 1024 * 1024,
+        hard_backlog_bytes: 8 * 1024 * 1024,
+        resume_backlog_bytes: 4 * 1024 * 1024,
+        // Keep the physical reset path out of this test: it covers the
+        // logical-backlog pressure axis.
+        physical_soft_bytes: 64 * 1024 * 1024,
+        physical_hard_bytes: 256 * 1024 * 1024,
+        journal_size_limit_bytes: 64 * 1024 * 1024,
+        full_escalation_starvation: Duration::from_secs(5),
+        full_min_interval: Duration::from_secs(5),
+        restart_min_interval: Duration::from_secs(5),
+        event_capacity: 4_096,
+        page_size_bytes: 4096,
+    };
+    let mut journal = Journal::initialize(config).unwrap();
+    // Let the worker finish its first pass; it then sleeps for `idle_interval`,
+    // so the setup below runs before the next checkpoint and the reader is
+    // guaranteed to take a read mark instead of reading straight from the
+    // database.
+    let worker_ready = (0..200).any(|_| {
+        if journal.checkpoint_stats().passes > 0 {
+            true
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    assert!(worker_ready, "checkpoint worker did not take a first pass");
+    let base = admitted(journal.admit(bulk_request(0)).unwrap());
+    let settle = (
+        base.admission_seq,
+        base.server_message_id,
+        base.payload_fingerprint,
+    );
+    for index in 1..64u64 {
+        journal.admit(bulk_request(index)).unwrap();
+    }
+
+    let reader =
+        Connection::open_with_flags(journal.path(), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM pending;")
+        .unwrap();
+
+    let mut index = 64u64;
+    let mut latched = false;
+    while index < 20_000 {
+        match journal.admit(bulk_request(index)) {
+            Ok(_) => {}
+            Err(JournalError::BacklogPressure { .. }) => {
+                latched = true;
+                break;
+            }
+            // Honest Busy from the concurrent checkpoint is retryable.
+            Err(JournalError::Busy) => {}
+            Err(other) => panic!("unexpected rejection under a held reader: {other:?}"),
+        }
+        index += 1;
+    }
+    assert!(
+        latched,
+        "a held reader must latch backlog pressure: {:?}",
+        journal.stats()
+    );
+    assert!(journal.stats().backlog_pressure > 0);
+
+    // M13: a known identity still resolves while fresh admissions are paused.
+    match journal.admit(bulk_request(0)).unwrap() {
+        AdmitOutcome::Duplicate(duplicate) => {
+            assert_eq!(duplicate.admission_seq, base.admission_seq);
+        }
+        other => panic!("duplicate must resolve under pressure: {other:?}"),
+    }
+    // Completion is never gated by admission pressure.
+    let settled = journal.mark_persisted(&[settle]).unwrap();
+    assert_eq!(settled.transitioned, 1);
+
+    reader.execute_batch("COMMIT;").unwrap();
+    drop(reader);
+
+    let mut recovered = false;
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(25));
+        if journal.checkpoint_stats().last_backlog_bytes <= 4 * 1024 * 1024
+            && journal.admit(bulk_request(index)).is_ok()
+        {
+            recovered = true;
+            break;
+        }
+        index += 1;
+    }
+    assert!(
+        recovered,
+        "admission did not recover after the reader released: {:?}",
+        journal.stats()
+    );
+    // Pressure came from live logical backlog, never from the retained file
+    // or the physical WAL.
+    assert_eq!(journal.stats().wal_pressure, 0);
+    assert_eq!(journal.stats().storage_cap, 0);
     journal.close().unwrap();
 }
 
