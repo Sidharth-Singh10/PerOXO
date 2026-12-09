@@ -158,8 +158,8 @@ used. Set the native `PER_OXO_LOCAL_AUTHORITY_*` names shown in
 
 ## 4. Bootstrap order and auth tenant setup
 
-The project id comes from auth-service, so auth must exist before the journal is
-initialized. Start only the auth side first.
+The project ID comes from the auth tenant registry. Start only the auth side
+first.
 
 ### 4.1 Start auth and its dependencies
 
@@ -191,8 +191,10 @@ manual re-run is harmless.
 
 ### 4.3 Obtain the authoritative project id
 
-For a **brand-new deployment**, generate exactly one tenant. The endpoint
-requires a Google ID token whose audience matches `GOOGLE_CLIENT_ID`:
+For a **brand-new deployment**, create a project and issue its API key in the
+[email/password dashboard](../../dashboard/README.md), using the same auth
+PostgreSQL database. Alternatively, the existing auth endpoint accepts a Google
+ID token whose audience matches `GOOGLE_CLIENT_ID`:
 
 ```bash
 curl -fsS https://auth.example.com/generate-tenant \
@@ -220,11 +222,11 @@ docker compose exec -T postgres psql -U per_oxo -d per_oxo \
   -c 'SELECT project_id FROM tenant_keys ORDER BY project_id;'
 ```
 
-Reuse that project id. If more than one tenant exists, identify the one this
-deployment already serves from its client configuration; do not create another.
+Identify the project from its application configuration. A registered project
+that has not served traffic can use its existing ID. Keep a project with
+historical traffic on the legacy path; historical activation is unsupported.
 Users, tokens, conversations, and journal bindings are scoped to the project
-id; a second tenant id is a different namespace, not a replacement. Do not call
-`/generate-tenant` again for a project that already exists.
+ID, so creating a second tenant does not migrate any of them.
 
 ### 4.4 Set the project and re-export
 

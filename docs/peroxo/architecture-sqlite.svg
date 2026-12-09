@@ -1,0 +1,250 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1120" viewBox="0 0 1600 1120" role="img" aria-labelledby="title desc">
+  <title id="title">PerOXO SQLite-default runtime</title>
+  <desc id="desc">One configured project is admitted by a dedicated SQLite writer. Live routing is local. Background mirror, durable business writes and contiguous publication happen asynchronously, with catch-up reads served from the chat-service projection. Explicit legacy and non-enrolled projects keep the synchronous Scylla LWT path.</desc>
+
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1D4ED8"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#0F766E"/>
+    </marker>
+    <marker id="arrow-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <!-- background -->
+  <rect width="1600" height="1120" fill="#F8FAFC"/>
+
+  <!-- header -->
+  <text x="56" y="58" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="700" fill="#0F172A">PerOXO — SQLite-default runtime</text>
+  <text x="56" y="86" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" fill="#475569">One configured project · one local journal writer · asynchronous mirror and catch-up</text>
+  <text x="56" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">COMPILED MVP · NOT PRODUCTION ACCEPTANCE</text>
+
+  <!-- legend -->
+  <g font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">
+    <g transform="translate(1030,38)">
+      <line x1="0" y1="0" x2="34" y2="0" stroke="#1D4ED8" stroke-width="2.4"/>
+      <text x="44" y="4">synchronous local path</text>
+    </g>
+    <g transform="translate(1260,38)">
+      <line x1="0" y1="0" x2="34" y2="0" stroke="#B45309" stroke-width="2.4" stroke-dasharray="7 5"/>
+      <text x="44" y="4">async persist / publish</text>
+    </g>
+    <g transform="translate(1030,62)">
+      <line x1="0" y1="0" x2="34" y2="0" stroke="#0F766E" stroke-width="2.4" stroke-dasharray="7 5"/>
+      <text x="44" y="4">catch-up read</text>
+    </g>
+    <g transform="translate(1260,62)">
+      <line x1="0" y1="0" x2="34" y2="0" stroke="#64748B" stroke-width="2.4" stroke-dasharray="4 5"/>
+      <text x="44" y="4">explicit legacy path</text>
+    </g>
+  </g>
+
+  <!-- clients -->
+  <g>
+    <rect x="56" y="190" width="220" height="126" rx="10" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.4"/>
+    <text x="76" y="219" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A">Clients / SDKs</text>
+    <text x="76" y="244" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#334155">WSS /ws</text>
+    <text x="76" y="264" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">token exchange with auth-service</text>
+    <text x="76" y="284" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">optional wal_events_v1</text>
+  </g>
+
+  <!-- auth service -->
+  <g>
+    <rect x="56" y="360" width="220" height="150" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2"/>
+    <text x="76" y="389" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A">auth-service</text>
+    <text x="76" y="410" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#64748B">HTTP :3004 · gRPC :50053</text>
+    <text x="76" y="434" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">PostgreSQL: tenant keys</text>
+    <text x="76" y="454" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">Redis: user tokens, rate limits</text>
+    <text x="76" y="474" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">Google sign-in for tenant creation</text>
+    <text x="76" y="494" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">bundled Postgres is the default</text>
+  </g>
+
+  <!-- fail-closed note -->
+  <g>
+    <rect x="56" y="550" width="220" height="145" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2"/>
+    <text x="76" y="579" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="700" fill="#0F172A">Fail-closed startup</text>
+    <text x="76" y="603" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">missing journal: refuse start</text>
+    <text x="76" y="623" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">authority / epoch mismatch: stop</text>
+    <text x="76" y="643" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">journal never auto-created</text>
+    <text x="76" y="663" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">blank project or id: reject</text>
+  </g>
+
+  <!-- runtime boundary -->
+  <g>
+    <rect x="56" y="730" width="220" height="145" rx="10" fill="#FFFBEB" stroke="#B45309" stroke-width="1.2"/>
+    <text x="76" y="759" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="700" fill="#0F172A">Runtime boundary</text>
+    <text x="76" y="783" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">one host · one writer</text>
+    <text x="76" y="803" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">no HA or multi-region</text>
+    <text x="76" y="823" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">no performance SLA</text>
+    <text x="76" y="843" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">not power-loss durability</text>
+  </g>
+
+  <!-- gateway -->
+  <g>
+    <rect x="320" y="170" width="620" height="720" rx="14" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.5"/>
+    <text x="344" y="201" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="19" font-weight="700" fill="#0F172A">per-oxo gateway</text>
+    <text x="512" y="201" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#64748B">single project · bounded actors</text>
+
+    <!-- sessions -->
+    <rect x="344" y="225" width="572" height="96" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
+    <text x="362" y="250" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A">ConnectionManager / UserSession</text>
+    <text x="362" y="272" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">authenticated upgrade · tenant-scoped identity · bounded mailboxes</text>
+    <text x="362" y="292" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">LocallyAccepted only after local COMMIT, when negotiated</text>
+
+    <!-- admission -->
+    <rect x="344" y="355" width="300" height="130" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
+    <text x="362" y="380" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Local admission + acknowledgement</text>
+    <text x="362" y="402" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">DIRECT / ROOM · exact local project</text>
+    <text x="362" y="422" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">room membership: live point-in-time check first</text>
+    <text x="362" y="442" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">legacy MessageAck is Persisted at state 2 or 3</text>
+
+    <!-- router, after commit -->
+    <rect x="680" y="355" width="212" height="130" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
+    <text x="698" y="380" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A">MessageRouter / RoomActor</text>
+    <text x="698" y="402" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">post-commit live fan-out</text>
+    <text x="698" y="422" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">in-memory presence</text>
+    <text x="698" y="442" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">room: current live members</text>
+
+    <!-- writer -->
+    <rect x="344" y="525" width="300" height="125" rx="8" fill="#EFF6FF" stroke="#1D4ED8" stroke-width="1.2"/>
+    <text x="362" y="550" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Dedicated blocking SQLite writer</text>
+    <text x="362" y="572" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">bounded mpsc queue · one OS thread</text>
+    <text x="362" y="592" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">no SQLite on Tokio · no connection pool</text>
+    <text x="362" y="612" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">periodic checkpoint worker on</text>
+    <text x="362" y="632" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">no measured WAL bound or performance claim</text>
+
+    <!-- redrive -->
+    <rect x="344" y="730" width="572" height="96" rx="8" fill="#FFFBEB" stroke="#B45309" stroke-width="1.2" stroke-dasharray="7 5"/>
+    <text x="362" y="755" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Independent redrive worker</text>
+    <text x="362" y="777" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">pages unsettled journal rows · bounded pass, row, RPC and journal deadlines</text>
+    <text x="362" y="797" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">mirror → business write → mark persisted → publish · no SQLite txn across await</text>
+  </g>
+
+  <!-- one-time init -->
+  <g>
+    <rect x="980" y="150" width="260" height="130" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2"/>
+    <text x="1000" y="179" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A">per-oxo-init</text>
+    <text x="1000" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#64748B">profile: init · one shot</text>
+    <text x="1000" y="224" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">journal_admin initialize</text>
+    <text x="1000" y="244" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">empty journal volume only</text>
+    <text x="1000" y="264" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">never created by `up`</text>
+  </g>
+
+  <!-- journal -->
+  <g>
+    <rect x="980" y="330" width="260" height="240" rx="10" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.4"/>
+    <text x="1000" y="360" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="700" fill="#0F172A">SQLite journal</text>
+    <text x="1000" y="382" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#64748B">WAL · synchronous=NORMAL</text>
+    <text x="1000" y="407" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">local canonical record</text>
+    <text x="1000" y="427" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">states 1 admitted · 2 persisted</text>
+    <text x="1000" y="447" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">3 published · 4 quarantined</text>
+    <text x="1000" y="471" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">one writer · named volume</text>
+    <text x="1000" y="491" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">finite caps · no implicit create</text>
+    <text x="1000" y="515" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">journal_admin backup / verify / restore</text>
+    <text x="1000" y="539" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">backup has an RPO gap; not HA</text>
+  </g>
+
+  <!-- init to journal -->
+  <path d="M 1110 280 L 1110 330" fill="none" stroke="#64748B" stroke-width="1.6" stroke-dasharray="4 5" marker-end="url(#arrow-gray)"/>
+  <text x="1122" y="310" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#64748B">initialize once</text>
+
+  <!-- chat service -->
+  <g>
+    <rect x="1290" y="330" width="260" height="300" rx="10" fill="#FFFFFF" stroke="#B45309" stroke-width="1.4"/>
+    <text x="1310" y="360" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="700" fill="#0F172A">chat-service</text>
+    <text x="1310" y="382" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">verify-only mirror authority</text>
+    <text x="1310" y="407" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">CheckMirrorAuthority</text>
+    <text x="1310" y="427" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">MirrorClaimIdentity</text>
+    <text x="1310" y="447" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">WriteDM / WriteRoomMessage</text>
+    <text x="1310" y="471" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">PublishDirectSync / PublishRoomSync</text>
+    <text x="1310" y="491" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">ReadDirectSync / ReadRoomSync</text>
+    <text x="1310" y="515" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">contiguous projection</text>
+    <text x="1310" y="535" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">conditional published head</text>
+    <text x="1310" y="559" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">dedicated x-authority-credential</text>
+    <text x="1310" y="583" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">one enrolled project only</text>
+    <text x="1310" y="607" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">internal gRPC :50052</text>
+  </g>
+
+  <!-- scylla -->
+  <g>
+    <rect x="1290" y="690" width="260" height="150" rx="10" fill="#FFFFFF" stroke="#B45309" stroke-width="1.4"/>
+    <text x="1310" y="720" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="700" fill="#0F172A">ScyllaDB</text>
+    <text x="1310" y="744" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">LWT claim + business rows</text>
+    <text x="1310" y="764" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">conversation_sync projection</text>
+    <text x="1310" y="784" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#334155">sync_state published head</text>
+    <text x="1310" y="808" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#64748B">catch-up read path, not a journal backup</text>
+  </g>
+
+  <!-- legacy -->
+  <g>
+    <rect x="980" y="890" width="570" height="124" rx="10" fill="#F8FAFC" stroke="#64748B" stroke-width="1.3" stroke-dasharray="4 5"/>
+    <text x="1000" y="918" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="700" fill="#0F172A">Explicit legacy / non-enrolled path</text>
+    <text x="1000" y="941" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">`PER_OXO_LOCAL_AUTHORITY=disabled` with an explicitly empty project</text>
+    <text x="1000" y="961" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">non-enrolled projects keep the unchanged synchronous Scylla LWT path</text>
+    <text x="1000" y="981" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#334155">other projects are not silently migrated; both authorities must never share one project</text>
+  </g>
+
+  <!-- client to gateway -->
+  <path d="M 276 235 L 320 235" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="284" y="224" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1D4ED8">WSS</text>
+
+  <!-- client to auth -->
+  <path d="M 166 316 L 166 360" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="176" y="342" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1D4ED8">token</text>
+
+  <!-- auth verify to gateway -->
+  <path d="M 276 430 L 320 430" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="280" y="419" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1D4ED8">verify</text>
+
+  <!-- session to admission -->
+  <path d="M 494 315 L 494 355" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="504" y="340" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1D4ED8">intent</text>
+
+  <!-- admission to writer -->
+  <path d="M 494 485 L 494 525" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="504" y="510" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1D4ED8">bounded command</text>
+
+  <!-- writer branches only after COMMIT -->
+  <path d="M 644 540 L 660 540 L 660 420 L 680 420" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="666" y="512" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#1D4ED8">after COMMIT</text>
+
+  <!-- post-commit live fan-out to the session -->
+  <path d="M 786 355 L 786 315" fill="none" stroke="#1D4ED8" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="796" y="339" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#1D4ED8">live fan-out</text>
+
+  <!-- writer to journal -->
+  <path d="M 644 540 L 980 540" fill="none" stroke="#1D4ED8" stroke-width="2.4" marker-end="url(#arrow-blue)"/>
+  <circle cx="660" cy="540" r="3.5" fill="#1D4ED8"/>
+  <text x="910" y="530" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1D4ED8">COMMIT</text>
+
+  <!-- journal to redrive -->
+  <path d="M 1050 570 L 1050 600 L 930 600 L 930 790 L 916 790" fill="none" stroke="#B45309" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#arrow-amber)"/>
+
+  <!-- redrive to chat service -->
+  <path d="M 916 810 L 1265 810 L 1265 650 L 1320 650 L 1320 630" fill="none" stroke="#B45309" stroke-width="2.2" stroke-dasharray="7 5" marker-end="url(#arrow-amber)"/>
+  <text x="960" y="800" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#B45309">async redrive</text>
+
+  <!-- gateway read to chat service -->
+  <path d="M 916 210 L 916 140 L 1320 140 L 1320 330" fill="none" stroke="#0F766E" stroke-width="2.2" stroke-dasharray="7 5" marker-end="url(#arrow-teal)"/>
+  <text x="950" y="132" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#0F766E">DirectSyncV1 / RoomSyncV1 cursor reads after publication</text>
+
+  <!-- chat service to scylla -->
+  <path d="M 1420 630 L 1420 690" fill="none" stroke="#B45309" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
+  <text x="1432" y="665" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#B45309">rows + head</text>
+
+  <!-- legacy to scylla -->
+  <path d="M 1265 890 L 1265 860 L 1420 860 L 1420 840" fill="none" stroke="#64748B" stroke-width="2" stroke-dasharray="4 5" marker-end="url(#arrow-gray)"/>
+  <text x="1280" y="853" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#64748B">legacy LWT</text>
+
+  <!-- footer -->
+  <text x="56" y="940" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">Local COMMIT is process-crash recoverability on a healthy host with retained files, not a power-loss guarantee. No performance, multi-authority or migration claim.</text>
+  <text x="56" y="962" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#475569">Catch-up reads come from the contiguous chat-service projection; a failed publication retains the exact local row but is not a remote-repair guarantee.</text>
+  <text x="56" y="1050" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#64748B">docs/peroxo/architecture-sqlite.svg · current default runtime, not a scale-out or HA design</text>
+</svg>
