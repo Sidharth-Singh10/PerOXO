@@ -3,6 +3,8 @@ use std::sync::Arc;
 use scylla::client::session::Session;
 use tonic::{Request, Response, Status};
 
+use crate::chat_service::CheckMirrorAuthorityRequest;
+use crate::chat_service::CheckMirrorAuthorityResponse;
 use crate::chat_service::ClaimMessageIdentityRequest;
 use crate::chat_service::ClaimMessageIdentityResponse;
 use crate::chat_service::GetPaginatedMessagesRequest;
@@ -1864,6 +1866,26 @@ impl ChatService for ChatServiceImpl {
                 Err(backend_status("mirror claim identity failed", &*error))
             }
         }
+    }
+
+    async fn check_mirror_authority(
+        &self,
+        request: Request<CheckMirrorAuthorityRequest>,
+    ) -> Result<Response<CheckMirrorAuthorityResponse>, Status> {
+        // Same credential gate and exact-project gate as MirrorClaimIdentity.
+        // Read-only: no database access, no claim data, no credential echo.
+        let authority = self.authorize_authority(&request)?;
+        let req = request.into_inner();
+
+        if !authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "project is not the enrolled authority scope",
+            ));
+        }
+
+        Ok(Response::new(CheckMirrorAuthorityResponse {
+            project_id: req.project_id,
+        }))
     }
 }
 

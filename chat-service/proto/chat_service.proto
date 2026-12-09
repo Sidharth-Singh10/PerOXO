@@ -64,6 +64,14 @@ service ChatService {
   rpc MirrorClaimIdentity(MirrorClaimIdentityRequest)
   returns (MirrorClaimIdentityResponse);
 
+  // Read-only readiness probe for the enrolled mirror authority. It returns
+  // the project id only when this instance has that exact project configured
+  // and the caller presents the same `x-authority-credential` used by
+  // MirrorClaimIdentity. It confirms this service instance only; it is not a
+  // global distributed fence.
+  rpc CheckMirrorAuthority(CheckMirrorAuthorityRequest)
+  returns (CheckMirrorAuthorityResponse);
+
 }
 
 message WriteDMRequest {
@@ -358,4 +366,17 @@ message MirrorClaimIdentityResponse {
   // True only when this call's conditional insert won; false when an existing
   // identical claim was verified. Both outcomes are success.
   bool   created    = 3;
+}
+
+message CheckMirrorAuthorityRequest {
+  // The project the caller is checking. It must equal the single project
+  // configured as the enrolled authority scope on this service instance.
+  string project_id = 1;
+}
+
+message CheckMirrorAuthorityResponse {
+  // Exact echo of the configured authority project. The server returns it only
+  // after the credential and exact-project checks pass; every failure is a gRPC
+  // status and never echoes a project this instance is not configured for.
+  string project_id = 1;
 }

@@ -1603,6 +1603,13 @@ mod tests {
         ) -> Result<Response<crate::MirrorClaimIdentityResponse>, Status> {
             Err(Status::unimplemented("fake"))
         }
+
+        async fn check_mirror_authority(
+            &self,
+            _request: Request<crate::CheckMirrorAuthorityRequest>,
+        ) -> Result<Response<crate::CheckMirrorAuthorityResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
     }
 
     /// A v1 id whose embedded time is `millis` (+ `extra_100ns`), so ordering
