@@ -117,6 +117,58 @@ impl MessageRouter {
         #[cfg(any(feature = "mongo_db", feature = "persistence"))]
         let (from_clone, to_clone, content_clone) = (from.clone(), to.clone(), content.clone());
 
+        let delivery_outcome = self.deliver_direct_live(from, to, content, message_id, created_at);
+
+        #[cfg(any(feature = "mongo_db", feature = "persistence"))]
+        {
+            if let Some(persistence) = &self.persistence {
+                // Non-blocking: the scheduler reserves capacity before it
+                // spawns. A full class completes the ack immediately.
+                persistence.submit_persist_direct_message(DirectMessageWrite {
+                    sender: from_clone,
+                    receiver: to_clone,
+                    content: content_clone,
+                    message_id,
+                    client_message_id,
+                    created_at,
+                    delivery_outcome,
+                    respond_to,
+                });
+            } else if let Some(responder) = respond_to {
+                let _ = responder.send(MessageAckResponse {
+                    message_id,
+                    timestamp: created_at,
+                    status: MessageStatus::Failed("persistence is not available".to_string()),
+                    retryable: true,
+                });
+            }
+        }
+        #[cfg(not(any(feature = "mongo_db", feature = "persistence")))]
+        let _ = delivery_outcome;
+    }
+
+    /// Live-only DIRECT fanout for a record already committed by the local
+    /// journal. This method deliberately has no persistence submission and no
+    /// acknowledgement waiter.
+    pub(crate) async fn handle_direct_message_live(
+        &mut self,
+        from: TenantUserId,
+        to: TenantUserId,
+        content: String,
+        message_id: uuid::Uuid,
+        created_at: i64,
+    ) {
+        let _ = self.deliver_direct_live(from, to, content, message_id, created_at);
+    }
+
+    fn deliver_direct_live(
+        &mut self,
+        from: TenantUserId,
+        to: TenantUserId,
+        content: String,
+        message_id: uuid::Uuid,
+        created_at: i64,
+    ) -> Option<&'static str> {
         let delivery_outcome: Option<&'static str> = match self.users.get(&to).cloned() {
             Some(recipient_sender) => {
                 let message = ChatMessage::DirectMessage {
@@ -171,30 +223,7 @@ impl MessageRouter {
             self.remove_user(&to);
         }
 
-        #[cfg(any(feature = "mongo_db", feature = "persistence"))]
-        {
-            if let Some(persistence) = &self.persistence {
-                // Non-blocking: the scheduler reserves capacity before it
-                // spawns. A full class completes the ack immediately.
-                persistence.submit_persist_direct_message(DirectMessageWrite {
-                    sender: from_clone,
-                    receiver: to_clone,
-                    content: content_clone,
-                    message_id,
-                    client_message_id,
-                    created_at,
-                    delivery_outcome,
-                    respond_to,
-                });
-            } else if let Some(responder) = respond_to {
-                let _ = responder.send(MessageAckResponse {
-                    message_id,
-                    timestamp: created_at,
-                    status: MessageStatus::Failed("persistence is not available".to_string()),
-                    retryable: true,
-                });
-            }
-        }
+        delivery_outcome
     }
 
     #[cfg(any(feature = "mongo_db", feature = "persistence"))]

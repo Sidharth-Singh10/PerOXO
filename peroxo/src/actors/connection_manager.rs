@@ -1,7 +1,9 @@
 use crate::{
     actors::{
         message_router::RouterMessage,
-        user_session::{identity::IdentityClaimer, session::UserSession},
+        user_session::{
+            identity::IdentityClaimer, local_authority::LocalDirectAuthority, session::UserSession,
+        },
     },
     metrics::Metrics,
     tenant::TenantUserId,
@@ -18,6 +20,7 @@ pub struct ConnectionManager {
     router_sender: mpsc::Sender<RouterMessage>,
     drain_tx: tokio::sync::broadcast::Sender<()>,
     identity_claimer: Arc<dyn IdentityClaimer>,
+    local_authority: Option<Arc<LocalDirectAuthority>>,
 }
 
 impl ConnectionManager {
@@ -29,11 +32,13 @@ impl ConnectionManager {
         router_sender: mpsc::Sender<RouterMessage>,
         drain_tx: tokio::sync::broadcast::Sender<()>,
         identity_claimer: Arc<dyn IdentityClaimer>,
+        local_authority: Option<Arc<LocalDirectAuthority>>,
     ) -> Self {
         Self {
             router_sender,
             drain_tx,
             identity_claimer,
+            local_authority,
         }
     }
 
@@ -44,11 +49,13 @@ impl ConnectionManager {
         router_sender: mpsc::Sender<RouterMessage>,
         drain_tx: tokio::sync::broadcast::Sender<()>,
         chat_client: crate::grpc_auth::ChatClient,
+        local_authority: Option<Arc<LocalDirectAuthority>>,
     ) -> Self {
         Self::new(
             router_sender,
             drain_tx,
             Arc::new(ChatServiceIdentityClaimer::new(chat_client)),
+            local_authority,
         )
     }
 
@@ -63,6 +70,7 @@ impl ConnectionManager {
             self.router_sender.clone(),
             drain_rx,
             self.identity_claimer.clone(),
+            self.local_authority.clone(),
         )
         .await
         {

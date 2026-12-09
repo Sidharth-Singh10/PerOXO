@@ -1,4 +1,5 @@
 use crate::{
+    actors::user_session::local_authority::LocalAuthorityStartup,
     config::Config,
     peroxo_route,
     state::{PerOxoState, PerOxoStateBuilder},
@@ -38,12 +39,17 @@ async fn notify_shutdown<S: std::future::Future>(
     let _ = drain.send(());
 }
 
-pub async fn build_state(config: &Config) -> Result<PerOxoState, Box<dyn std::error::Error>> {
-    PerOxoStateBuilder::new()
+pub async fn build_state(
+    config: &Config,
+    local_authority_startup: Option<LocalAuthorityStartup>,
+) -> Result<PerOxoState, Box<dyn std::error::Error>> {
+    let mut builder = PerOxoStateBuilder::new()
         .with_persistence_connection_url(&config.chat_service_addr)
-        .with_auth_url(&config.auth_service_addr)
-        .build()
-        .await
+        .with_auth_url(&config.auth_service_addr);
+    if let Some(startup) = local_authority_startup {
+        builder = builder.with_local_authority_startup(startup);
+    }
+    builder.build().await
 }
 
 async fn shutdown_signal() {
@@ -119,8 +125,14 @@ pub async fn run(
     // Already-admitted work gets a separate bounded completion budget. This
     // runs even when the server itself failed, so a serve error cannot strand
     // admitted writes. It is process-local draining, not crash recovery.
+    // Ingress has stopped. Signal the independent redrive first, give it a
+    // bounded stop, then drain admitted legacy persistence, then close the
+    // local journal. Any unresolved local rows stay retained on disk.
+    #[cfg(feature = "persistence")]
+    state.shutdown_local_persistence().await;
     #[cfg(any(feature = "mongo_db", feature = "persistence"))]
     state.shutdown_persistence(SHUTDOWN_GRACE).await;
+    state.shutdown_local_authority().await;
 
     server_result?;
     Ok(())

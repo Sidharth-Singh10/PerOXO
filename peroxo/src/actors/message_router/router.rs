@@ -92,6 +92,17 @@ impl MessageRouter {
                     })
                     .await;
                 }
+                RouterMessage::SendDirectMessageLive {
+                    from,
+                    to,
+                    content,
+                    message_id,
+                    created_at,
+                    queued_at: _,
+                } => {
+                    self.handle_direct_message_live(from, to, content, message_id, created_at)
+                        .await;
+                }
                 RouterMessage::GetOnlineUsers { respond_to } => {
                     let _ = respond_to.send(self.online_users.clone());
                 }

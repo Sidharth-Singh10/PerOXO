@@ -1,6 +1,7 @@
 use crate::actors::message_router::RouterMessage;
 use crate::actors::user_session::handlers;
 use crate::actors::user_session::identity::{ClaimKey, IdentityClaimer};
+use crate::actors::user_session::local_authority::LocalDirectAuthority;
 use crate::chat::ChatMessage;
 use crate::metrics::Metrics;
 use crate::tenant::TenantUserId;
@@ -79,6 +80,7 @@ pub struct UserSession {
     session_sender: mpsc::Sender<ChatMessage>,
     drain_rx: broadcast::Receiver<()>,
     identity_claimer: Arc<dyn IdentityClaimer>,
+    local_authority: Option<Arc<LocalDirectAuthority>>,
 }
 
 impl UserSession {
@@ -88,6 +90,7 @@ impl UserSession {
         router_sender: mpsc::Sender<RouterMessage>,
         drain_rx: broadcast::Receiver<()>,
         identity_claimer: Arc<dyn IdentityClaimer>,
+        local_authority: Option<Arc<LocalDirectAuthority>>,
     ) -> Result<Self, String> {
         // get a better number
         const CHANNEL_BUFFER_SIZE: usize = 100;
@@ -125,6 +128,7 @@ impl UserSession {
             session_sender,
             drain_rx,
             identity_claimer,
+            local_authority,
         })
     }
 
@@ -132,6 +136,7 @@ impl UserSession {
         let (mut ws_sender, mut ws_receiver) = self.socket.split();
 
         let identity_claimer = self.identity_claimer;
+        let local_authority = self.local_authority;
         // One permit per potentially outstanding persistence ack. The session
         // never spawns more than this many ack waiters; if the budget is full,
         // the ack is completed immediately as retryable and the client retry
@@ -251,14 +256,16 @@ impl UserSession {
         let router_sender_clone = router_sender.clone();
         let identity_claimer = identity_claimer.clone();
         let ack_gate = ack_gate.clone();
+        let local_authority = local_authority.clone();
 
         let mut recv_task = tokio::spawn(async move {
-            let context = handlers::SessionMessagingContext::new(
+            let context = handlers::SessionMessagingContext::with_local_authority(
                 &tenant_user_id_clone,
                 &router_sender_clone,
                 &ack_sender,
                 &identity_claimer,
                 &ack_gate,
+                local_authority.as_ref(),
             );
 
             // One bucket per connection: a client that floods is cut off
@@ -330,6 +337,26 @@ impl UserSession {
                         )
                         .await
                         {
+                            continue;
+                        }
+
+                        // Exact-project local DIRECT slice. This branch never
+                        // calls the remote minter and never uses the legacy
+                        // scheduler persistence path.
+                        if let Some(local) =
+                            context.local_authority_for_project(&tenant_user_id_clone.project_id)
+                        {
+                            if let Err(e) = handlers::handle_local_direct_message(
+                                local.clone(),
+                                to,
+                                content,
+                                client_message_id,
+                                context,
+                            )
+                            .await
+                            {
+                                error!("Failed to handle local direct message: {}", e);
+                            }
                             continue;
                         }
 
@@ -550,6 +577,27 @@ impl UserSession {
                         )
                         .await
                         {
+                            continue;
+                        }
+
+                        // Local rooms are not enabled: membership must be
+                        // checked before admission, and that path does not
+                        // exist yet. Never fall back to the remote minter for
+                        // the local authority project.
+                        if context
+                            .local_authority_for_project(&tenant_user_id_clone.project_id)
+                            .is_some()
+                        {
+                            let _ = ack_sender
+                                .send(ChatMessage::failed_message_ack(
+                                    client_message_id,
+                                    uuid::Uuid::nil(),
+                                    0,
+                                    "Room messages are not enabled for the local authority project",
+                                    false,
+                                    None,
+                                ))
+                                .await;
                             continue;
                         }
 

@@ -1,8 +1,13 @@
 use crate::actors::message_router::RouterMessage;
+use crate::actors::user_session::acceptance::SessionCapabilities;
 use crate::actors::user_session::identity::{
     ClaimError, ClaimKey, ClaimOutcome, ClaimedIdentity, IdentityClaimer,
 };
+use crate::actors::user_session::local_authority::{
+    LocalDirectAdmissionError, LocalDirectAuthority, LocalSettleOutcome,
+};
 use crate::chat::ChatMessage;
+use crate::local_journal::{JournalError, LocalJournalError};
 use crate::metrics::Metrics;
 use crate::tenant::TenantUserId;
 use std::sync::Arc;
@@ -12,6 +17,11 @@ use tracing::{debug, error};
 use uuid::Uuid;
 
 const PERSIST_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Bound the local admission round trip so a stalled writer cannot hold a
+/// session frame forever. A timeout is retryable uncertainty, not a rejected
+/// commit; the client retries the same `client_message_id`.
+const LOCAL_ADMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// At most this many persistence acknowledgements may be outstanding per
 /// session. Beyond this the message is still routed/persisted, but the ack is
@@ -28,9 +38,12 @@ pub struct SessionMessagingContext<'a> {
     pub ack_sender: &'a mpsc::Sender<ChatMessage>,
     identity_claimer: &'a Arc<dyn IdentityClaimer>,
     pub ack_gate: &'a Arc<Semaphore>,
+    capabilities: SessionCapabilities,
+    local_authority: Option<&'a Arc<LocalDirectAuthority>>,
 }
 
 impl<'a> SessionMessagingContext<'a> {
+    #[cfg(test)]
     pub fn new(
         tenant_user_id: &'a TenantUserId,
         router_sender: &'a mpsc::Sender<RouterMessage>,
@@ -38,17 +51,57 @@ impl<'a> SessionMessagingContext<'a> {
         identity_claimer: &'a Arc<dyn IdentityClaimer>,
         ack_gate: &'a Arc<Semaphore>,
     ) -> Self {
+        Self::with_local_authority(
+            tenant_user_id,
+            router_sender,
+            ack_sender,
+            identity_claimer,
+            ack_gate,
+            None,
+        )
+    }
+
+    pub fn with_local_authority(
+        tenant_user_id: &'a TenantUserId,
+        router_sender: &'a mpsc::Sender<RouterMessage>,
+        ack_sender: &'a mpsc::Sender<ChatMessage>,
+        identity_claimer: &'a Arc<dyn IdentityClaimer>,
+        ack_gate: &'a Arc<Semaphore>,
+        local_authority: Option<&'a Arc<LocalDirectAuthority>>,
+    ) -> Self {
         Self {
             tenant_user_id,
             router_sender,
             ack_sender,
             identity_claimer,
             ack_gate,
+            // No authenticated capability negotiation exists yet. Every
+            // session remains on the legacy acknowledgement contract.
+            capabilities: SessionCapabilities::legacy(),
+            local_authority,
         }
+    }
+
+    pub const fn capabilities(&self) -> SessionCapabilities {
+        self.capabilities
+    }
+
+    /// The process-scoped local authority applies only to its exact project.
+    pub fn local_authority_for_project(
+        &self,
+        project_id: &str,
+    ) -> Option<&'a Arc<LocalDirectAuthority>> {
+        self.local_authority
+            .filter(|authority| authority.project_id() == project_id)
     }
 
     /// Claim-before-live through the injected transport. No live delivery or
     /// router work may happen until this succeeds.
+    ///
+    /// A future local authority must not be squeezed into `ClaimOutcome`:
+    /// its `AdmitOutcome` carries sequences, and the existing scheduler still
+    /// writes before the verify-only mirror. Its distinct replacement for this
+    /// method must be wired together with the writer/mirror/persistence path.
     pub async fn claim(&self, key: ClaimKey, content: String) -> Result<ClaimOutcome, ClaimError> {
         self.identity_claimer.claim(key, content).await
     }
@@ -58,6 +111,197 @@ impl<'a> SessionMessagingContext<'a> {
 /// write, so it gets its own budget rather than the message-ack one.
 #[cfg(feature = "persistence")]
 const READ_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Local DIRECT thin slice: admit through the journal, fan out live only for a
+/// fresh accepted record, then let a bounded waiter map exact journal state
+/// 2/3 to the legacy `Persisted` acknowledgement.
+pub async fn handle_local_direct_message(
+    local: Arc<LocalDirectAuthority>,
+    to: TenantUserId,
+    content: String,
+    client_message_id: Uuid,
+    context: SessionMessagingContext<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Metrics::websocket_message_received();
+    let sender = context.tenant_user_id.clone();
+
+    let outcome = match tokio::time::timeout(
+        LOCAL_ADMIT_TIMEOUT,
+        local.admit_direct(
+            &sender.user_id,
+            &to.user_id,
+            client_message_id,
+            content.clone(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            Metrics::websocket_message_dropped("local_admission_failed");
+            let (reason, retryable) = local_admission_error(&error);
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    Uuid::nil(),
+                    0,
+                    reason,
+                    retryable,
+                    error_is_conflict(&error).then(|| reason.to_string()),
+                ))
+                .await;
+            return Ok(());
+        }
+        Err(_) => {
+            // The writer may still commit. The same client key resolves the
+            // exact canonical identity on retry; no different id is minted.
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    Uuid::nil(),
+                    0,
+                    "Local admission deferred; retry with the same client_message_id",
+                    true,
+                    None,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+
+    let (admission, deduplicated) = match outcome {
+        crate::local_journal::AdmitOutcome::Accepted(admission) => (admission, false),
+        crate::local_journal::AdmitOutcome::Duplicate(admission) => (admission, true),
+    };
+
+    let identity = ClaimedIdentity {
+        message_id: Uuid::from_bytes(admission.server_message_id),
+        timestamp: admission.canonical_timestamp_ms,
+    };
+
+    // A duplicate resolves the same identity and must not emit a second live
+    // copy. Only a fresh committed append is eligible for best-effort live.
+    if !deduplicated {
+        let live = RouterMessage::SendDirectMessageLive {
+            from: sender,
+            to: to.clone(),
+            content,
+            message_id: identity.message_id,
+            created_at: identity.timestamp,
+            queued_at: std::time::Instant::now(),
+        };
+        if context.router_sender.try_send(live).is_err() {
+            Metrics::websocket_message_dropped("local_live_router_full");
+            debug!("Local live fanout not enqueued");
+        }
+    }
+
+    let ack_permit = match context.ack_gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    identity.message_id,
+                    identity.timestamp,
+                    "Local message is deferred; retry with the same client_message_id",
+                    true,
+                    None,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+
+    let ack_sender = context.ack_sender.clone();
+    let capabilities = context.capabilities();
+    // No `wal_events_v1` negotiation exists yet, so no `LocallyAccepted`
+    // event is emitted. The only wire outcome is the legacy acknowledgement,
+    // which is `Persisted` only for exact journal state 2/3.
+    tokio::spawn(async move {
+        let _ack_permit = ack_permit;
+        let settle = local
+            .wait_for_persisted(&admission, PERSIST_ACK_TIMEOUT)
+            .await;
+        let ack = match settle {
+            LocalSettleOutcome::Persisted => capabilities.message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                crate::chat::MessageStatus::Persisted,
+                deduplicated,
+                false,
+                None,
+            ),
+            LocalSettleOutcome::Quarantined => ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Local message is quarantined",
+                false,
+                None,
+            ),
+            LocalSettleOutcome::Deferred => {
+                // Committed and retained; only the legacy durable confirmation
+                // is late. Never report the admission as rejected.
+                ChatMessage::failed_message_ack(
+                    client_message_id,
+                    identity.message_id,
+                    identity.timestamp,
+                    "Local message is deferred; retry with the same client_message_id",
+                    true,
+                    None,
+                )
+            }
+            LocalSettleOutcome::Mismatch => ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Local authority binding mismatch; operator intervention required",
+                false,
+                None,
+            ),
+        };
+        let _ = ack_sender.send(ack).await;
+    });
+
+    Ok(())
+}
+
+fn journal_error_is_conflict(error: &LocalJournalError) -> bool {
+    matches!(
+        error,
+        LocalJournalError::Journal(JournalError::Conflict { .. })
+    )
+}
+
+fn error_is_conflict(error: &LocalDirectAdmissionError) -> bool {
+    matches!(error, LocalDirectAdmissionError::Journal(error) if journal_error_is_conflict(error))
+}
+
+fn local_admission_error(error: &LocalDirectAdmissionError) -> (&'static str, bool) {
+    match error {
+        LocalDirectAdmissionError::Fenced => (
+            "Local authority is fenced; operator intervention required",
+            false,
+        ),
+        LocalDirectAdmissionError::Journal(error) => {
+            if journal_error_is_conflict(error) {
+                return ("Identity key already accepted different content", false);
+            }
+            if error.is_capacity() {
+                return ("Local admission capacity is full", true);
+            }
+            if error.is_retryable() {
+                return ("Local admission is temporarily unavailable", true);
+            }
+            ("Local admission rejected the message", false)
+        }
+    }
+}
 
 pub async fn handle_direct_message(
     to: TenantUserId,
@@ -143,6 +387,7 @@ pub async fn handle_direct_message(
     };
 
     let ack_sender = context.ack_sender.clone();
+    let capabilities = context.capabilities();
     tokio::spawn(async move {
         let _ack_permit = ack_permit;
         match tokio::time::timeout(PERSIST_ACK_TIMEOUT, response).await {
@@ -153,15 +398,15 @@ pub async fn handle_direct_message(
                 // treat every persistence failure as retryable and keep
                 // durable/offline outcomes non-retryable.
                 let retryable = ack_response.retryable;
-                let ack_message = ChatMessage::MessageAck {
+                let ack_message = capabilities.message_ack(
                     client_message_id,
-                    message_id: ack_response.message_id,
-                    timestamp: ack_response.timestamp,
-                    status: ack_response.status,
+                    ack_response.message_id,
+                    ack_response.timestamp,
+                    ack_response.status,
                     deduplicated,
                     retryable,
-                    conflict: None,
-                };
+                    None,
+                );
 
                 if let Err(e) = ack_sender.send(ack_message).await {
                     error!("Failed to send acknowledgment message: {}", e);
@@ -437,20 +682,21 @@ pub async fn handle_room_message(
     };
 
     let ack_sender = context.ack_sender.clone();
+    let capabilities = context.capabilities();
     tokio::spawn(async move {
         let _ack_permit = ack_permit;
         match tokio::time::timeout(PERSIST_ACK_TIMEOUT, response).await {
             Ok(Ok(ack_response)) => {
                 let retryable = ack_response.retryable;
-                let ack_msg = ChatMessage::MessageAck {
+                let ack_msg = capabilities.message_ack(
                     client_message_id,
-                    message_id: ack_response.message_id,
-                    timestamp: ack_response.timestamp,
-                    status: ack_response.status,
+                    ack_response.message_id,
+                    ack_response.timestamp,
+                    ack_response.status,
                     deduplicated,
                     retryable,
-                    conflict: None,
-                };
+                    None,
+                );
                 let _ = ack_sender.send(ack_msg).await;
             }
             Ok(Err(_)) => {

@@ -45,6 +45,16 @@ pub enum RouterMessage {
         queued_at: std::time::Instant,
         respond_to: Option<oneshot::Sender<MessageAckResponse>>,
     },
+    /// Best-effort live fanout for an already committed local admission.
+    /// This variant must never submit legacy scheduler persistence.
+    SendDirectMessageLive {
+        from: TenantUserId,
+        to: TenantUserId,
+        content: String,
+        message_id: uuid::Uuid,
+        created_at: i64,
+        queued_at: std::time::Instant,
+    },
     GetOnlineUsers {
         respond_to: oneshot::Sender<Vec<TenantUserId>>,
     },
@@ -129,6 +139,9 @@ impl RouterMessage {
     pub(crate) fn queue_wait(&self) -> Option<(crate::metrics::RoutingKind, std::time::Instant)> {
         match self {
             Self::SendDirectMessage { queued_at, .. } => {
+                Some((crate::metrics::RoutingKind::Direct, *queued_at))
+            }
+            Self::SendDirectMessageLive { queued_at, .. } => {
                 Some((crate::metrics::RoutingKind::Direct, *queued_at))
             }
             Self::SendRoomMessage { queued_at, .. } => {
