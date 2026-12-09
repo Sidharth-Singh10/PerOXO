@@ -71,10 +71,29 @@ const UPDATE_IDENTITY_STATUS_BY_ADMISSION_SQL: &str =
     "UPDATE identities SET status = max(status, ?1) WHERE admission_seq = ?2";
 const PUBLISH_IDENTITY_STATUS_SQL: &str = "UPDATE identities SET status = 3
      WHERE status < 3 AND admission_seq IN (
-         SELECT admission_seq FROM pending
+         SELECT admission_seq FROM pending INDEXED BY pending_stream
          WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
-           AND stream_seq <= ?5 AND state = 3
+           AND stream_seq > ?5 AND stream_seq <= ?6 AND state = 3
      )";
+/// Newly covered publication interval `(published, through]`. Every statement
+/// below filters on both bounds; the read statements bind the lower then upper
+/// bound as (?5, ?6), and the UPDATE binds them as (?7, ?8) after its SET
+/// values. Replay never rescans the immutable published prefix.
+const PUBLISH_OFFENDING_SQL: &str = "SELECT admission_seq FROM pending
+     WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
+       AND stream_seq > ?5 AND stream_seq <= ?6 AND state NOT IN (?7, ?8)
+     ORDER BY stream_seq LIMIT 1";
+const PUBLISH_INTERVAL_COUNT_SQL: &str = "SELECT COUNT(*) FROM pending
+     WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
+       AND stream_seq > ?5 AND stream_seq <= ?6";
+const PUBLISH_INTERVAL_CHARGE_SQL: &str = "SELECT COALESCE(SUM(resource_charge_bytes), 0), COUNT(*)
+     FROM pending INDEXED BY pending_stream
+     WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
+       AND stream_seq > ?5 AND stream_seq <= ?6 AND state = ?7";
+const PUBLISH_INTERVAL_UPDATE_SQL: &str = "UPDATE pending INDEXED BY pending_stream
+     SET state = ?1, settled_at_ms = COALESCE(settled_at_ms, ?2)
+     WHERE project_id = ?3 AND kind = ?4 AND party_a = ?5 AND party_b = ?6
+       AND stream_seq > ?7 AND stream_seq <= ?8 AND state = ?9";
 const RECLAIM_SELECT_SQL: &str = "SELECT p.admission_seq, p.payload_bytes FROM pending p      INDEXED BY pending_published_eligible      JOIN streams s ON s.project_id = p.project_id AND s.kind = p.kind        AND s.party_a = p.party_a AND s.party_b = p.party_b      WHERE p.state = 3 AND p.envelope IS NOT NULL        AND p.stream_seq <= s.published_through_seq      ORDER BY p.admission_seq LIMIT ?1";
 
 #[derive(Debug, Clone)]
@@ -322,6 +341,11 @@ pub struct QueryPlans {
     pub reclaim: Vec<String>,
     pub identity_status: Vec<String>,
     pub publish_identity_status: Vec<String>,
+    /// Dense interval read proving there is no hole in `(published, through]`.
+    pub publish_interval_read: Vec<String>,
+    /// Interval state transition; must use both range bounds rather than a
+    /// state-wide index scan.
+    pub publish_interval_update: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1230,6 +1254,11 @@ impl Journal {
 
     /// Evaluation-only publication proof: advance each named stream to a
     /// contiguous persisted prefix. Production publication proof is deferred.
+    ///
+    /// The lower bound is the previously committed stream watermark, which is
+    /// immutable under this module's committed APIs. A journal restored or
+    /// imported from outside those APIs must be separately verified before its
+    /// watermark is trusted to skip that prefix.
     pub fn simulate_publish_streams(
         &mut self,
         publications: &[StreamPublication],
@@ -1888,8 +1917,10 @@ impl Journal {
         })
     }
 
-    /// Structural query plans for the two formerly quadratic maintenance
-    /// paths. Tests assert the named indexes appear; no row scan is expected.
+    /// Structural query plans for the formerly quadratic maintenance and
+    /// publication paths. Tests assert the named indexes and both interval
+    /// bounds appear; the plan evidence is generated from the same SQL the
+    /// journal executes.
     pub fn query_plans(&self) -> Result<QueryPlans, JournalError> {
         Ok(QueryPlans {
             reclaim: explain_query_plan(&self.connection, RECLAIM_SELECT_SQL)?,
@@ -1900,6 +1931,14 @@ impl Journal {
             publish_identity_status: explain_query_plan(
                 &self.connection,
                 PUBLISH_IDENTITY_STATUS_SQL,
+            )?,
+            publish_interval_read: explain_query_plan(
+                &self.connection,
+                PUBLISH_INTERVAL_COUNT_SQL,
+            )?,
+            publish_interval_update: explain_query_plan(
+                &self.connection,
+                PUBLISH_INTERVAL_UPDATE_SQL,
             )?,
         })
     }
@@ -2269,6 +2308,8 @@ fn publish_stream_tx(
             "publication names an unknown stream".into(),
         ));
     };
+    // Idempotent replay: a previous committed publication already covered this
+    // watermark (and every lower one).
     if through <= published {
         return Ok(PublishStreamOutcome::default());
     }
@@ -2281,17 +2322,23 @@ fn publish_stream_tx(
             ),
         });
     }
+    // Trusted same-version journals: `published` was advanced atomically with
+    // the state and identity projections that cover it, and the committed APIs
+    // in this module never mutate that prefix. Therefore only the newly covered
+    // interval `(published, through]` is validated, counted, transitioned and
+    // projected. A restored, imported, or otherwise externally produced
+    // journal must be separately verified before its watermark is trusted here;
+    // this function deliberately does not infer that proof or repair a prefix
+    // it cannot prove.
     let offending: Option<i64> = transaction
         .query_row(
-            "SELECT admission_seq FROM pending
-             WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
-               AND stream_seq <= ?5 AND state NOT IN (?6, ?7)
-             ORDER BY stream_seq LIMIT 1",
+            PUBLISH_OFFENDING_SQL,
             params![
                 &key.project_id,
                 key.kind as i64,
                 &key.party_a,
                 &key.party_b,
+                published,
                 through,
                 STATE_PERSISTED,
                 STATE_PUBLISHED
@@ -2302,39 +2349,39 @@ fn publish_stream_tx(
     if let Some(admission_seq) = offending {
         return Err(JournalError::NotPublished {
             admission_seq,
-            reason: "stream prefix is not fully persisted".into(),
+            reason: "newly covered interval is not fully persisted".into(),
         });
     }
-    let prefix_rows: i64 = transaction.query_row(
-        "SELECT COUNT(*) FROM pending
-         WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
-           AND stream_seq <= ?5",
+    let interval_rows: i64 = transaction.query_row(
+        PUBLISH_INTERVAL_COUNT_SQL,
         params![
             &key.project_id,
             key.kind as i64,
             &key.party_a,
             &key.party_b,
+            published,
             through
         ],
         |row| row.get(0),
     )?;
-    if prefix_rows != through {
+    let expected_rows = through - published;
+    if interval_rows != expected_rows {
         return Err(JournalError::NotPublished {
             admission_seq: 0,
             reason: format!(
-                "stream prefix has {prefix_rows} rows for watermark {through}; a gap exists"
+                "stream interval ({published}, {through}] has {interval_rows} rows, expected \
+                 {expected_rows}; a gap exists"
             ),
         });
     }
     let (released_charge, released_records): (i64, i64) = transaction.query_row(
-        "SELECT COALESCE(SUM(resource_charge_bytes), 0), COUNT(*) FROM pending
-         WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4
-           AND stream_seq <= ?5 AND state = ?6",
+        PUBLISH_INTERVAL_CHARGE_SQL,
         params![
             &key.project_id,
             key.kind as i64,
             &key.party_a,
             &key.party_b,
+            published,
             through,
             STATE_PERSISTED
         ],
@@ -2342,9 +2389,7 @@ fn publish_stream_tx(
     )?;
     let now = schema::now_ms();
     let changed = transaction.execute(
-        "UPDATE pending SET state = ?1, settled_at_ms = COALESCE(settled_at_ms, ?2)
-         WHERE project_id = ?3 AND kind = ?4 AND party_a = ?5 AND party_b = ?6
-           AND stream_seq <= ?7 AND state = ?8",
+        PUBLISH_INTERVAL_UPDATE_SQL,
         params![
             STATE_PUBLISHED,
             now,
@@ -2352,10 +2397,17 @@ fn publish_stream_tx(
             key.kind as i64,
             &key.party_a,
             &key.party_b,
+            published,
             through,
             STATE_PERSISTED
         ],
     )?;
+    if changed as i64 != released_records {
+        return Err(JournalError::Corrupt(format!(
+            "publication interval ({published}, {through}] changed {changed} rows, expected \
+             {released_records}"
+        )));
+    }
     transaction.execute(
         "UPDATE streams SET published_through_seq = ?1
          WHERE project_id = ?2 AND kind = ?3 AND party_a = ?4 AND party_b = ?5",
@@ -2382,6 +2434,7 @@ fn publish_stream_tx(
             key.kind as i64,
             &key.party_a,
             &key.party_b,
+            published,
             through
         ],
     )?;
@@ -2396,15 +2449,17 @@ fn publish_stream_tx(
 }
 
 fn explain_query_plan(connection: &Connection, sql: &str) -> Result<Vec<String>, JournalError> {
-    // The plan does not depend on parameter values; bind-safe literals let the
-    // plan be requested without a separate parameter vector.
-    let sql = sql
-        .replace("?1", "1")
-        .replace("?2", "1")
-        .replace("?3", "1")
-        .replace("?4", "1")
-        .replace("?5", "1");
-    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    // The plan does not depend on parameter values. Replace every numbered
+    // placeholder with a valid literal, in descending order so `?10` is not
+    // clobbered by `?1`, so the plan can be requested without a parameter
+    // vector. The publication statements use up to ?9; the headroom keeps
+    // future bind counts safe.
+    const MAX_EXPLAIN_PARAMETER: usize = 16;
+    let mut bound = sql.to_string();
+    for index in (1..=MAX_EXPLAIN_PARAMETER).rev() {
+        bound = bound.replace(&format!("?{index}"), "1");
+    }
+    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {bound}"))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(3))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }

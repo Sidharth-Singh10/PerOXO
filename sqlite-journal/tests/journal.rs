@@ -707,6 +707,85 @@ fn publication_requires_a_contiguous_persisted_stream_prefix() {
 }
 
 #[test]
+fn publication_advances_only_the_new_interval_and_replays_without_double_charge() {
+    let (_dir, mut journal) = open_new("publication-interval");
+    let one = admitted(journal.admit(request("p", "alice", "bob", 1, 1)).unwrap());
+    let two = admitted(journal.admit(request("p", "alice", "bob", 2, 2)).unwrap());
+    let three = admitted(journal.admit(request("p", "alice", "bob", 3, 3)).unwrap());
+    let four = admitted(journal.admit(request("p", "alice", "bob", 4, 4)).unwrap());
+
+    let binding = |admission: &sqlite_journal::journal::Admission| {
+        (
+            admission.admission_seq,
+            admission.server_message_id,
+            admission.payload_fingerprint,
+        )
+    };
+    let publication = |through| sqlite_journal::journal::StreamPublication {
+        project_id: "p".into(),
+        kind: KIND_DIRECT,
+        party_a: "alice".into(),
+        party_b: "bob".into(),
+        through_stream_seq: through,
+    };
+
+    journal
+        .mark_persisted(&[binding(&one), binding(&two), binding(&three)])
+        .unwrap();
+
+    // First advance publishes only (0, 2].
+    let first = journal.simulate_publish_streams(&[publication(2)]).unwrap();
+    assert_eq!(first.streams, 1);
+    assert_eq!(first.published_rows, 2);
+    assert_eq!(identity_status(&journal, 1), 3);
+    assert_eq!(identity_status(&journal, 2), 3);
+    assert_eq!(journal.resource_state().unwrap().unsettled_records, 2);
+
+    // Replaying an already covered watermark is a strict no-op: no row
+    // transitions and no charge or identity projection is applied twice.
+    let replay = journal.simulate_publish_streams(&[publication(2)]).unwrap();
+    assert_eq!(replay.streams, 1);
+    assert_eq!(replay.published_rows, 0);
+    assert_eq!(journal.resource_state().unwrap().unsettled_records, 2);
+    assert_eq!(identity_status(&journal, 1), 3);
+    assert_eq!(identity_status(&journal, 2), 3);
+
+    // `four` is not persisted, so the newly covered (2, 4] interval is rejected
+    // without publishing its persisted row or moving the watermark.
+    assert!(matches!(
+        journal.simulate_publish_streams(&[publication(4)]),
+        Err(JournalError::NotPublished { admission_seq, .. })
+            if admission_seq == four.admission_seq
+    ));
+    assert_eq!(
+        journal
+            .lookup_admission(three.admission_seq)
+            .unwrap()
+            .unwrap()
+            .status,
+        2
+    );
+    assert_eq!(journal.resource_state().unwrap().unsettled_records, 2);
+
+    journal.mark_persisted(&[binding(&four)]).unwrap();
+    let second = journal.simulate_publish_streams(&[publication(4)]).unwrap();
+    assert_eq!(second.streams, 1);
+    assert_eq!(second.published_rows, 2);
+    assert_eq!(journal.resource_state().unwrap().unsettled_records, 0);
+    for (admission, client) in [(&one, 1u8), (&two, 2u8), (&three, 3u8), (&four, 4u8)] {
+        assert_eq!(identity_status(&journal, client), 3);
+        assert_eq!(
+            journal
+                .lookup_admission(admission.admission_seq)
+                .unwrap()
+                .unwrap()
+                .status,
+            3
+        );
+    }
+}
+
+#[test]
 fn a_bare_published_flag_never_authorizes_payload_deletion() {
     let (dir, mut journal) = open_new("bare-flag");
     let one = admitted(journal.admit(request("p", "alice", "bob", 1, 1)).unwrap());
@@ -1298,6 +1377,34 @@ fn maintenance_query_plans_use_the_bounded_indexes() {
     assert!(
         publish.contains("identities_by_admission"),
         "publish identity plan: {publish}"
+    );
+    assert!(
+        publish.contains("pending_stream"),
+        "publish identity plan must scan the exact stream interval: {publish}"
+    );
+    assert!(
+        publish.contains("stream_seq>") && publish.contains("stream_seq<"),
+        "publish identity plan must use both interval bounds: {publish}"
+    );
+
+    let interval = plans.publish_interval_read.join(" | ");
+    assert!(
+        interval.contains("pending_stream"),
+        "publish interval read plan: {interval}"
+    );
+    assert!(
+        interval.contains("stream_seq>") && interval.contains("stream_seq<"),
+        "publish interval read plan must use both interval bounds: {interval}"
+    );
+
+    let update = plans.publish_interval_update.join(" | ");
+    assert!(
+        update.contains("pending_stream"),
+        "publish interval update plan: {update}"
+    );
+    assert!(
+        update.contains("stream_seq>") && update.contains("stream_seq<"),
+        "publish interval update plan must use both interval bounds: {update}"
     );
 }
 
