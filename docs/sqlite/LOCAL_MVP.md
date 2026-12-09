@@ -1,9 +1,10 @@
 # Local SQLite MVP packaging and runbook
 
-**Status:** local, disposable packaging only. Nothing here was built, started,
-tested, or runtime-verified by this change. It makes no acceptance, recovery,
-performance, migration, or production-readiness claim. Status is stated per
-commit below; none of these paths was run by this change.
+**Status:** local, disposable packaging and compiled MVP implementation. Direct
+and room paths build, but **nothing has been deployed or run end-to-end**. No
+runtime or campaign tests, no production acceptance, and no recovery,
+performance, migration, or production-readiness claim is made; these are
+deferred by the user. Status is stated per commit below.
 
 ## 1. What this overlay is for
 
@@ -29,18 +30,25 @@ It is deliberately **not** production configuration:
 | Area | Commit | What is present | Limit |
 | --- | --- | --- | --- |
 | Local DIRECT admission | `fa5fda6` | Journal-backed admission, best-effort live fan-out, and the legacy `Persisted` acknowledgement after the exact row reaches state 2/3. | Compiled, not run. |
-| Local ROOM admission | `393915e` | Journal admission gated by point-in-time **live open-channel membership**, plus live fan-out. | Live membership only: no durable membership check. Room catch-up/publication remains in flight. Compiled, not run. |
+| Local ROOM admission | `393915e` | Journal admission gated by point-in-time **live open-channel membership**, plus live fan-out. | Live membership only: **no durable ACL**. Compiled, not run. |
+| Room catch-up service | `4c71517` | Chat-service `PublishRoomSync` / `ReadRoomSync` contiguous room projection with opaque cursor and bounded pages. | Compiled, not run. |
+| `RoomSyncV1` WebSocket | `8f7dad5` | Live-member room catch-up frames over the gateway session. | Current live membership check only; no durable ACL. Compiled, not run. |
+| Room publisher | `4416666` | Persisted (`state == 2`) ROOM rows published to `PublishRoomSync` with exact local confirmation and bounded counters. | Retains exact state-2 row/payload on failure; no lost-history or remote-repair claim. Compiled, not run. |
 | `wal_events_v1` | `495fe7b` | Opt-in session capability. Accepted only for protocol version 1 and the exact local project. Adds `LocallyAccepted`; it does not replace the legacy `MessageAck`. | Compiled, not run. Legacy clients keep receiving legacy frames only. |
 | `DirectSyncV1` | `495fe7b`, `e9cc6fd` | Gateway catch-up request/response over the P2 direct projection. The server derives caller/peer streams, uses an opaque cursor, and caps the page at 200. | Local authority project only; no fallback to the legacy TimeUUID sync path. Compiled, not run. |
-| Direct publisher | `579882b` | Redrive publishes persisted (`state == 2`) DIRECT rows one at a time to `PublishDirectSync` and confirms the remote head locally. | ROOM rows stay persisted-only. A publication conflict is retained locally. Committed; not run. |
+| Direct publisher | `579882b` | Redrive publishes persisted (`state == 2`) DIRECT rows one at a time to `PublishDirectSync` and confirms the remote head locally. | A publication conflict/failure retains the exact state-2 row and payload locally; no lost-history or remote-repair claim. Committed; not run. |
+| Default-run packaging | `dafda67` | `peroxo/Cargo.toml` sets `default-run = "per_oxo"`; local message/migration tool docs. | Config/docs only; no runtime. |
 | Offline identity staging | `2490bf0` | `identity_import stage/verify/inspect` writes a claims-only `IMPT` staging artifact. | Separate track; not a journal and not activation. No runtime import. Committed; not run. |
 | Journal backup/admin | `3f6650c` | `journal_admin initialize/backup/verify/restore`. | Restore does not fence an old writer; snapshots have an RPO gap. Compiled; not run. |
 | Offline direct-sync bootstrap | `6978b58` | `peroxo/src/bin/local_sync_bootstrap.rs` provides `verify`, `publish`, and `contract` under the exact inactive-epoch contract. | Cargo check reported green; not invoked; not included in the MVP image. |
 
 **Historical activation is unimplemented.** `identity_import` stages claims
-only; it does not import binding-only orphans into the real journal, seed the
-clock high-water, fence legacy mints, or activate an authority. Do not treat a
-completed stage as a cutover or as evidence that history is complete.
+only; it does not install imported bindings into the active journal, import
+binding-only orphans into the real journal, seed the clock high-water, fence
+legacy mints, or activate an authority. The offline direct-sync bootstrap is
+**inactive-only**; there is **no old cursor migration**. Do not treat a
+completed stage or bootstrap as a cutover or as evidence that history is
+complete.
 
 The gateway still requires `auth-service`, which in turn requires its existing
 `.env`, Postgres and Redis configuration. Those are inherited from
@@ -191,6 +199,21 @@ caller/peer streams and returns `DirectSyncV1Response` with messages,
 local authority project and has no legacy fallback. Do not treat it as a
 production migration cursor.
 
+Room catch-up uses the versioned `RoomSyncV1` frame:
+
+```json
+{"RoomSyncV1":{"room_id":"room","cursor":[],"limit":200}}
+```
+
+The gateway checks **current live open-channel membership** before any read;
+there is **no durable ACL**. The frame is accepted only for the exact local
+authority project and a valid room id. `cursor` is opaque and capped at 1024
+bytes; `limit` is capped at 200. The server returns
+`RoomSyncV1Response` with `messages`, `next_cursor`, `has_more`, and an
+optional stable `error`; a failed response does not advance the cursor. The
+room stream is the same contiguous projection used by `PublishRoomSync` /
+`ReadRoomSync`; this is not a durable membership or migration guarantee.
+
 ## 7. Offline and administrative tools
 
 These tools are not part of the Compose startup path. Only
@@ -340,6 +363,6 @@ invoked for this runbook.
 - The gateway step in `.github/workflows/docker-image.yml` uses `context: .`
   and `file: ./peroxo/Dockerfile`. Its trigger, push settings and the other
   image steps are unchanged.
-- No container was started, no image was built, and no test or runtime
-  verification was performed. Historical activation and production use remain
-  out of scope.
+- No container was started, no image was built, and no runtime, campaign, or
+  end-to-end test was performed. Production acceptance is deferred by the user.
+  Historical activation and production use remain out of scope.

@@ -1,6 +1,6 @@
 # Engineering program ledger — SQLite admission journal
 
-**Snapshot:** `2026-12-09` at MVP anchor `bc7bdc6`; unrelated worktree changes are not assessed.
+**Snapshot:** `2026-12-09` at MVP anchor `4416666`; unrelated worktree changes are not assessed.
 Prior ledger commit `c76b4f9`.
 **Program state:** **Phase 1 is active and its gate is OPEN**; Phases 2–7 are planned and gated. The
 lead has narrowed current work to an **implementation-first local MVP**. **MVP is not complete and no
@@ -35,9 +35,9 @@ original `main` line.
 | Original | `main` | `18c4127` | `/home/levi/per_oxo` | Preserved. Local `main`; `origin/main` is still `36f84a0`. |
 | Reliability | `fix/reliability-foundations` | `4646ed2` | `/home/levi/per_oxo-reliability` | Preserved; local and `origin` both `4646ed2`. |
 | Custom engine | `feat/custom-wal` | `a257156` | `/home/levi/per_oxo-wal` | Preserved and frozen historical input. |
-| Active SQLite | `feat/sqlite-journal` | `bc7bdc6` | `/home/levi/per_oxo-sqlite` | Snapshot anchor; contains the security cherry-pick series ending `eb7c5f7`; MVP commits through `3ddf10e`…`bc7bdc6`. Worktree changes not assessed. |
+| Active SQLite | `feat/sqlite-journal` | `4416666` | `/home/levi/per_oxo-sqlite` | Snapshot anchor; contains the security cherry-pick series ending `eb7c5f7`; MVP commits through `3ddf10e`…`4416666`. Worktree changes not assessed. |
 | Security source | `fix/conversation-isolation` | `a563bae` | `/home/levi/per_oxo-security` | Preserved as a separate branch/worktree. |
-| Security integration | `feat/sqlite-journal` | `eb7c5f7` | `/home/levi/per_oxo-sqlite` | Nine-commit cherry-pick series; ancestor of `762a0f9` and `bc7bdc6`. |
+| Security integration | `feat/sqlite-journal` | `eb7c5f7` | `/home/levi/per_oxo-sqlite` | Nine-commit cherry-pick series; ancestor of `762a0f9` and `4416666`. |
 
 Ancestry and identity checks:
 
@@ -235,7 +235,7 @@ repo-owned and may be removed; repository artifacts remain under
 | H-05 | Pre-MVP seven external after-return crash stage fences | dirty source; harness `sqlite-journal-crash-oracle/4`; seed 19 | `sqlite-journal/harness-data/crash-stage-20261209T064836Z-58831/crash-summary.json` | `status=exploratory_stage_fences`, 7/7 external stages, 13 ACKs, 0 violations; `exact_boundary_coverage=false`. The cumulative oracle is implemented but not tested and not review-approved; cumulative ACK proof is in flight. No internal SQLite-commit/WAL/checkpoint claim. A separate stage-miss run failed with 4 violations; the older seed-17 raw artifact is separate. |
 | H-06 | Bench follow-up and fixes | `9856062466207737d22732fc5460eb606200d003`; `58ee9a5` policy | `/tmp/opencode/bench-test5.log` (temporary); committed `bench.rs`/scripts | Committed after independent follow-up and fixes; 19/19 bench unit tests. The expected/no-typed-rejection tiny cell exits 1, and frozen M18 still needs an actual acceptance run. Not a review-approved or acceptance result. |
 | H-07 | Exploratory sustained diagnostic | `EXP-2026-12-09-001` on a detached immutable snapshot of `9856062…` | `sqlite-journal/harness-data/sustained-exploratory-20261209T1247Z-EXP-2026-12-09-001`; `sqlite-journal/harness-data/evidence-sustained-exploratory-20261209T1247Z-EXP-2026-12-09-001` | **TERMINATED — incomplete/fail.** Configured 30 s warmup + 1800 s at 1000/s; SIGTERM, exit 143, after about 93 minutes; about 607k of 1.83M offered items processed; sampled WAL about 98.5 MB and publication about 1.14 s. Artifacts preserved; no prereg and no acceptance. Do not infer fixed scaled results. Historical: predates the narrowed ≤5-minute scope. |
-| H-08 | Phase 1 disposition | MVP anchor `bc7bdc6` | §3 gate | No sustained run completed; no Phase 1 pass. MVP is not complete; production gate not passed. Current work is implementation-first MVP; benchmark/acceptance deferred. No deployment. |
+| H-08 | Phase 1 disposition | MVP anchor `4416666` | §3 gate | No sustained run completed; no Phase 1 pass. MVP is not complete; production gate not passed. Current work is implementation-first MVP; benchmark/acceptance deferred. No deployment. |
 
 ## 5.2 Implementation-first local MVP — compile-only commits
 
@@ -258,11 +258,31 @@ minutes. Old smoke/exploratory cells in §5.1 predate the MVP and are not deploy
 | `e9cc6fd` | Publish and read contiguous direct sync | Compiled; service unrun |
 | `495fe7b` | Versioned web client `LocallyAccepted` and direct catch-up read | Compiled; unrun |
 | `bc7bdc6` | Exact next remotely verified row confirmation | Core and peroxo compile evidence; unrun |
+| `579882b` | Direct publisher: persisted DIRECT rows to `PublishDirectSync`, exact local confirmation | Compiled; not run |
+| `2490bf0` | Offline historical identity claim staging (`IMPT`) | Staging only; not activation; not run |
+| `6978b58` | Offline direct-sync bootstrap under inactive-epoch contract | Compiled; not invoked; not in MVP image |
+| `dafda67` | Default-run and local message/migration tool docs | Packaged config/docs; no runtime |
+| `4c71517` | `PublishRoomSync` / `ReadRoomSync` contiguous room sync service | Compiled; service unrun |
+| `8f7dad5` | `RoomSyncV1` live-member WebSocket catch-up | Compiled; unrun |
+| `4416666` | Persisted ROOM publisher and bounded counters | Compiled; not run |
 
-**Integration status.** Direct/room routing is **compiled but unrun**. The direct sync service is
-**compiled**. Redrive publication and offline direct-sync bootstrap are **in flight**; claim staging
-is a **separate** track. Gateway publisher/catch-up and historical import integration remain in
-flight; no runtime evidence is claimed. No runtime has been deployed. **The MVP is not complete.**
+**Integration status.** Direct/room routing and direct/room publication are **compiled but unrun**.
+The direct sync service and `RoomSyncV1` room catch-up are **compiled**. Offline direct-sync
+bootstrap and offline claim staging are **separate, inactive-only tracks**: bootstrap does not install
+imported bindings, claim staging does not activate the journal, and no old cursor is migrated.
+Gateway publisher/catch-up is compiled for direct and room; historical import remains staging-only.
+Publication retains the exact state-2 payload/envelope and does **not** claim lost-history or
+remote-repair. No runtime has been deployed and no path has been run end-to-end. **The MVP is not
+complete.**
+
+`RoomSyncV1` request wire: `{"RoomSyncV1":{"room_id":"room","cursor":[],"limit":200}}`;
+response `RoomSyncV1Response` carries `messages`, `next_cursor`, `has_more`, and optional
+`error`. The gateway checks **current live open-channel membership** before the read; there is
+**no durable ACL**. Cursor is opaque/≤1024 bytes and limit is capped at 200.
+
+Local setup and commands are in [`LOCAL_MVP.md`](LOCAL_MVP.md) §4–§5 (documented, not executed):
+`docker compose -f docker-compose.yaml -f docker-compose.sqlite-mvp.yaml build per-oxo`;
+`--profile init run --rm per-oxo-init`; then `up -d scylladb redis auth-service chat-service per-oxo`.
 
 ## 6. Baseline preservation and pre-phase records
 
@@ -305,7 +325,7 @@ written owner/lead authorization after Phase 7. No phase above authorizes it.
 | `/home/levi/per_oxo-reliability` | Reliability line @ `4646ed2`. |
 | `/home/levi/per_oxo-wal` | Custom-WAL line @ `a257156`; frozen historical input. |
 | `/home/levi/per_oxo-security` | Security source line @ `a563bae`. |
-| `/home/levi/per_oxo-sqlite` | **Active** SQLite worktree; program baseline `762a0f9`, MVP snapshot anchor `bc7bdc6`; this ledger lives here. |
+| `/home/levi/per_oxo-sqlite` | **Active** SQLite worktree; program baseline `762a0f9`, MVP snapshot anchor `4416666`; this ledger lives here. |
 | `/home/levi/per_oxo-message-editing` | Unrelated preserved worktree @ `36f84a0`. |
 | `/home/levi/.local/share/opencode/worktree/5545e9/rabbit-cleanup` | Unrelated preserved worktree @ `18c4127`. |
 
@@ -342,8 +362,8 @@ ledger creates or modifies no artifact.
 Read-only checks only; no build, test, benchmark, or crash run was executed for this ledger.
 
 ```text
-git rev-parse --short HEAD                 -> bc7bdc6 at snapshot; program baseline 762a0f9
-git log --oneline 685433a..bc7bdc6         -> 3be5ef2, 58ee9a5, b969932, 9856062, 3ddf10e…bc7bdc6
+git rev-parse --short HEAD                 -> 4416666 at snapshot; program baseline 762a0f9
+git log --oneline 685433a..4416666         -> 3be5ef2, 58ee9a5, b969932, 9856062, 3ddf10e…4416666
 git worktree list --porcelain              -> 7 worktrees as listed in §8
 git merge-base --is-ancestor ...           -> ancestry results in §1
 git patch-id --stable (both endpoints)     -> identical: eb4554e5…
