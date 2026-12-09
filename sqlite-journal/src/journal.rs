@@ -34,7 +34,9 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::checkpoint::{CheckpointStats, CheckpointWorker, ResetHandoff};
+use crate::checkpoint::{
+    CheckpointStats, CheckpointStopReport, CheckpointWorker, FinalCheckpointReport, ResetHandoff,
+};
 use crate::config::{
     APPLICATION_ID, ConfigError, JournalConfig, RuntimeInfo, apply_pragmas_with,
     check_runtime_version, pragma_i64, pragma_text, verify_directory,
@@ -251,10 +253,43 @@ pub struct MaintenanceReport {
     pub total_ns: u128,
 }
 
+/// Observed writer-close components.
+///
+/// Nesting and ownership:
+/// * `shutdown_ns` is the whole `close_with_report` call.
+/// * `checkpoint_join_ns` is disjoint from `connection_close_ns`; together they
+///   account for the shutdown path (plus small bookkeeping), so each is nested
+///   inside `shutdown_ns`.
+/// * `final_checkpoint_ns` is nested inside `checkpoint_join_ns`: the worker's
+///   final PASSIVE plus optional TRUNCATE pragma calls, excluding file-size and
+///   free-space sampling. This interval includes any SQLite busy wait inside
+///   those calls but does not isolate it.
+/// * `final_checkpoint` is the shutdown outcome. Timing alone is not success.
+///   Its `complete` means the **last actual** attempt was clean and complete;
+///   when a TRUNCATE was attempted, that is the TRUNCATE sample, never a pair
+///   synthesized from historical max counters. `stalled` and `backlog_*` are
+///   `None` when the last attempt failed.
+/// * `checkpoint.last_join_panic` is `Some` only when the worker thread joined
+///   by unwinding. A clean join leaves it `None`.
+/// * Admission/producer drain is **not** measured here. The isolated journal has
+///   no admission mailbox; the harness owns that timing.
+/// * `checkpoint_busy_wait_ns` stays `None`: SQLite does not expose how long its
+///   own busy handler spent inside the shutdown checkpoint, and the core does
+///   not guess. `None` means unknown, not zero, so M-15's busy-wait component
+///   remains unestablished. The combined checkpoint timings still include that
+///   wait.
+///
+/// A fallible `Connection::close()` returns `Err` and discards the report; the
+/// observed components are only returned on a successful close.
 #[derive(Debug, Clone, Default)]
 pub struct CloseReport {
     pub checkpoint: CheckpointStats,
     pub shutdown_ns: u128,
+    pub checkpoint_join_ns: u128,
+    pub final_checkpoint_ns: Option<u128>,
+    pub final_checkpoint: Option<FinalCheckpointReport>,
+    pub connection_close_ns: u128,
+    pub checkpoint_busy_wait_ns: Option<u128>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1865,19 +1900,32 @@ impl Journal {
     /// Measures the observed close path: checkpoint-thread join plus the
     /// controlled final PASSIVE/TRUNCATE and connection close. This is not a
     /// hard OS fsync guarantee and never force-kills the checkpoint worker.
+    ///
+    /// The returned components are nested, not additive alternatives; see
+    /// [`CloseReport`]. The SQLite-internal shutdown busy wait is not isolated
+    /// and stays `None`, though it is included in the combined checkpoint
+    /// timings. If the connection close fails, the error is returned and the
+    /// measured report is discarded.
     pub fn close_with_report(mut self) -> Result<CloseReport, JournalError> {
         let started = Instant::now();
         let checkpoint = if let Some(worker) = self.checkpoint.take() {
-            worker.stop()
+            worker.stop_with_report()
         } else {
-            CheckpointStats::default()
+            CheckpointStopReport::default()
         };
+        let close_started = Instant::now();
         self.connection
             .close()
             .map_err(|(_, error)| JournalError::Io(error.to_string()))?;
+        let connection_close_ns = close_started.elapsed().as_nanos();
         Ok(CloseReport {
-            checkpoint,
+            checkpoint: checkpoint.stats,
             shutdown_ns: started.elapsed().as_nanos(),
+            checkpoint_join_ns: checkpoint.join_ns,
+            final_checkpoint_ns: checkpoint.final_checkpoint_ns,
+            final_checkpoint: checkpoint.final_checkpoint,
+            connection_close_ns,
+            checkpoint_busy_wait_ns: None,
         })
     }
 

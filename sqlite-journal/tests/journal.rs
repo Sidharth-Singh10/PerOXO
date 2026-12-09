@@ -2206,6 +2206,63 @@ fn clean_close_does_not_wait_for_a_long_checkpoint_timeout() {
 }
 
 #[test]
+fn m15_close_report_nests_final_checkpoint_inside_worker_join() {
+    let dir = directory("close-report-components");
+    let mut config = config(&dir);
+    config.start_checkpoint = true;
+    let journal = Journal::initialize(config).unwrap();
+    let report = journal.close_with_report().unwrap();
+
+    // SQLite's own busy wait is not observable by the core; the field must stay
+    // explicitly unknown rather than be reported as a measured zero.
+    assert_eq!(report.checkpoint_busy_wait_ns, None);
+    assert_eq!(
+        report.checkpoint.last_stop_wait_ns,
+        report.checkpoint_join_ns
+    );
+    assert!(report.checkpoint_join_ns > 0);
+
+    // A healthy worker always runs its shutdown block, so the final checkpoint
+    // call timing is present and nested inside the join interval.
+    let final_ns = report
+        .final_checkpoint_ns
+        .expect("worker reports its final shutdown checkpoint");
+    assert!(final_ns <= report.checkpoint_join_ns);
+    assert!(report.checkpoint_join_ns <= report.shutdown_ns);
+    assert!(report.connection_close_ns <= report.shutdown_ns);
+}
+
+#[test]
+fn m15_final_shutdown_checkpoint_reports_real_free_space_evidence() {
+    let dir = directory("close-final-free-space");
+    let mut config = config(&dir);
+    config.start_checkpoint = true;
+    let journal = Journal::initialize(config).unwrap();
+
+    // Precondition, not a performance threshold: the regression assertion is
+    // only meaningful when the host really has available space. A genuinely
+    // full disk may legitimately report zero.
+    let available = free_disk_bytes(&dir).expect("statvfs before close");
+    assert!(
+        available > 0,
+        "test requires an available-space test filesystem"
+    );
+
+    let report = journal.close_with_report().unwrap();
+
+    // The final PASSIVE/TRUNCATE event feeds the same aggregates as a normal
+    // pass. It must not inject a synthetic zero for free space or byte totals.
+    assert!(
+        report.checkpoint.min_free_bytes > 0,
+        "final shutdown evidence must not force the certified free-space minimum to zero"
+    );
+    assert!(
+        report.checkpoint.max_total_bytes > 0,
+        "final shutdown evidence must include a real byte total"
+    );
+}
+
+#[test]
 fn maintenance_projects_status_without_regressing_published_rows() {
     let (_dir, mut journal) = open_new("maintenance");
     let one = admitted(journal.admit(request("p", "alice", "bob", 1, 1)).unwrap());

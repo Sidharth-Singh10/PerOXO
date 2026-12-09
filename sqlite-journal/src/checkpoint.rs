@@ -31,6 +31,7 @@
 //! Policy authority: `docs/sqlite/CHECKPOINT_POLICY.md` for campaign
 //! `ACC-2026-12-08-001`.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
@@ -192,7 +193,89 @@ pub struct CheckpointStats {
     pub frames_appended: u64,
     pub event_ring_dropped: u64,
     pub last_stop_wait_ns: u128,
+    /// Set when the worker thread joined by unwinding. A clean join leaves this
+    /// `None`; the payload string is kept so a panic is not mistaken for a
+    /// normal shutdown. Only populated by `stop_with_report`.
+    pub last_join_panic: Option<String>,
     pub last_error: Option<String>,
+}
+
+/// Observed shutdown components from the checkpoint worker.
+///
+/// Nesting and overlap:
+/// * `join_ns` runs from the stop request until the worker thread has joined.
+///   It includes any in-flight pass the worker was already executing.
+/// * `final_checkpoint_ns` is nested inside `join_ns`: the worker's final
+///   PASSIVE plus its optional TRUNCATE pragma calls, measured together. It
+///   excludes the file-size and free-space sampling that follows in the same
+///   shutdown block, so it is a checkpoint-call timing, not the whole block.
+/// * `stats.last_stop_wait_ns` is the same stop-request-to-join interval as
+///   `join_ns`, retained for existing consumers.
+/// * `stats.last_join_panic` is `Some` when the join unwound, so a panicked
+///   worker is not reported as a clean stop.
+///
+/// SQLite does not expose the time its own busy handler spends inside
+/// `wal_checkpoint`; the core therefore reports no busy-wait component (see
+/// [`crate::journal::CloseReport::checkpoint_busy_wait_ns`], which stays
+/// `None`). M-15's "checkpoint busy wait" is not measured by this type.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointStopReport {
+    pub stats: CheckpointStats,
+    pub join_ns: u128,
+    /// `None` when no final checkpoint was recorded, for example a worker that
+    /// failed before entering its loop. Never substituted with zero.
+    pub final_checkpoint_ns: Option<u128>,
+    /// Outcome of the shutdown checkpoint work. `None` when no final
+    /// checkpoint was recorded. Timing alone is not success: read `busy`,
+    /// `passive_complete`, `stalled`, `truncate_*` and `error` here.
+    pub final_checkpoint: Option<FinalCheckpointReport>,
+}
+
+/// Outcome of the worker's shutdown PASSIVE/optional TRUNCATE.
+///
+/// This is deliberately separate from `final_checkpoint_ns`: an elapsed
+/// interval says nothing about whether SQLite reported busy, backfilled every
+/// frame, or failed the pragma.
+#[derive(Debug, Clone)]
+pub struct FinalCheckpointReport {
+    /// Strongest checkpoint mode attempted during shutdown.
+    pub mode: CheckpointMode,
+    /// The PASSIVE attempt alone returned `log >= 0` and `done >= log`. This is
+    /// not the final completion result when a TRUNCATE was attempted.
+    pub passive_complete: bool,
+    /// The **last** shutdown checkpoint attempt produced a clean, complete
+    /// sample: no error, `busy == 0`, and `done >= log >= 0`. When TRUNCATE was
+    /// attempted, this reflects the TRUNCATE sample only; it is never inferred
+    /// from historical `max` frame counters.
+    pub complete: bool,
+    /// Busy flag reported by the last successful sample. `false` when the last
+    /// attempt failed; `error` distinguishes that case.
+    pub busy: bool,
+    /// `None` when the last attempt failed or produced no row. Otherwise this is
+    /// `log > 0 && done < log` from that last real sample.
+    pub stalled: Option<bool>,
+    /// `None` when the last attempt failed; otherwise `max(0, log - done)` from
+    /// that last real sample, never synthesized from independent max counters.
+    pub backlog_frames: Option<i64>,
+    /// `backlog_frames` expressed in bytes, or `None` when the last attempt
+    /// failed.
+    pub backlog_bytes: Option<u64>,
+    pub truncate_attempted: bool,
+    /// SQLite returned `busy == 0` for the TRUNCATE attempt. `complete` still
+    /// requires `done >= log`, so this alone does not imply a complete WAL.
+    pub truncate_ok: bool,
+    pub truncate_busy: bool,
+    /// First shutdown pragma error, if any.
+    pub error: Option<String>,
+}
+
+/// Raw row returned by the **last** shutdown checkpoint attempt. `None` means
+/// that attempt failed or produced no usable frame pair.
+#[derive(Debug, Clone, Copy)]
+struct LastAttemptSample {
+    log_frames: i64,
+    checkpointed_frames: i64,
+    busy: i64,
 }
 
 /// Bounded in-process rendezvous between the periodic RESTART and the local
@@ -350,6 +433,11 @@ struct Shared {
     /// Previous active-cycle observation, used only to count `frames_appended`.
     last_generation: Option<(u32, u32)>,
     last_active_log_frames: i64,
+    /// Final PASSIVE/TRUNCATE pragma time recorded by the worker's shutdown
+    /// block. Read once after the join; `None` until that block runs.
+    final_checkpoint_ns: Option<u128>,
+    /// Final shutdown outcome recorded alongside the timing.
+    final_checkpoint: Option<FinalCheckpointReport>,
 }
 
 pub struct CheckpointWorker {
@@ -361,6 +449,22 @@ pub struct CheckpointWorker {
     shared: Arc<Mutex<Shared>>,
     handoff: Arc<ResetHandoff>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// Clears liveness and wakes the reset handoff even if the worker thread
+/// unwinds. Without this, a panic would leave `alive = true` (so admission
+/// could keep treating a dead worker as its resetter) and could leave a writer
+/// parked in [`ResetHandoff::writer_gap`].
+struct WorkerFinish {
+    alive: Arc<AtomicBool>,
+    handoff: Arc<ResetHandoff>,
+}
+
+impl Drop for WorkerFinish {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.handoff.close();
+    }
 }
 
 impl CheckpointWorker {
@@ -432,6 +536,12 @@ impl CheckpointWorker {
                     guard.runtime = Some(runtime);
                 }
                 worker_alive.store(true, Ordering::SeqCst);
+                // Covers normal exit and unwinding: liveness is cleared and
+                // the handoff is closed before the thread finishes.
+                let _finish = WorkerFinish {
+                    alive: worker_alive.clone(),
+                    handoff: worker_handoff.clone(),
+                };
                 let _ = ready_tx.send(Ok(()));
                 run_loop(
                     &connection,
@@ -445,7 +555,6 @@ impl CheckpointWorker {
                     &worker_pressure,
                     &worker_shared,
                 );
-                worker_alive.store(false, Ordering::SeqCst);
             })
             .map_err(|error| error.to_string())?;
 
@@ -539,35 +648,71 @@ impl CheckpointWorker {
         self.truncate_requested.store(true, Ordering::SeqCst);
     }
 
-    pub fn stop(mut self) -> CheckpointStats {
+    /// Stop and join the worker, returning only the cumulative stats.
+    /// [`Self::stop_with_report`] additionally exposes the joined interval and
+    /// the nested final-checkpoint timing.
+    pub fn stop(self) -> CheckpointStats {
+        self.stop_with_report().stats
+    }
+
+    /// Stop and join the worker, reporting the observed shutdown components.
+    ///
+    /// `join_ns` and `stats.last_stop_wait_ns` are the same interval. The
+    /// final checkpoint is nested inside that interval. No busy-wait time is
+    /// inferred: see [`CheckpointStopReport`].
+    pub fn stop_with_report(mut self) -> CheckpointStopReport {
         let started = Instant::now();
         self.stop.store(true, Ordering::SeqCst);
         self.handoff.close();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let join_panic = match self.handle.take() {
+            Some(handle) => match handle.join() {
+                Ok(()) => None,
+                Err(payload) => Some(join_panic_message(payload)),
+            },
+            None => None,
+        };
+        let join_ns = started.elapsed().as_nanos();
         let mut guard = self
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.stats.last_stop_wait_ns = started.elapsed().as_nanos();
-        guard.stats.clone()
+        guard.stats.last_stop_wait_ns = join_ns;
+        guard.stats.last_join_panic = join_panic;
+        CheckpointStopReport {
+            stats: guard.stats.clone(),
+            join_ns,
+            final_checkpoint_ns: guard.final_checkpoint_ns,
+            final_checkpoint: guard.final_checkpoint.clone(),
+        }
     }
 }
 
 impl Drop for CheckpointWorker {
     fn drop(&mut self) {
-        let started = Instant::now();
         self.stop.store(true, Ordering::SeqCst);
         self.handoff.close();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let Some(handle) = self.handle.take() else {
+            // A prior `stop_with_report` already joined and recorded the wait;
+            // do not overwrite it with a near-zero Drop observation.
+            return;
+        };
+        let started = Instant::now();
+        let _ = handle.join();
         self.shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stats
             .last_stop_wait_ns = started.elapsed().as_nanos();
+    }
+}
+
+fn join_panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
     }
 }
 
@@ -630,6 +775,22 @@ fn run_loop(
 
     // Graceful shutdown: one final PASSIVE, then a controlled TRUNCATE only if
     // the checkpoint completed. Short busy timeout; no second writer.
+    //
+    // Sample real pre-state exactly like a normal pass. A shutdown event still
+    // feeds the aggregate storage stats, so unavailable free space must be
+    // marked unknown rather than injected as zero, and message totals must be
+    // actual observations rather than placeholders.
+    let pre_wal = try_file_size(&wal_path).unwrap_or(0);
+    let pre_db = try_file_size(db_path).unwrap_or(0);
+    let pre_shm = try_file_size(&sidecar_path(db_path, "-shm")).unwrap_or(0);
+    let pre_total = pre_db.saturating_add(pre_wal).saturating_add(pre_shm);
+    let (pre_free, mut free_known) = match crate::storage::free_disk_bytes(db_path) {
+        Ok(bytes) => (bytes, true),
+        Err(error) => {
+            record_error(shared, format!("statvfs: {error}"));
+            (0, false)
+        }
+    };
     let started = Instant::now();
     let mut event = CheckpointEvent {
         started,
@@ -645,8 +806,8 @@ fn run_loop(
         escalated: false,
         soft_triggered: false,
         hard_triggered: false,
-        physical_soft_alarm: false,
-        physical_hard_alarm: false,
+        physical_soft_alarm: pre_wal >= policy.physical_soft_bytes,
+        physical_hard_alarm: pre_wal >= policy.physical_hard_bytes,
         reset_attempts: 0,
         reset_ok: false,
         reset_busy: false,
@@ -654,9 +815,9 @@ fn run_loop(
         truncate_ok: false,
         truncate_busy: false,
         physical_pressure: false,
-        idle: true,
+        idle: pre_wal == 0,
         unknown: false,
-        free_known: true,
+        free_known,
         pre_log_frames: -1,
         pre_done_frames: -1,
         pre_backlog_frames: 0,
@@ -664,40 +825,152 @@ fn run_loop(
         active_log_frames: -1,
         active_backlog_frames: 0,
         wal_generation: None,
-        pre_wal_bytes: try_file_size(&wal_path).unwrap_or(0),
-        pre_db_bytes: try_file_size(db_path).unwrap_or(0),
-        pre_total_bytes: 0,
-        pre_free_bytes: 0,
-        wal_bytes_after: 0,
-        db_bytes_after: 0,
-        total_bytes_after: 0,
-        free_bytes_after: 0,
+        pre_wal_bytes: pre_wal,
+        pre_db_bytes: pre_db,
+        pre_total_bytes: pre_total,
+        pre_free_bytes: pre_free,
+        wal_bytes_after: pre_wal,
+        db_bytes_after: pre_db,
+        total_bytes_after: pre_total,
+        free_bytes_after: pre_free,
         error: None,
     };
-    let _ = apply_attempt(
-        &mut event,
-        run_checkpoint(connection, CheckpointMode::Passive),
-    );
-    if event.log_frames >= 0 && event.checkpointed_frames >= event.log_frames {
-        let _ = apply_attempt(
-            &mut event,
-            run_checkpoint(connection, CheckpointMode::Truncate),
-        );
-        event.mode = CheckpointMode::Truncate;
+    // Time only the shutdown checkpoint pragmas. The file-size and free-space
+    // sampling below is excluded so the reported value stays a checkpoint-call
+    // measurement and remains nested cleanly inside the worker join.
+    let final_checkpoint_started = Instant::now();
+    event.attempts = event.attempts.saturating_add(1);
+    // Keep the raw row from the last attempt. The event's log/done fields stay
+    // historical maxima for aggregate counters, but they must never be paired
+    // to decide whether the *last* attempt completed.
+    let mut last_sample = match run_checkpoint(connection, CheckpointMode::Passive) {
+        Ok((busy, log, done)) => {
+            event.busy = event.busy.max(busy);
+            event.log_frames = event.log_frames.max(log);
+            event.checkpointed_frames = event.checkpointed_frames.max(done);
+            Some(LastAttemptSample {
+                log_frames: log,
+                checkpointed_frames: done,
+                busy,
+            })
+        }
+        Err(error) => {
+            event.error = Some(error.to_string());
+            None
+        }
+    };
+    let passive_complete = last_sample
+        .map(|sample| sample.log_frames >= 0 && sample.checkpointed_frames >= sample.log_frames)
+        .unwrap_or(false);
+    if passive_complete {
+        event.truncate_attempts = event.truncate_attempts.saturating_add(1);
+        event.attempts = event.attempts.saturating_add(1);
+        event.mode = stronger(event.mode, CheckpointMode::Truncate);
+        last_sample = match run_checkpoint(connection, CheckpointMode::Truncate) {
+            Ok((busy, log, done)) => {
+                event.busy = event.busy.max(busy);
+                event.log_frames = event.log_frames.max(log);
+                event.checkpointed_frames = event.checkpointed_frames.max(done);
+                if busy == 0 {
+                    event.truncate_ok = true;
+                } else {
+                    event.truncate_busy = true;
+                }
+                Some(LastAttemptSample {
+                    log_frames: log,
+                    checkpointed_frames: done,
+                    busy,
+                })
+            }
+            Err(error) => {
+                event.truncate_busy = true;
+                event.error = Some(format!("wal_checkpoint(TRUNCATE): {error}"));
+                None
+            }
+        };
     }
+    let final_checkpoint_ns = final_checkpoint_started.elapsed().as_nanos();
+    let (last_stalled, last_backlog_frames) = match last_sample {
+        Some(sample) => {
+            let complete = sample.busy == 0
+                && sample.log_frames >= 0
+                && sample.checkpointed_frames >= sample.log_frames;
+            (
+                !complete && sample.log_frames > 0,
+                (sample.log_frames - sample.checkpointed_frames).max(0),
+            )
+        }
+        None => (false, 0),
+    };
+    event.stalled = last_stalled;
+    event.backlog_frames = last_backlog_frames;
+    event.backlog_bytes = last_backlog_frames as u64 * page_size;
+    event.unknown = last_sample.is_none();
     event.wal_bytes_after = try_file_size(&wal_path).unwrap_or(0);
     event.db_bytes_after = try_file_size(db_path).unwrap_or(0);
+    let shm_after = try_file_size(&sidecar_path(db_path, "-shm")).unwrap_or(0);
+    event.total_bytes_after = event
+        .db_bytes_after
+        .saturating_add(event.wal_bytes_after)
+        .saturating_add(shm_after);
     match crate::storage::free_disk_bytes(db_path) {
         Ok(bytes) => {
             event.free_bytes_after = bytes;
-            event.free_known = true;
         }
-        Err(_) => {
-            event.free_known = false;
+        Err(error) => {
+            record_error(shared, format!("statvfs: {error}"));
+            free_known = false;
         }
     }
+    event.free_known = free_known;
+    let final_report = final_checkpoint_report(&event, passive_complete, last_sample, page_size);
     event.duration = started.elapsed();
     record_event(shared, event, policy.event_capacity);
+    // Published after the final event so a reader cannot pair the timing with
+    // an incomplete shutdown record. The join in `stop_with_report` provides
+    // the happens-before edge; no polling is used.
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.final_checkpoint_ns = Some(final_checkpoint_ns);
+    guard.final_checkpoint = Some(final_report);
+}
+
+fn final_checkpoint_report(
+    event: &CheckpointEvent,
+    passive_complete: bool,
+    last_sample: Option<LastAttemptSample>,
+    page_size: u64,
+) -> FinalCheckpointReport {
+    let (complete, stalled, backlog_frames, backlog_bytes) = match last_sample {
+        Some(sample) => {
+            let complete = event.error.is_none()
+                && sample.busy == 0
+                && sample.log_frames >= 0
+                && sample.checkpointed_frames >= sample.log_frames;
+            let backlog = (sample.log_frames - sample.checkpointed_frames).max(0);
+            (
+                complete,
+                Some(!complete && sample.log_frames > 0),
+                Some(backlog),
+                Some(backlog as u64 * page_size),
+            )
+        }
+        None => (false, None, None, None),
+    };
+    FinalCheckpointReport {
+        mode: event.mode,
+        passive_complete,
+        complete,
+        busy: last_sample.map(|sample| sample.busy != 0).unwrap_or(false),
+        stalled,
+        backlog_frames,
+        backlog_bytes,
+        truncate_attempted: event.truncate_attempts > 0,
+        truncate_ok: event.truncate_ok,
+        truncate_busy: event.truncate_busy,
+        error: event.error.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1258,7 +1531,262 @@ pub fn checkpoint_paths(db_path: &Path) -> [PathBuf; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResetMark, reset_is_suppressed};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        CheckpointEvent, CheckpointMode, CheckpointWorker, LastAttemptSample, ResetHandoff,
+        ResetMark, Shared, WorkerFinish, final_checkpoint_report, reset_is_suppressed,
+    };
+
+    fn event() -> CheckpointEvent {
+        CheckpointEvent {
+            started: Instant::now(),
+            duration: Duration::ZERO,
+            mode: CheckpointMode::Passive,
+            attempts: 0,
+            busy: 0,
+            log_frames: -1,
+            checkpointed_frames: -1,
+            backlog_frames: 0,
+            backlog_bytes: 0,
+            stalled: false,
+            escalated: false,
+            soft_triggered: false,
+            hard_triggered: false,
+            physical_soft_alarm: false,
+            physical_hard_alarm: false,
+            reset_attempts: 0,
+            reset_ok: false,
+            reset_busy: false,
+            truncate_attempts: 0,
+            truncate_ok: false,
+            truncate_busy: false,
+            physical_pressure: false,
+            idle: true,
+            unknown: false,
+            free_known: true,
+            pre_log_frames: -1,
+            pre_done_frames: -1,
+            pre_backlog_frames: 0,
+            pre_backlog_bytes: 0,
+            active_log_frames: -1,
+            active_backlog_frames: 0,
+            wal_generation: None,
+            pre_wal_bytes: 0,
+            pre_db_bytes: 0,
+            pre_total_bytes: 0,
+            pre_free_bytes: 0,
+            wal_bytes_after: 0,
+            db_bytes_after: 0,
+            total_bytes_after: 0,
+            free_bytes_after: 0,
+            error: None,
+        }
+    }
+
+    fn worker(
+        shared: Arc<Mutex<Shared>>,
+        handle: Option<thread::JoinHandle<()>>,
+    ) -> CheckpointWorker {
+        CheckpointWorker {
+            stop: Arc::new(AtomicBool::new(false)),
+            restart_requested: Arc::new(AtomicBool::new(false)),
+            truncate_requested: Arc::new(AtomicBool::new(false)),
+            physical_pressure: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            shared,
+            handoff: Arc::new(ResetHandoff::new(Duration::from_millis(10))),
+            handle,
+        }
+    }
+
+    #[test]
+    fn worker_finish_clears_liveness_and_closes_handoff_on_panic() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let handoff = Arc::new(ResetHandoff::new(Duration::from_secs(30)));
+        let worker_alive = alive.clone();
+        let worker_handoff = handoff.clone();
+
+        let joined = thread::spawn(move || {
+            let _finish = WorkerFinish {
+                alive: worker_alive,
+                handoff: worker_handoff,
+            };
+            panic!("worker panic");
+        })
+        .join();
+
+        assert!(joined.is_err());
+        assert!(!alive.load(Ordering::SeqCst));
+        assert!(handoff.lock_state().closed);
+    }
+
+    #[test]
+    fn stop_report_records_join_panic_distinctly() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let worker = worker(shared, Some(thread::spawn(|| panic!("join boom"))));
+
+        let report = worker.stop_with_report();
+
+        let panic = report
+            .stats
+            .last_join_panic
+            .expect("join panic is reported");
+        assert!(panic.contains("join boom"));
+        assert!(report.final_checkpoint.is_none());
+    }
+
+    #[test]
+    fn drop_does_not_overwrite_stop_wait_when_handle_was_consumed() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        shared.lock().unwrap().stats.last_stop_wait_ns = 4242;
+
+        drop(worker(shared.clone(), None));
+
+        assert_eq!(shared.lock().unwrap().stats.last_stop_wait_ns, 4242);
+    }
+
+    #[test]
+    fn final_report_distinguishes_busy_incomplete_and_failed_outcomes() {
+        let page_size = 4096;
+        let mut event = event();
+        event.busy = 1;
+        event.log_frames = 100;
+        event.checkpointed_frames = 40;
+
+        let busy = final_checkpoint_report(
+            &event,
+            false,
+            Some(LastAttemptSample {
+                log_frames: 100,
+                checkpointed_frames: 40,
+                busy: 1,
+            }),
+            page_size,
+        );
+        assert!(busy.busy);
+        assert!(!busy.passive_complete);
+        assert!(!busy.complete);
+        assert_eq!(busy.stalled, Some(true));
+        assert_eq!(busy.backlog_frames, Some(60));
+        assert_eq!(busy.backlog_bytes, Some(60 * page_size));
+        assert!(!busy.truncate_attempted);
+
+        event.error = Some("wal_checkpoint(PASSIVE): disk I/O error".to_string());
+        let failed = final_checkpoint_report(&event, false, None, page_size);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("wal_checkpoint(PASSIVE): disk I/O error")
+        );
+        assert!(!failed.passive_complete);
+        assert!(!failed.complete);
+        assert_eq!(failed.stalled, None);
+        assert_eq!(failed.backlog_frames, None);
+        assert_eq!(failed.backlog_bytes, None);
+
+        event.error = None;
+        event.busy = 0;
+        event.log_frames = 100;
+        event.checkpointed_frames = 100;
+        event.mode = CheckpointMode::Truncate;
+        event.truncate_attempts = 1;
+        event.truncate_ok = true;
+
+        let complete = final_checkpoint_report(
+            &event,
+            true,
+            Some(LastAttemptSample {
+                log_frames: 100,
+                checkpointed_frames: 100,
+                busy: 0,
+            }),
+            page_size,
+        );
+        assert!(complete.passive_complete);
+        assert!(complete.complete);
+        assert!(!complete.busy);
+        assert_eq!(complete.stalled, Some(false));
+        assert_eq!(complete.backlog_frames, Some(0));
+        assert_eq!(complete.backlog_bytes, Some(0));
+        assert!(complete.truncate_attempted);
+        assert!(complete.truncate_ok);
+        assert!(complete.error.is_none());
+    }
+
+    #[test]
+    fn final_report_uses_last_truncate_sample_not_historical_max_counters() {
+        let page_size = 4096;
+        let mut event = event();
+        // Historical maxima from a complete PASSIVE. A naive report that pairs
+        // these max counters would call every TRUNCATE outcome complete.
+        event.log_frames = 100;
+        event.checkpointed_frames = 100;
+        event.mode = CheckpointMode::Truncate;
+        event.truncate_attempts = 1;
+
+        // TRUNCATE reported busy and only 40/100 frames: not complete.
+        event.busy = 1;
+        event.truncate_busy = true;
+        let busy = final_checkpoint_report(
+            &event,
+            true,
+            Some(LastAttemptSample {
+                log_frames: 100,
+                checkpointed_frames: 40,
+                busy: 1,
+            }),
+            page_size,
+        );
+        assert!(busy.passive_complete);
+        assert!(
+            !busy.complete,
+            "busy TRUNCATE must not inherit PASSIVE completion"
+        );
+        assert!(busy.busy);
+        assert_eq!(busy.stalled, Some(true));
+        assert_eq!(busy.backlog_frames, Some(60));
+        assert_eq!(busy.backlog_bytes, Some(60 * page_size));
+
+        // TRUNCATE returned no busy but still only 40/100 frames: incomplete.
+        event.busy = 0;
+        event.truncate_busy = false;
+        event.truncate_ok = true;
+        let incomplete = final_checkpoint_report(
+            &event,
+            true,
+            Some(LastAttemptSample {
+                log_frames: 100,
+                checkpointed_frames: 40,
+                busy: 0,
+            }),
+            page_size,
+        );
+        assert!(incomplete.passive_complete);
+        assert!(!incomplete.complete);
+        assert!(!incomplete.busy);
+        assert_eq!(incomplete.stalled, Some(true));
+        assert_eq!(incomplete.backlog_frames, Some(60));
+        assert_eq!(incomplete.backlog_bytes, Some(60 * page_size));
+
+        // TRUNCATE failed: no usable final sample, so backlog/stalled are
+        // unknown rather than inherited from the complete PASSIVE.
+        event.error = Some("wal_checkpoint(TRUNCATE): disk I/O error".to_string());
+        event.truncate_ok = false;
+        event.truncate_busy = true;
+        let failed = final_checkpoint_report(&event, true, None, page_size);
+        assert!(failed.passive_complete);
+        assert!(!failed.complete);
+        assert_eq!(failed.stalled, None);
+        assert_eq!(failed.backlog_frames, None);
+        assert_eq!(failed.backlog_bytes, None);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("wal_checkpoint(TRUNCATE): disk I/O error")
+        );
+    }
 
     #[test]
     fn reset_suppression_requires_unchanged_generation_and_no_frame_growth() {
