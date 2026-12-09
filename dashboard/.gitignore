@@ -1,0 +1,27 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js build output
+/.next/
+/out/
+
+# Production build artefacts
+/build/
+
+# Local environment (never commit real values)
+.env
+.env.*
+!.env.example
+
+# Logs and editor/OS noise
+*.log
+npm-debug.log*
+.DS_Store
+
+# Vercel metadata (not used for the self-hosted deployment, kept harmless)
+.vercel
+
+# TypeScript incremental state
+*.tsbuildinfo
