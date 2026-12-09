@@ -13,6 +13,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 use tracing::{debug, error};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_ROOM_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -580,27 +581,6 @@ impl UserSession {
                             continue;
                         }
 
-                        // Local rooms are not enabled: membership must be
-                        // checked before admission, and that path does not
-                        // exist yet. Never fall back to the remote minter for
-                        // the local authority project.
-                        if context
-                            .local_authority_for_project(&tenant_user_id_clone.project_id)
-                            .is_some()
-                        {
-                            let _ = ack_sender
-                                .send(ChatMessage::failed_message_ack(
-                                    client_message_id,
-                                    uuid::Uuid::nil(),
-                                    0,
-                                    "Room messages are not enabled for the local authority project",
-                                    false,
-                                    None,
-                                ))
-                                .await;
-                            continue;
-                        }
-
                         let key = match ClaimKey::room(
                             tenant_user_id_clone.project_id.clone(),
                             tenant_user_id_clone.user_id.clone(),
@@ -622,6 +602,59 @@ impl UserSession {
                                 continue;
                             }
                         };
+
+                        // Local room admission requires point-in-time live,
+                        // open-channel membership of this exact authenticated
+                        // tenant identity in the namespaced room actor. The
+                        // authorization round trip is bounded and fails closed;
+                        // it never falls back to the remote minter.
+                        if let Some(local) =
+                            context.local_authority_for_project(&tenant_user_id_clone.project_id)
+                        {
+                            let (respond_to, response) = oneshot::channel();
+                            let auth_msg = RouterMessage::AuthorizeLocalRoomAdmission {
+                                room_id: room_id.clone(),
+                                tenant_user_id: tenant_user_id_clone.clone(),
+                                respond_to,
+                            };
+
+                            let authorized = if router_sender_clone.try_send(auth_msg).is_err() {
+                                false
+                            } else {
+                                matches!(
+                                    tokio::time::timeout(LOCAL_ROOM_AUTH_TIMEOUT, response).await,
+                                    Ok(Ok(true))
+                                )
+                            };
+
+                            if !authorized {
+                                let _ = ack_sender
+                                    .send(ChatMessage::failed_message_ack(
+                                        client_message_id,
+                                        uuid::Uuid::nil(),
+                                        0,
+                                        "Local room admission denied: not a live member",
+                                        false,
+                                        None,
+                                    ))
+                                    .await;
+                                continue;
+                            }
+
+                            if let Err(e) = handlers::handle_local_room_message(
+                                local.clone(),
+                                room_id,
+                                from,
+                                content,
+                                client_message_id,
+                                context,
+                            )
+                            .await
+                            {
+                                error!("Failed to handle local room message: {}", e);
+                            }
+                            continue;
+                        }
 
                         let outcome = match context.claim(key, content.clone()).await {
                             Ok(outcome) => outcome,

@@ -271,6 +271,170 @@ pub async fn handle_local_direct_message(
     Ok(())
 }
 
+pub async fn handle_local_room_message(
+    local: Arc<LocalDirectAuthority>,
+    room_id: String,
+    from: TenantUserId,
+    content: String,
+    client_message_id: Uuid,
+    context: SessionMessagingContext<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Metrics::websocket_message_received();
+    let sender = context.tenant_user_id.clone();
+
+    if from != sender {
+        let _ = context
+            .ack_sender
+            .send(ChatMessage::failed_message_ack(
+                client_message_id,
+                Uuid::nil(),
+                0,
+                "User ID mismatch",
+                false,
+                None,
+            ))
+            .await;
+        return Ok(());
+    }
+
+    let outcome = match tokio::time::timeout(
+        LOCAL_ADMIT_TIMEOUT,
+        local.admit_room(
+            &sender.user_id,
+            &room_id,
+            client_message_id,
+            content.clone(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            Metrics::websocket_message_dropped("local_room_admission_failed");
+            let (reason, retryable) = local_admission_error(&error);
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    Uuid::nil(),
+                    0,
+                    reason,
+                    retryable,
+                    error_is_conflict(&error).then(|| reason.to_string()),
+                ))
+                .await;
+            return Ok(());
+        }
+        Err(_) => {
+            // The writer may still commit. The same client key resolves the
+            // exact canonical identity on retry; no different id is minted.
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    Uuid::nil(),
+                    0,
+                    "Local room admission deferred; retry with the same client_message_id",
+                    true,
+                    None,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+
+    let (admission, deduplicated) = match outcome {
+        crate::local_journal::AdmitOutcome::Accepted(admission) => (admission, false),
+        crate::local_journal::AdmitOutcome::Duplicate(admission) => (admission, true),
+    };
+
+    let identity = ClaimedIdentity {
+        message_id: Uuid::from_bytes(admission.server_message_id),
+        timestamp: admission.canonical_timestamp_ms,
+    };
+
+    // Only a fresh committed append fans out. The room actor applies the
+    // stricter live/open-channel membership check again at dispatch time.
+    if !deduplicated {
+        let live = RouterMessage::SendCommittedLocalMessage {
+            room_id,
+            from: sender,
+            content,
+            message_id: identity.message_id,
+            created_at: identity.timestamp,
+        };
+        if context.router_sender.try_send(live).is_err() {
+            Metrics::websocket_message_dropped("local_room_live_router_full");
+            debug!("Local room live fanout not enqueued");
+        }
+    }
+
+    let ack_permit = match context.ack_gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let _ = context
+                .ack_sender
+                .send(ChatMessage::failed_message_ack(
+                    client_message_id,
+                    identity.message_id,
+                    identity.timestamp,
+                    "Local room message is deferred; retry with the same client_message_id",
+                    true,
+                    None,
+                ))
+                .await;
+            return Ok(());
+        }
+    };
+
+    let ack_sender = context.ack_sender.clone();
+    let capabilities = context.capabilities();
+    tokio::spawn(async move {
+        let _ack_permit = ack_permit;
+        let settle = local
+            .wait_for_persisted(&admission, PERSIST_ACK_TIMEOUT)
+            .await;
+        let ack = match settle {
+            LocalSettleOutcome::Persisted => capabilities.message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                crate::chat::MessageStatus::Persisted,
+                deduplicated,
+                false,
+                None,
+            ),
+            LocalSettleOutcome::Quarantined => ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Local room message is quarantined",
+                false,
+                None,
+            ),
+            LocalSettleOutcome::Deferred => ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Local room message is deferred; retry with the same client_message_id",
+                true,
+                None,
+            ),
+            LocalSettleOutcome::Mismatch => ChatMessage::failed_message_ack(
+                client_message_id,
+                identity.message_id,
+                identity.timestamp,
+                "Local authority binding mismatch; operator intervention required",
+                false,
+                None,
+            ),
+        };
+        let _ = ack_sender.send(ack).await;
+    });
+
+    Ok(())
+}
+
 fn journal_error_is_conflict(error: &LocalJournalError) -> bool {
     matches!(
         error,

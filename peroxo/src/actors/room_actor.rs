@@ -35,6 +35,36 @@ pub enum RoomMessage {
         created_at: i64,
         respond_to: Option<oneshot::Sender<MessageAckResponse>>,
     },
+    /// Read-only authorization gate for a durable LOCAL room admission.
+    ///
+    /// This is answered from the same live membership map that
+    /// [`RoomMessage::SendMessage`] uses, so the caller must reach this actor
+    /// through the tenant-namespaced room key and must build `tenant_user_id`
+    /// from authenticated identity. Authorization is never by room id alone:
+    /// the map is keyed by the full `(project_id, user_id)` identity, and a
+    /// user from another project cannot be a member of this actor unless that
+    /// exact identity joined it.
+    ///
+    /// The response is immediate and carries no state. The caller owns the
+    /// bound (the router's room reply timeout) and must treat a channel error
+    /// or timeout as `false`; a committed authority must fail closed.
+    AuthorizeLocalAdmission {
+        tenant_user_id: TenantUserId,
+        respond_to: oneshot::Sender<bool>,
+    },
+    /// Best-effort live fanout for a room message already committed by the
+    /// local journal. It deliberately submits no legacy persistence work and
+    /// produces no acknowledgement: durability and the ack belong to the
+    /// journal, exactly as with the direct live-only path. Member validation
+    /// and fan-out are the same routines the legacy `SendMessage` path uses.
+    SendCommittedLocalMessage {
+        from: TenantUserId,
+        content: String,
+        /// Server canonical id returned by the journal admission.
+        message_id: Uuid,
+        /// Canonical admission timestamp, used verbatim for the live copy.
+        created_at: i64,
+    },
     GetMembers {
         respond_to: oneshot::Sender<Vec<TenantUserId>>,
     },
@@ -149,6 +179,20 @@ impl RoomActor {
                     respond_to,
                 );
             }
+            RoomMessage::AuthorizeLocalAdmission {
+                tenant_user_id,
+                respond_to,
+            } => {
+                self.handle_authorize_local_admission(tenant_user_id, respond_to);
+            }
+            RoomMessage::SendCommittedLocalMessage {
+                from,
+                content,
+                message_id,
+                created_at,
+            } => {
+                self.handle_send_committed_local_message(from, content, message_id, created_at);
+            }
             RoomMessage::GetMembers { respond_to } => {
                 let members: Vec<TenantUserId> = self.members.keys().cloned().collect();
                 let _ = respond_to.send(members);
@@ -187,6 +231,45 @@ impl RoomActor {
         }
     }
 
+    /// The exact live membership predicate used by the legacy send path. It is
+    /// lookup by the full tenant identity, never by the raw room id.
+    fn is_member(&self, tenant_user_id: &TenantUserId) -> bool {
+        self.members.contains_key(tenant_user_id)
+    }
+
+    /// The local-only membership gate: the exact live membership check, plus a
+    /// closed-sender rejection.
+    ///
+    /// Legacy `is_member` deliberately stays a plain `contains_key`, preserving
+    /// its existing behavior. This stricter predicate exists only for the new
+    /// local authorization and committed-live fan-out paths so a member whose
+    /// channel has closed but has not yet been swept is not authorized.
+    fn is_live_local_member(&self, tenant_user_id: &TenantUserId) -> bool {
+        self.members
+            .get(tenant_user_id)
+            .is_some_and(|sender| !sender.is_closed())
+    }
+
+    /// Bounded, side-effect-free answer for the local room admission gate.
+    ///
+    /// The caller (router/session) bounds the round trip and treats timeout or
+    /// channel failure as denial. No acknowledgement, persistence or fan-out
+    /// happens here.
+    fn handle_authorize_local_admission(
+        &self,
+        tenant_user_id: TenantUserId,
+        respond_to: oneshot::Sender<bool>,
+    ) {
+        let allowed = self.is_live_local_member(&tenant_user_id);
+        if !allowed {
+            debug!(
+                "User {} is not a live member of room {} (local admission denied)",
+                tenant_user_id, self.room_id
+            );
+        }
+        let _ = respond_to.send(allowed);
+    }
+
     fn handle_send_message(
         &self,
         from: TenantUserId,
@@ -203,7 +286,7 @@ impl RoomActor {
         // fan out a message. The router keys rooms by tenant, but it does not
         // prove the sender joined this room, so check the membership map
         // before reserving any persistence capacity.
-        if !self.members.contains_key(&from) {
+        if !self.is_member(&from) {
             crate::metrics::Metrics::websocket_message_dropped("room_sender_not_member");
             debug!("User {} is not a member of room {}", from, self.room_id);
 
@@ -246,6 +329,43 @@ impl RoomActor {
             }
         }
 
+        self.fan_out_room_message(from, content, message_id, created_at);
+    }
+
+    /// Live-only dispatch for a message the local journal already committed.
+    ///
+    /// The stricter local gate is applied again at dispatch time so a sender
+    /// whose channel closed between authorization and fan-out is not
+    /// broadcast to. There is no legacy persistence submission and no
+    /// acknowledgement: both belong to the committed local admission owned by
+    /// the session.
+    fn handle_send_committed_local_message(
+        &self,
+        from: TenantUserId,
+        content: String,
+        message_id: Uuid,
+        created_at: i64,
+    ) {
+        if !self.is_live_local_member(&from) {
+            crate::metrics::Metrics::websocket_message_dropped("room_sender_not_member");
+            debug!(
+                "Committed local room message from non-live-member {} dropped for room {}",
+                from, self.room_id
+            );
+            return;
+        }
+
+        self.fan_out_room_message(from, content, message_id, created_at);
+    }
+
+    /// The single room fan-out shared by the legacy and committed-local paths.
+    fn fan_out_room_message(
+        &self,
+        from: TenantUserId,
+        content: String,
+        message_id: Uuid,
+        created_at: i64,
+    ) {
         let message = ChatMessage::RoomMessage {
             room_id: self.room_id.clone(),
             from,

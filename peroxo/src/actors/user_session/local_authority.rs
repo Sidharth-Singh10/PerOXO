@@ -52,7 +52,7 @@ use crate::local_journal::{
     AdmissionRequest, AdmitOutcome, CloseReport, DEFAULT_COMMAND_CAPACITY, JournalConfig,
     JournalError, LocalJournalError, LocalJournalHandle, MAX_COMMAND_CAPACITY,
 };
-use sqlite_journal::journal::{Admission, KIND_DIRECT};
+use sqlite_journal::journal::{Admission, KIND_DIRECT, KIND_ROOM};
 use sqlite_journal::schema::{STATE_PERSISTED, STATE_PUBLISHED, STATE_QUARANTINED};
 use uuid::Uuid;
 
@@ -511,6 +511,35 @@ impl LocalDirectAuthority {
             .shutdown()
             .await
             .map_err(LocalAuthorityOpenError::from_local_journal)
+    }
+
+    /// Admit one ROOM message after the router has confirmed point-in-time
+    /// live membership for the exact authenticated tenant identity.
+    pub async fn admit_room(
+        &self,
+        sender_id: &str,
+        room_id: &str,
+        client_message_id: Uuid,
+        content: String,
+    ) -> Result<AdmitOutcome, LocalDirectAdmissionError> {
+        if !self.is_healthy() {
+            return Err(LocalDirectAdmissionError::Fenced);
+        }
+
+        self.journal
+            .admit(AdmissionRequest {
+                project_id: self.project_id.clone(),
+                sender_id: sender_id.to_string(),
+                destination_id: room_id.to_string(),
+                kind: KIND_ROOM,
+                client_message_id: *client_message_id.as_bytes(),
+                tick_100ns: 0,
+                received_at_ms: now_ms(),
+                content: content.into_bytes(),
+                payload_fingerprint: None,
+            })
+            .await
+            .map_err(LocalDirectAdmissionError::Journal)
     }
 
     /// Wait for the exact journal row to reach persisted (2) or published (3).

@@ -55,6 +55,24 @@ pub enum RouterMessage {
         created_at: i64,
         queued_at: std::time::Instant,
     },
+    /// Bounded, read-only authorization for a LOCAL room admission. The
+    /// router resolves the tenant-namespaced room and forwards to its live
+    /// membership map. A missing room, full mailbox or timeout is denial.
+    AuthorizeLocalRoomAdmission {
+        room_id: String,
+        tenant_user_id: TenantUserId,
+        respond_to: oneshot::Sender<bool>,
+    },
+    /// Best-effort live fanout for a room message already committed by the
+    /// local journal. The room actor rechecks open membership and must not
+    /// submit legacy scheduler persistence.
+    SendCommittedLocalMessage {
+        room_id: String,
+        from: TenantUserId,
+        content: String,
+        message_id: uuid::Uuid,
+        created_at: i64,
+    },
     GetOnlineUsers {
         respond_to: oneshot::Sender<Vec<TenantUserId>>,
     },

@@ -22,6 +22,12 @@ fn ns_room(project_id: &str, room_id: &str) -> String {
     format!("{}:{room_id}", project_id)
 }
 
+fn deny_local_room_authorization(returned: RoomMessage) {
+    if let RoomMessage::AuthorizeLocalAdmission { respond_to, .. } = returned {
+        let _ = respond_to.send(false);
+    }
+}
+
 #[cfg(any(feature = "mongo_db", feature = "persistence"))]
 use crate::chat::PaginatedMessagesResponse;
 
@@ -224,6 +230,73 @@ impl MessageRouter {
         }
 
         delivery_outcome
+    }
+
+    /// Read-only local room authorization. The router is the only holder of
+    /// the tenant-namespaced room registry, so the caller sends one bounded
+    /// oneshot here; this method forwards with `try_send` and denies on a
+    /// missing/full/closed room mailbox. It never creates a room.
+    pub(crate) async fn handle_authorize_local_room_admission(
+        &self,
+        room_id: String,
+        tenant_user_id: TenantUserId,
+        respond_to: oneshot::Sender<bool>,
+    ) {
+        let room_key = ns_room(&tenant_user_id.project_id, &room_id);
+        let Some(room_sender) = self.rooms.get(&room_key) else {
+            let _ = respond_to.send(false);
+            return;
+        };
+
+        let message = RoomMessage::AuthorizeLocalAdmission {
+            tenant_user_id,
+            respond_to,
+        };
+        match room_sender.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(returned))
+            | Err(mpsc::error::TrySendError::Closed(returned)) => {
+                deny_local_room_authorization(returned);
+            }
+        }
+    }
+
+    /// Best-effort live fanout for a locally committed room message. It never
+    /// creates a room, never submits legacy persistence and never waits.
+    pub(crate) async fn handle_send_committed_local_message(
+        &self,
+        room_id: String,
+        from: TenantUserId,
+        content: String,
+        message_id: uuid::Uuid,
+        created_at: i64,
+    ) {
+        let room_key = ns_room(&from.project_id, &room_id);
+        let Some(room_sender) = self.rooms.get(&room_key) else {
+            debug!("Room {} not found for committed local fanout", room_key);
+            return;
+        };
+
+        let message = RoomMessage::SendCommittedLocalMessage {
+            from,
+            content,
+            message_id,
+            created_at,
+        };
+        match room_sender.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                crate::metrics::Metrics::websocket_message_dropped("room_mailbox_full");
+                debug!("Room {} mailbox full; dropping local live fanout", room_key);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                crate::metrics::Metrics::websocket_message_dropped("room_mailbox_closed");
+                debug!(
+                    "Room {} mailbox closed; dropping local live fanout",
+                    room_key
+                );
+            }
+        }
     }
 
     #[cfg(any(feature = "mongo_db", feature = "persistence"))]

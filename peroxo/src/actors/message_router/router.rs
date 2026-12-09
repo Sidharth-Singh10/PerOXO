@@ -103,6 +103,34 @@ impl MessageRouter {
                     self.handle_direct_message_live(from, to, content, message_id, created_at)
                         .await;
                 }
+                RouterMessage::AuthorizeLocalRoomAdmission {
+                    room_id,
+                    tenant_user_id,
+                    respond_to,
+                } => {
+                    self.handle_authorize_local_room_admission(
+                        room_id,
+                        tenant_user_id,
+                        respond_to,
+                    )
+                    .await;
+                }
+                RouterMessage::SendCommittedLocalMessage {
+                    room_id,
+                    from,
+                    content,
+                    message_id,
+                    created_at,
+                } => {
+                    self.handle_send_committed_local_message(
+                        room_id,
+                        from,
+                        content,
+                        message_id,
+                        created_at,
+                    )
+                    .await;
+                }
                 RouterMessage::GetOnlineUsers { respond_to } => {
                     let _ = respond_to.send(self.online_users.clone());
                 }
