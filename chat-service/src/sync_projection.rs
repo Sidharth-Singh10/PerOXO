@@ -139,10 +139,6 @@ impl StreamKey {
     }
 
     /// Builds a room stream.
-    ///
-    /// Reserved for the next slice: this service exposes no room-sync RPC yet,
-    /// so no caller constructs a room stream.
-    #[allow(dead_code)]
     pub fn room(epoch: i64, project_id: &str, room_id: &str) -> Result<Self, ProjectionError> {
         let bytes = encode_stream_key(project_id, StreamKind::Room, room_id, "")?;
         Ok(Self {

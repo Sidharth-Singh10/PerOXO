@@ -281,6 +281,45 @@ pub async fn fetch_paginated_messages(
     Ok(messages)
 }
 
+/// Reads one already-persisted canonical room message by exact id.
+///
+/// The P2 room publisher uses this as its only source of projection content:
+/// a batch entry supplies a dense position, sender and identity, never body
+/// text or a timestamp. Missing, foreign, or mismatched rows are handled by
+/// the caller (the canonical room row must already exist before projection).
+pub async fn fetch_room_message_by_id(
+    session: &Session,
+    project_id: &str,
+    room_id: &str,
+    message_id: Uuid,
+) -> Result<Option<DbRoomMessage>, Box<dyn std::error::Error + Send + Sync>> {
+    let result = session
+        .query_unpaged(
+            "SELECT sender_id, content, created_at, client_message_id \
+             FROM affinity.room_messages \
+             WHERE project_id = ? AND room_id = ? AND message_id = ?",
+            (project_id, room_id, CqlTimeuuid::from(message_id)),
+        )
+        .await?;
+
+    let rows_result = result.into_rows_result()?;
+    let mut rows = rows_result.rows::<(String, String, CqlTimestamp, Option<Uuid>)>()?;
+
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+
+    let (sender_id, content, created_at, client_message_id) = row?;
+    Ok(Some(DbRoomMessage {
+        room_id: room_id.to_string(),
+        message_id,
+        sender_id,
+        content,
+        created_at,
+        client_message_id,
+    }))
+}
+
 pub async fn fetch_paginated_room_messages(
     session: &Session,
     project_id: &str,

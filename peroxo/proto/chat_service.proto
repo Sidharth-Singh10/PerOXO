@@ -94,6 +94,27 @@ service ChatService {
   rpc ReadDirectSync(ReadDirectSyncRequest)
   returns (ReadDirectSyncResponse);
 
+  // Private authority-only publication of the room P2 sync projection.
+  //
+  // Same dedicated `x-authority-credential` and configured authority project
+  // as the direct RPCs. The batch carries dense positions, sender ids and
+  // canonical room-message ids only; the server reads each already-persisted
+  // `room_messages` row from the exact project/room partition itself. This
+  // RPC asserts no room ACL: the gateway's live membership check is the access
+  // gate for reads.
+  rpc PublishRoomSync(PublishRoomSyncRequest)
+  returns (PublishRoomSyncResponse);
+
+  // Private gateway read of the room P2 sync projection.
+  //
+  // The gateway MUST check exact current live room membership before calling;
+  // this service has no durable room-membership source and makes no ACL claim.
+  // The same dedicated authority credential and configured project are
+  // required, and the cursor is bound to the exact dataset epoch and room.
+  // A missing/inconsistent projection fails closed.
+  rpc ReadRoomSync(ReadRoomSyncRequest)
+  returns (ReadRoomSyncResponse);
+
 }
 
 message WriteDMRequest {
@@ -453,4 +474,55 @@ message ReadDirectSyncResponse {
   bytes                  next_cursor = 2;
   // True while more published rows exist beyond next_cursor.
   bool                   has_more    = 3;
+}
+
+// One dense room-stream position and the canonical identity the publisher
+// asserts for it. Room body text and timestamps are deliberately absent: the
+// server reads them from the persisted canonical row.
+message RoomSyncBatchEntry {
+  int64  stream_seq = 1;
+  string sender_id  = 2;
+  // RFC 4122 v1 (time) UUID of the already-persisted room message.
+  string message_id = 3;
+}
+
+message PublishRoomSyncRequest {
+  string project_id    = 1;
+  // Dataset epoch; part of the projection stream identity.
+  int64  dataset_epoch = 2;
+  // Exact typed room stream. The batch must not mix rooms.
+  string room_id       = 3;
+  // Bounded contiguous batch for this room, starting at the caller's durable
+  // local published head + 1. Covered retries are accepted for verification.
+  repeated RoomSyncBatchEntry batch = 4;
+}
+
+message PublishRoomSyncResponse {
+  // The room stream's published head after this call. A covered retry returns
+  // the current remote head; the caller must not advance its durable local
+  // head beyond the effects-complete range it has actually verified.
+  int64 published_through_seq = 1;
+}
+
+message ReadRoomSyncRequest {
+  string project_id     = 1;
+  int64  dataset_epoch  = 2;
+  // Authenticated caller from the gateway session. The gateway has already
+  // checked exact current live room membership; this service cannot do so.
+  string caller_user_id = 3;
+  string room_id        = 4;
+  // Opaque, versioned, exact epoch+room-bound cursor. Empty starts at 0.
+  bytes  cursor         = 5;
+  // Maximum rows to return. 0 selects the server's bounded default.
+  int32  limit          = 6;
+}
+
+message ReadRoomSyncResponse {
+  // Ordered by dense stream position. The cursor advances only through the
+  // rows actually delivered in this response.
+  repeated RoomMessage messages    = 1;
+  // Cursor bound to the same dataset epoch and exact room stream.
+  bytes                next_cursor = 2;
+  // True while more published rows exist beyond next_cursor.
+  bool                 has_more    = 3;
 }

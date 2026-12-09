@@ -1624,6 +1624,20 @@ mod tests {
         ) -> Result<Response<crate::ReadDirectSyncResponse>, Status> {
             Err(Status::unimplemented("fake"))
         }
+
+        async fn publish_room_sync(
+            &self,
+            _request: Request<crate::PublishRoomSyncRequest>,
+        ) -> Result<Response<crate::PublishRoomSyncResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn read_room_sync(
+            &self,
+            _request: Request<crate::ReadRoomSyncRequest>,
+        ) -> Result<Response<crate::ReadRoomSyncResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
     }
 
     /// A v1 id whose embedded time is `millis` (+ `extra_100ns`), so ordering

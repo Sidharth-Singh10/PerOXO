@@ -20,9 +20,13 @@ use crate::chat_service::MirrorClaimIdentityRequest;
 use crate::chat_service::MirrorClaimIdentityResponse;
 use crate::chat_service::PublishDirectSyncRequest;
 use crate::chat_service::PublishDirectSyncResponse;
+use crate::chat_service::PublishRoomSyncRequest;
+use crate::chat_service::PublishRoomSyncResponse;
 use crate::chat_service::ReadCursor as ProtoReadCursor;
 use crate::chat_service::ReadDirectSyncRequest;
 use crate::chat_service::ReadDirectSyncResponse;
+use crate::chat_service::ReadRoomSyncRequest;
+use crate::chat_service::ReadRoomSyncResponse;
 use crate::chat_service::RoomMessage;
 use crate::chat_service::SyncMessagesRequest;
 use crate::chat_service::SyncMessagesResponse;
@@ -43,6 +47,7 @@ use crate::queries::fetch_messages_after;
 use crate::queries::fetch_paginated_room_messages;
 use crate::queries::fetch_read_cursors;
 use crate::queries::fetch_read_receipt_target;
+use crate::queries::fetch_room_message_by_id;
 use crate::queries::getsert_conversation_id;
 use crate::queries::message_write_timestamp;
 use crate::queries::ms_from_timeuuid;
@@ -650,6 +655,17 @@ fn projected_message_to_proto(message: ProjectedMessage) -> crate::chat_service:
     }
 }
 
+fn projected_room_message_to_proto(message: ProjectedMessage) -> RoomMessage {
+    RoomMessage {
+        room_id: message.conversation_id,
+        message_id: message.message_id.to_string(),
+        sender_id: message.sender_id,
+        content: message.message_text,
+        created_at: message.created_at.0,
+        client_message_id: proto_client_message_id(message.client_message_id),
+    }
+}
+
 /// Maps a publication failure onto the private RPC's status surface.
 ///
 /// Conflicts and missing dense positions are permanent for this batch; an
@@ -660,15 +676,15 @@ fn publish_projection_status(context: &str, error: ProjectionError) -> Status {
         ProjectionError::Backend(error) => backend_status(context, &*error),
         ProjectionError::InvalidStream(detail) | ProjectionError::InvalidBatch(detail) => {
             tracing::warn!(detail = %detail, "{context}");
-            Status::invalid_argument("direct sync batch is not valid")
+            Status::invalid_argument("sync publication batch is not valid")
         }
         ProjectionError::Indeterminate(detail) => {
             tracing::warn!(detail = %detail, "{context}");
-            Status::unavailable("direct sync projection is indeterminate; retry")
+            Status::unavailable("sync projection is indeterminate; retry")
         }
         other => {
             tracing::error!(error = ?other, "{context}");
-            Status::failed_precondition("direct sync projection is inconsistent")
+            Status::failed_precondition("sync projection is inconsistent")
         }
     }
 }
@@ -679,11 +695,11 @@ fn read_projection_status(context: &str, error: ProjectionError) -> Status {
         ProjectionError::Backend(error) => backend_status(context, &*error),
         ProjectionError::Indeterminate(detail) => {
             tracing::warn!(detail = %detail, "{context}");
-            Status::unavailable("direct sync projection is indeterminate; retry")
+            Status::unavailable("sync projection is indeterminate; retry")
         }
         other => {
             tracing::error!(error = ?other, "{context}");
-            Status::failed_precondition("direct sync projection is unavailable or inconsistent")
+            Status::failed_precondition("sync projection is unavailable or inconsistent")
         }
     }
 }
@@ -2328,6 +2344,266 @@ impl ChatService for ChatServiceImpl {
             .map_err(|e| read_projection_status("encode direct sync cursor failed", e))?;
 
         Ok(Response::new(ReadDirectSyncResponse {
+            messages,
+            next_cursor,
+            has_more: page.has_more,
+        }))
+    }
+
+    async fn publish_room_sync(
+        &self,
+        request: Request<PublishRoomSyncRequest>,
+    ) -> Result<Response<PublishRoomSyncResponse>, Status> {
+        let authority = self.authorize_authority(&request)?;
+        let projection = self.sync_projection()?;
+        let req = request.into_inner();
+
+        if !authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "project is not the enrolled authority scope",
+            ));
+        }
+        if !within_id_bound(&req.project_id) || !within_id_bound(&req.room_id) {
+            return Err(Status::invalid_argument(
+                "project_id and room_id are required",
+            ));
+        }
+        if req.dataset_epoch < 0 {
+            return Err(Status::invalid_argument(
+                "dataset_epoch must be non-negative",
+            ));
+        }
+        if req.batch.is_empty() {
+            return Err(Status::invalid_argument("batch must not be empty"));
+        }
+        if req.batch.len() > MAX_PUBLISH_BATCH_ROWS {
+            return Err(Status::invalid_argument(format!(
+                "batch exceeds the maximum of {MAX_PUBLISH_BATCH_ROWS} rows"
+            )));
+        }
+
+        // The top-level room_id fixes the typed stream. Batch entries may have
+        // different senders, but no entry can name another room or body.
+        let mut entries = Vec::with_capacity(req.batch.len());
+        let mut seen_message_ids = std::collections::HashSet::with_capacity(req.batch.len());
+        let mut previous_seq: Option<i64> = None;
+        for entry in &req.batch {
+            if !within_id_bound(&entry.sender_id) {
+                return Err(Status::invalid_argument("sender_id is required"));
+            }
+            if entry.stream_seq <= 0 {
+                return Err(Status::invalid_argument(
+                    "stream_seq must be a positive dense position",
+                ));
+            }
+            if let Some(previous) = previous_seq {
+                let expected = previous.checked_add(1).ok_or_else(|| {
+                    Status::invalid_argument("stream_seq is at the sequence ceiling")
+                })?;
+                if entry.stream_seq != expected {
+                    return Err(Status::invalid_argument(
+                        "batch stream_seq values must be contiguous and increasing",
+                    ));
+                }
+            }
+
+            let message_id = if !within_id_bound(&entry.message_id) {
+                return Err(Status::invalid_argument("message_id is required"));
+            } else {
+                Uuid::parse_str(&entry.message_id)
+                    .map_err(|_| Status::invalid_argument("message_id must be a UUID"))?
+            };
+            if !is_timeuuid(message_id) {
+                return Err(Status::invalid_argument(
+                    "message_id must be an RFC 4122 v1 (time) UUID",
+                ));
+            }
+            if !seen_message_ids.insert(message_id) {
+                return Err(Status::invalid_argument(
+                    "batch must not repeat a canonical message id",
+                ));
+            }
+
+            previous_seq = Some(entry.stream_seq);
+            entries.push((entry.stream_seq, entry.sender_id.clone(), message_id));
+        }
+
+        // The only body/identity proof is the persisted room_messages row in
+        // the exact project/room partition. No room ACL is evaluated here.
+        let mut batch = Vec::with_capacity(entries.len());
+        for (stream_seq, sender_id, message_id) in entries {
+            let stored =
+                fetch_room_message_by_id(&self.session, &req.project_id, &req.room_id, message_id)
+                    .await
+                    .map_err(|e| backend_status("canonical room message lookup failed", &*e))?
+                    .ok_or_else(|| {
+                        Status::unavailable("canonical room message is not visible yet")
+                    })?;
+
+            if stored.message_id != message_id
+                || stored.room_id != req.room_id
+                || stored.sender_id != sender_id
+            {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    room_id = %req.room_id,
+                    stream_seq,
+                    message_id = %message_id,
+                    requested_sender = %sender_id,
+                    stored_sender = %stored.sender_id,
+                    "refusing room sync publish: canonical row does not match the room/sender/id"
+                );
+                return Err(Status::failed_precondition(
+                    "stored canonical room row does not match the requested room, sender and id",
+                ));
+            }
+
+            batch.push(ProjectedMessage {
+                seq: stream_seq,
+                conversation_id: req.room_id.clone(),
+                message_id: stored.message_id,
+                sender_id: stored.sender_id,
+                // Room projection rows carry no second participant.
+                recipient_id: String::new(),
+                message_text: stored.content,
+                created_at: stored.created_at,
+                client_message_id: stored.client_message_id,
+            });
+        }
+
+        let stream = StreamKey::room(req.dataset_epoch, &req.project_id, &req.room_id)
+            .map_err(|e| publish_projection_status("invalid room sync stream", e))?;
+
+        match projection.read_head(&stream).await {
+            Ok(None) => match projection.create_zero_head(&stream, 0).await {
+                Ok(_) | Err(ProjectionError::HeadConflict { .. }) => {}
+                Err(error) => {
+                    return Err(publish_projection_status(
+                        "could not create room sync head",
+                        error,
+                    ));
+                }
+            },
+            Ok(Some(_)) => {}
+            Err(error) => {
+                return Err(publish_projection_status(
+                    "could not read room sync head",
+                    error,
+                ));
+            }
+        }
+
+        let published = projection
+            .publish_interval(&stream, &batch)
+            .await
+            .map_err(|e| publish_projection_status("publish room sync projection failed", e))?;
+
+        Ok(Response::new(PublishRoomSyncResponse {
+            published_through_seq: published.published_seq,
+        }))
+    }
+
+    async fn read_room_sync(
+        &self,
+        request: Request<ReadRoomSyncRequest>,
+    ) -> Result<Response<ReadRoomSyncResponse>, Status> {
+        let authority = self.authorize_authority(&request)?;
+        let projection = self.sync_projection()?;
+        let req = request.into_inner();
+
+        if !authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "project is not the enrolled authority scope",
+            ));
+        }
+        if !within_id_bound(&req.project_id)
+            || !within_id_bound(&req.caller_user_id)
+            || !within_id_bound(&req.room_id)
+        {
+            return Err(Status::invalid_argument(
+                "project_id, caller_user_id and room_id are required",
+            ));
+        }
+        if req.dataset_epoch < 0 {
+            return Err(Status::invalid_argument(
+                "dataset_epoch must be non-negative",
+            ));
+        }
+
+        // The gateway has already checked exact current live room membership.
+        // This service binds the read to the exact typed room stream; it does
+        // not evaluate or claim a durable room ACL.
+        let stream = StreamKey::room(req.dataset_epoch, &req.project_id, &req.room_id)
+            .map_err(|e| read_projection_status("invalid room sync stream", e))?;
+
+        let start_seq = if req.cursor.is_empty() {
+            0
+        } else {
+            if req.cursor.len() > MAX_SYNC_CURSOR_BYTES {
+                return Err(Status::failed_precondition(
+                    "sync cursor is too large for this stream",
+                ));
+            }
+            let cursor = decode_sync_cursor(&req.cursor)
+                .map_err(|e| read_projection_status("invalid room sync cursor", e))?;
+
+            let cursor_stream = StreamKey::decode(cursor.epoch, &cursor.stream_key)
+                .map_err(|e| read_projection_status("invalid room sync cursor stream", e))?;
+
+            if cursor.epoch != req.dataset_epoch
+                || cursor.stream_kind != stream.kind()
+                || cursor_stream != stream
+            {
+                return Err(Status::failed_precondition(
+                    "sync cursor does not belong to this dataset epoch and exact room",
+                ));
+            }
+            cursor.seq
+        };
+
+        let row_limit = if req.limit <= 0 {
+            MAX_PAGE_ROWS
+        } else {
+            (req.limit as usize).min(MAX_PAGE_ROWS)
+        };
+
+        let page = projection
+            .read_page(&stream, start_seq, row_limit, MAX_BUCKETS_PER_PAGE)
+            .await
+            .map_err(|e| read_projection_status("read room sync projection failed", e))?;
+
+        // The partition key already binds the exact room, but fail closed on a
+        // row that does not carry the expected room-only shape.
+        for row in &page.rows {
+            if row.conversation_id != req.room_id
+                || !row.recipient_id.is_empty()
+                || !within_id_bound(&row.sender_id)
+            {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    room_id = %req.room_id,
+                    stream_seq = row.seq,
+                    conversation_id = %row.conversation_id,
+                    sender_id = %row.sender_id,
+                    recipient_id = %row.recipient_id,
+                    "refusing room sync read: projected row is inconsistent"
+                );
+                return Err(Status::failed_precondition(
+                    "room sync projection contains an inconsistent row",
+                ));
+            }
+        }
+
+        let messages: Vec<RoomMessage> = page
+            .rows
+            .into_iter()
+            .map(projected_room_message_to_proto)
+            .collect();
+
+        let next_cursor = encode_sync_cursor(&stream, page.next_seq)
+            .map_err(|e| read_projection_status("encode room sync cursor failed", e))?;
+
+        Ok(Response::new(ReadRoomSyncResponse {
             messages,
             next_cursor,
             has_more: page.has_more,
