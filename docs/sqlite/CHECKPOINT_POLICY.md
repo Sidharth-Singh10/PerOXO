@@ -92,6 +92,25 @@ same policy previously reached 48.6 MB with 11 starved attempts. This is not acc
 no sustained run and no crash campaign were performed, no gate or numeric threshold changed, and
 `frames_appended` is observational and a lower bound, not M-18 certification.
 
+**Revision 10 (2026-12-09, pre-run policy consistency correction; no numeric change).** Reconciled
+this policy with the implemented reset handoff and suppression semantics, and with the machine
+policy in `EVALUATION_GATES.json`. A RESTART is suppressed only when the WAL-header salt generation
+is unchanged **and** the live cycle gained no frames; an unknown or older generation never
+suppresses, same-generation appends rearm the attempt, and a successful TRUNCATE clears the
+watermark. The handoff that precedes an attempt is one bounded writer gap limited by the existing
+`writer_busy_timeout_ms`, condition-variable based (no polling, no fixed sleep), closed on shutdown,
+falling back to the configured busy budget when the writer does not park, and never waited on by
+settlement or reclamation. These semantics were introduced by revision 9 and this revision only
+records them; no approved numeric threshold or condition is changed. `frames_appended` is an
+observational lower bound only, not a pass criterion and not M-18 certification, and the reset-count
+inequality remains unproven until sustained validation establishes it. The canonical warmup remains
+**30 s**; a newer preregistration that requires a **longer** warmup is obeyed, and the prior fixed
+60 s harness floor was an implementation/policy mismatch, not a policy change. The core
+configuration now carries the 128 MiB completion / 640 MiB total reserve, but M-16 remains
+**unverified**: no bounded outstanding-work cost model has been computed, configuration is not
+proof, and no computed bound is claimed. No gate is passed, and no freeze, campaign approval, or
+acceptance is implied.
+
 This policy replaces the draft defaults (250 ms PASSIVE, physical soft 16 MiB, physical hard
 128 MiB, RESTART at soft). Those defaults were wrong for three reasons: they used **physical WAL
 file size** as a backlog signal even though SQLite reuses the file; they issued **RESTART on every
@@ -202,7 +221,7 @@ edited after observed numbers. Page size is 4096 bytes.
 | Checkpoint busy timeout | 100 ms | Short, bounded. PASSIVE ignores it; FULL/RESTART/TRUNCATE use it. |
 | Writer busy timeout | 50 ms | Two attempts maximum, then typed backpressure. |
 | FULL escalation | ≤ 1 per 10 s | Only under sustained logical starvation, bounded busy wait. |
-| RESTART | 1 per WAL cycle, after complete PASSIVE | Logical-soft reset; salt generation suppresses repeats; busy retried next cadence. |
+| RESTART | 1 per WAL cycle, after complete PASSIVE | Logical-soft reset; suppressed only on an unchanged salt generation with no live-cycle frame growth; same-generation appends rearm; busy retried next cadence. |
 | Cadence/event retention | ring of 20 000 events | Prevents unbounded harness memory. |
 
 ### 4.2 Rules
@@ -218,7 +237,12 @@ edited after observed numbers. Page size is 4096 bytes.
 - **P3 — Logical soft is a controlled reset trigger.** When a PASSIVE is complete (`busy=0`,
   `done>=log`) and `log_frames * page_size >= physical_soft` (64 MiB), issue **one** RESTART with
   the 100 ms checkpoint busy timeout. RESTART is one per WAL cycle; WAL-header salt generation
-  suppresses repeats on an unchanged generation. Do not restart on backlog soft alone or on file
+  suppresses a repeat only when the generation is unchanged **and** the live cycle gained no frames.
+  An unknown or older generation never suppresses, and same-generation appends rearm the attempt.
+  Before the attempt the checkpoint asks the local writer for one bounded gap (`ResetHandoff`); that
+  wait is limited by `writer_busy_timeout_ms`, is condition-variable based (no polling, no fixed
+  sleep), is closed on shutdown, and is never waited on by settlement or reclamation. An external
+  reader or writer still produces an honest Busy. Do not restart on backlog soft alone or on file
   high-water alone. A busy RESTART increments `reset_busy` and retries on the next
   cadence. Reset may briefly stall the writer/readers; that stall is measured in the checkpoint p99
   cohort, not assumed free.
@@ -332,10 +356,12 @@ This is not a claim that completion always succeeds. Other disk consumers, files
 power loss are outside the reserve's assumptions. On a typed full condition, accepted work is
 retained and retryable after space resumes; it is never discarded.
 
-**Pre-freeze implementation check.** The current core config still carries 16 MiB completion /
-528 MiB total. It must be set to the frozen 128 MiB completion / 640 MiB total and validate the
-retained-envelope/outstanding-charge coupling before acceptance; otherwise the run is invalid. This
-is an implementation-match check, not a numeric relaxation.
+**Pre-freeze implementation check.** The core config now carries the 128 MiB completion / 640 MiB
+total reserve, so it matches the preregistered values. That configuration is **not** proof: the
+bounded outstanding-work cost model is still unverified (M-16), no computed bound is claimed, and
+the retained-envelope/outstanding-charge coupling must still be validated before acceptance.
+Setting the configured values does not establish the model, and a configuration match alone does
+not make the run valid. This is an implementation-match check, not a numeric relaxation.
 
 Admission requires:
 
@@ -422,7 +448,9 @@ envelopes remain in the retained-envelope bound.
 - **Required offered rate:** **1000 admissions/s**. This is the user mandate for the campaign; it
   is **not** an owner-approved design target beyond 1000/s. Any higher rate needs separate owner
   approval.
-- **Warmup:** 30 s, excluded from percentiles.
+- **Warmup:** 30 s canonical, excluded from percentiles. A newer preregistration may require a
+  **longer** warmup, in which case the stricter value is obeyed; the prior fixed 60 s harness floor
+  was an implementation/policy mismatch and is not a changed policy value.
 - **Measurement:** at least **1800 s** (30 min) in one balanced run at the frozen configuration.
 - **Config exploration:** if variants are compared, run **3 short repetitions** (for example
   120–300 s), interleaved and randomized, and use them only to choose the variant. They are
@@ -563,10 +591,15 @@ The acceptance cell must include, in the same run or in preregistered companion 
   `reset_ok > 0`; zero STORAGE_CAP and zero WalPressure rejects in the healthy balanced workload;
   physical-pressure passes only when live reset was impossible; a retained file high-water below
   logical hard must not reject admission; reset count ≤ `ceil(logical WAL bytes written / 64 MiB) +
-  2`; no repeated reset on an unchanged WAL salt generation; reset throughput is not per-pass;
-  `reset_attempts/ok/busy`, `truncate_attempts/ok/busy`, and `physical_pressure_passes` reported;
-  reset stalls in checkpoint p99. `journal_size_limit` remains a hint. Post-patch validation is
-  pending; the aborted baseline is not acceptance.
+  2`; no repeated reset on an unchanged WAL salt generation **with no live-cycle frame growth**
+  (same-generation appends rearm; an unknown or older generation never suppresses); a RESTART is
+  preceded by one bounded `ResetHandoff` gap limited by `writer_busy_timeout_ms`, and settlement or
+  reclamation never waits on it; reset throughput is not per-pass; `reset_attempts/ok/busy`,
+  `truncate_attempts/ok/busy`, and `physical_pressure_passes` reported; reset stalls in checkpoint
+  p99. `frames_appended` is an observational lower bound only: it is not a pass criterion and does
+  not certify this gate. The reset-count inequality remains a **requirement whose proof is still
+  missing**; no sustained run has established it. `journal_size_limit` remains a hint. Post-patch
+  validation is pending; the aborted baseline is not acceptance and no gate is passed.
 
 **Provisional (engineering assessments; report met/missed; not owner product guarantees):**
 
@@ -664,8 +697,9 @@ diagnostics and differ, and there is no per-cell binary binding. Stage 0.5 is th
 not reopen the SQLite decision, and no campaign measurements have run.
 
 Freeze the manifest and the gate file before the run. **Do not revise the policy or targets after
-observing numbers.** Revision 4 is the approved candidate threshold basis; no further threshold
-change is permitted without a lead request. A failed campaign opens a new campaign with a new ID, a
+observing numbers.** Revision 4 remains the approved candidate threshold basis; revisions 5–10
+changed no approved numeric threshold, and no further threshold change is permitted without a lead
+request. A failed campaign opens a new campaign with a new ID, a
 new frozen hash, and a written rationale; the old result stays as recorded.
 
 ---
@@ -769,7 +803,8 @@ approval or reconciliation record. They are not pass criteria and they do not re
 - **L-15** — Storage acceptance is not integrated production readiness. G-AUTHORITY, G-SYNC, G-SECURITY and G-ACTOR remain separate integration gates; they do not require implementation during Phase A-C, but no storage pass authorizes integrated production.
 - **L-16** — The reserve covers a bounded accepted-unsettled set, not one completion batch, and is not proof that completion always succeeds. External disk consumers, filesystem failure and power loss are outside its assumptions. On a typed full condition, accepted work is retained and retryable after space resumes; it is never discarded.
 - **L-17** — Physical WAL reset by RESTART or TRUNCATE may briefly stall the writer and readers. That stall is measured in the checkpoint p99 cohort, not assumed free. A completed PASSIVE does not by itself bound the WAL under continuous writes; the reset trigger and post-patch validation are required. The aborted baseline is not acceptance evidence.
-- **L-18** — Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed by WAL-header salt generation, not one per checkpoint pass.
+- **L-18** — Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed only by an unchanged WAL-header salt generation with no live-cycle frame growth, not one per checkpoint pass; same-generation appends rearm, and unknown or older generations never suppress.
+- **L-19** — Reset suppression is a trigger-deduplication rule, not a proof of a reset bound. The bounded `ResetHandoff` before an attempt (limited by writer_busy_timeout_ms, condition-variable based, closed on shutdown, never waited on by settlement/reclamation) does not by itself bound the reset count either. `frames_appended` is an observational lower bound and is not a pass criterion or M-18 certification; the reset-count inequality and the physical WAL ceiling remain requirements whose proof is still missing until sustained validation establishes them.
 
 ---
 
@@ -785,6 +820,8 @@ remains revision 2. They do not loosen latency or correctness criteria.
 - **CL-05** (P-03) — P-03 success is a successful resolve: duplicates count as successes, separately from novel throughput. With the fixture's 2% retries, 980 novel/s is not a 99.5% failure; report novel and duplicate/resolve rates separately.
 - **CL-06** (P-04) — P-04 reports writer-only CPU, producer-harness CPU, and oracle CPU separately. No subtraction or adjustment may hide harness/oracle overhead; the writer number is the engine result and the others are reported alongside it.
 - **CL-07** (P-08) — P-08 per-1 s bounds are strict. Any host-noise miss in a 1 s window is retained and reported; it is not trimmed, reclassified, or replaced by a better window.
+- **CL-08** (Warmup) — The canonical warmup is 30 s. A newer preregistration that requires a longer warmup is obeyed. The prior harness's fixed 60 s floor coerced the canonical value and was an implementation/policy mismatch; it is neither a policy change nor an approved threshold change.
+- **CL-09** (Reserve) — The configured 128 MiB completion / 640 MiB total reserve is a configuration match, not M-16 proof. The bounded outstanding-work cost model is unverified; no computed bound is claimed, and no gate passes on configuration alone.
 
 ---
 

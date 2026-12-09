@@ -155,7 +155,11 @@
       "completion_reserve_proof_required_before_freeze": true,
       "if_proof_exceeds_preregistered": "raise reserve before run; do not shrink completion batch after observing results",
       "implementation_must_match_frozen_reserve": true,
-      "current_core_config_note": "Core config must be changed from 16 MiB completion/528 MiB total to the frozen 128 MiB/640 MiB before acceptance; otherwise the run is invalid.",
+      "current_core_config_note": "Core config now carries the 128 MiB completion / 640 MiB total reserve and matches the preregistered values. This is configuration only: M-16 is unverified, no bounded outstanding-work cost model has been computed or proven, and a configuration match alone does not make an acceptance run valid.",
+      "core_config_current_reserve_matches_preregistered": true,
+      "m16_cost_model_verified": false,
+      "computed_outstanding_work_bound_claimed": false,
+      "configuration_is_not_m16_proof": true,
       "outstanding_work_reserve_candidate_bytes": 67108864,
       "completion_batch_budget_bytes": 33554432,
       "completion_reserve_slack_bytes": 33554432,
@@ -188,6 +192,10 @@
   },
   "workload": {
     "warmup_s": 30,
+    "warmup_canonical": true,
+    "stricter_newer_preregistered_warmup_wins": true,
+    "prior_60s_harness_floor_was_implementation_mismatch": true,
+    "warmup_note": "The canonical warmup stays 30 s. A newer preregistration that requires a longer warmup is obeyed; the prior harness fixed floor of 60 s coerced the canonical value and was an implementation/policy mismatch, not a policy or threshold change.",
     "measurement_min_s": 1800,
     "required_offered_rate_per_s": 1000,
     "config_exploration": {
@@ -571,13 +579,17 @@
         "retained_highwater_below_logical_hard_must_not_reject": true,
         "admission_walpressure_uses_logical_bytes": true,
         "restart_once_per_wal_cycle": true,
-        "reset_generation_suppression": "WAL header salt generation",
+        "reset_generation_suppression": "unchanged WAL header salt generation and no live-cycle frame growth",
+        "reset_suppression_requires_no_frame_growth": true,
+        "same_generation_frame_growth_rearms_reset": true,
+        "unknown_or_older_generation_never_suppresses": true,
+        "truncate_success_clears_watermark": true,
         "reset_count_lte_expression": "ceil(logical_wal_bytes_written / physical_soft_bytes) + 2",
         "no_repeated_reset_on_unchanged_generation": true,
         "reset_throughput_not_per_pass": true
       },
       "comparator": "all_conditions",
-      "measurement": "Sustained validation after the reset patch: max physical WAL <= physical_hard + 8 MiB; reset_ok > 0; zero STORAGE_CAP and WalPressure rejects in the healthy balanced workload; physical-pressure passes only when live reset was impossible; reset stalls included in checkpoint p99 cohort. Aborted baseline is not acceptance evidence.",
+      "measurement": "Sustained validation after the reset patch: max physical WAL <= physical_hard + 8 MiB; reset_ok > 0; zero STORAGE_CAP and WalPressure rejects in the healthy balanced workload; physical-pressure passes only when live reset was impossible; reset stalls included in checkpoint p99 cohort. Suppression is generation plus no live-cycle frame growth; frames_appended is observational only and the reset-count inequality remains unproven until this sustained validation establishes it. Aborted baseline and the focused regression are not acceptance evidence.",
       "failure_action": "stop_campaign_no_integration"
     },
     {
@@ -993,7 +1005,7 @@
       {
         "id": "R4",
         "scope": "Revision 7 file-size trigger caused 2,673 RESTARTs/120 s, 60 s p50, 514 s drain; aborted baseline reached 8,235,974,792 B / 1,999,023 frames and 1.09M STORAGE_CAP rejects",
-        "required": "logical-WAL-byte soft/hard triggers, one RESTART per WAL cycle via header salt generation, physical high-water diagnostic only, bounded reset count, post-patch validation of WAL max and reset_ok",
+        "required": "logical-WAL-byte soft/hard triggers, one RESTART per WAL cycle via unchanged header salt generation plus no live-cycle frame growth, bounded ResetHandoff before an attempt, physical high-water diagnostic only, reset-count bound (proof still missing) and post-patch validation of WAL max and reset_ok; frames_appended is observational only",
         "status": "active_core_patched_post_patch_validation_pending"
       }
     ],
@@ -1001,11 +1013,14 @@
     "baseline_aborted_not_acceptance": true
   },
   "revision": {
-    "rev": 8,
-    "prior_rev": 7,
-    "date": "2026-12-08",
-    "status": "pre_rerun_reset_semantics_correction",
-    "rationale": "Revision 7's file-size trigger caused 2,673 RESTARTs in 120 s, 60 s p50 and 514 s drain. The core now triggers RESTART only after a complete PASSIVE when log_frames * page_size >= physical_soft, one per WAL cycle using WAL-header salt generation suppression; physical file high-water is diagnostic only. Hard/TRUNCATE and admission WalPressure use logical WAL bytes >= physical_hard plus starvation/reset inability. This revision records that proven-defect semantics correction before the next validation freeze. No numeric threshold changed; baseline aborted; post-patch validation pending.",
+    "rev": 10,
+    "prior_rev": 8,
+    "prior_rev_note": "prior_rev is this machine artifact's previous revision. Policy-document revision 9 was recorded in CHECKPOINT_POLICY.md but had not been mirrored here before this reconciliation.",
+    "policy_document_revision": 10,
+    "reconciled_policy_document_revision": 9,
+    "date": "2026-12-09",
+    "status": "pre_run_policy_consistency_revision",
+    "rationale": "Revision 9 was recorded in CHECKPOINT_POLICY.md but not previously mirrored here. This machine-policy revision reconciles the bounded ResetHandoff and the generation-plus-no-frame-growth reset suppression (a RESTART is suppressed only on an unchanged WAL-header salt generation with no live-cycle frame growth; unknown or older generations never suppress, same-generation appends rearm, TRUNCATE success clears the watermark). It also records the pre-run consistency decisions: the canonical warmup remains 30 s and a newer preregistration that requires a longer warmup is obeyed, while the prior fixed 60 s harness floor was an implementation/policy mismatch; the core now configures the 128 MiB completion / 640 MiB total reserve but M-16 is unverified and no computed bound is claimed; frames_appended is observational only; and the reset-count proof is still missing. No numeric threshold or approved condition changed, no gate is passed, and no freeze or campaign approval is implied.",
     "numeric_changes": [],
     "approved_threshold_revision": 4,
     "proposed_safety_revision": 6,
@@ -1022,9 +1037,20 @@
     "safety_floor_changed": false,
     "no_threshold_changes_without_lead_request": true
   },
+  "evaluation_status": {
+    "gates_passed": [],
+    "any_mandatory_gate_passed": false,
+    "freeze_authorized": false,
+    "campaign_approved": false,
+    "acceptance_run_completed": false,
+    "reset_count_bound_proven": false,
+    "frames_appended_certifies_reset_bound": false,
+    "note": "Revision 10 is a pre-run consistency record only. Configuration, prior aborted or failed runs, exploratory output and focused regressions are not gate passes."
+  },
   "campaign_pass_conditions": {
     "acceptance_run": {
       "warmup_s": 30,
+      "stricter_newer_preregistered_warmup_wins": true,
       "measurement_window_s": 1800,
       "per_window_s": 1,
       "required_offered_rate_per_s": 1000,
@@ -1169,7 +1195,11 @@
     },
     {
       "id": "L-18",
-      "text": "Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed by WAL-header salt generation, not one per checkpoint pass."
+      "text": "Physical WAL soft/hard are logical WAL-byte thresholds (log_frames times page_size), not physical file-size triggers. The retained file high-water is diagnostic; below the logical hard threshold it must not reject admission. RESTART is one per WAL cycle, suppressed only by an unchanged WAL-header salt generation with no live-cycle frame growth, not one per checkpoint pass; same-generation appends rearm, and unknown or older generations never suppress."
+    },
+    {
+      "id": "L-19",
+      "text": "Reset suppression is a trigger-deduplication rule, not a proof of a reset bound. The bounded ResetHandoff before an attempt (limited by writer_busy_timeout_ms, condition-variable based, closed on shutdown, never waited on by settlement/reclamation) does not by itself bound the reset count either. frames_appended is an observational lower bound and is not a pass criterion or M-18 certification; the reset-count inequality and the physical WAL ceiling remain requirements whose proof is still missing until sustained validation establishes them."
     }
   ],
   "clarifications": [
@@ -1207,6 +1237,16 @@
       "id": "CL-07",
       "metric": "P-08",
       "text": "P-08 per-1 s bounds are strict. Any host-noise miss in a 1 s window is retained and reported; it is not trimmed, reclassified, or replaced by a better window."
+    },
+    {
+      "id": "CL-08",
+      "metric": "warmup",
+      "text": "The canonical warmup is 30 s. A newer preregistration that requires a longer warmup is obeyed. The prior harness's fixed 60 s floor coerced the canonical value and was an implementation/policy mismatch; it is neither a policy change nor an approved threshold change."
+    },
+    {
+      "id": "CL-09",
+      "metric": "M-16",
+      "text": "The configured 128 MiB completion / 640 MiB total reserve is a configuration match, not M-16 proof. The bounded outstanding-work cost model is unverified; no computed bound is claimed, and no gate passes on configuration alone."
     }
   ],
   "provisional_assessment": {
@@ -1300,10 +1340,39 @@
     "physical_file_highwater_diagnostic_only": true,
     "physical_file_highwater_triggers_reset": false,
     "restart_once_per_wal_cycle": true,
-    "reset_generation_suppression": "WAL header salt generation",
+    "reset_generation_suppression": "unchanged WAL header salt generation and no live-cycle frame growth",
+    "reset_suppression_requires_unchanged_generation": true,
+    "reset_suppression_requires_no_frame_growth": true,
+    "same_generation_frame_growth_rearms_reset": true,
+    "unknown_or_older_generation_never_suppresses": true,
+    "truncate_success_clears_reset_watermark": true,
+    "reset_handoff_required_before_restart": true,
+    "reset_handoff_is_one_bounded_writer_gap": true,
+    "reset_handoff_bound_by_writer_busy_timeout_ms": true,
+    "reset_handoff_condition_variable_no_polling_no_fixed_sleep": true,
+    "reset_handoff_falls_back_to_configured_busy_budget_without_park": true,
+    "reset_handoff_uses_busy_handler_disabled_when_writer_parked": true,
+    "reset_handoff_closed_on_shutdown": true,
+    "settlement_and_reclaim_never_wait_on_reset_handoff": true,
+    "external_reader_or_writer_still_produces_honest_busy": true,
+    "emergency_and_pressure_use_freshest_post_attempt_observation": true,
+    "passive_accounting_unchanged": true,
     "retained_highwater_below_logical_hard_must_not_reject": true,
     "admission_walpressure_basis": "logical WAL bytes",
-    "reset_count_bounded_per_logical_soft_cycle": true
+    "reset_count_bounded_per_logical_soft_cycle": true,
+    "reset_count_bound_proven": false,
+    "reset_count_proof_status": "missing_pending_sustained_validation",
+    "verified_reset_count_hard_bound": false
+  },
+  "reset_evidence_status": {
+    "focused_regression_is_acceptance": false,
+    "sustained_1800s_run_completed": false,
+    "crash_campaign_completed": false,
+    "frames_appended_role": "observational_lower_bound_only",
+    "frames_appended_certifies_m18": false,
+    "reset_count_bound_proven": false,
+    "no_verified_hard_bound_from_suppression": true,
+    "note": "Revision 9's focused regression (6.9-7.3 MB peak, 137/137 resets, zero starved attempts) is a mechanics observation, not acceptance. Suppression plus bounded handoff do not prove the reset-count inequality; frames_appended is a lower bound and cannot be used as a pass observation."
   },
   "checkpoint_observability": {
     "stats": [
