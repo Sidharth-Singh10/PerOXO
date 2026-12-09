@@ -484,6 +484,153 @@ static IDENTITY_METRICS: LazyLock<IdentityMetricFamilies> = LazyLock::new(|| {
         .expect("identity metrics must register once")
 });
 
+/// Bounded row outcome for the local persistence worker.
+///
+/// These variants are the only values that reach the `outcome` label on
+/// `local_persistence_rows_total`. Tenant ids, message content, peer ids, and
+/// credentials never enter a metric label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalPersistenceOutcome {
+    Scanned,
+    Persisted,
+    Published,
+    Unresolved,
+    PublicationRetained,
+    SkippedNotAdmitted,
+    SkippedRoomPublication,
+    ForeignProject,
+    Invalid,
+    MissingEnvelope,
+}
+
+impl LocalPersistenceOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scanned => "scanned",
+            Self::Persisted => "persisted",
+            Self::Published => "published",
+            Self::Unresolved => "unresolved",
+            Self::PublicationRetained => "publication_retained",
+            Self::SkippedNotAdmitted => "skipped_not_admitted",
+            Self::SkippedRoomPublication => "skipped_room_publication",
+            Self::ForeignProject => "foreign_project",
+            Self::Invalid => "invalid",
+            Self::MissingEnvelope => "missing_envelope",
+        }
+    }
+}
+
+/// Bounded external or journal operation attempted by the local persistence
+/// worker. Fixed at compile time so `operation` stays low-cardinality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalPersistenceOperation {
+    Mirror,
+    Write,
+    Mark,
+    Publish,
+    PublishRoom,
+    PublicationConfirm,
+}
+
+impl LocalPersistenceOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mirror => "mirror",
+            Self::Write => "write",
+            Self::Mark => "mark",
+            Self::Publish => "publish",
+            Self::PublishRoom => "publish_room",
+            Self::PublicationConfirm => "publication_confirm",
+        }
+    }
+}
+
+/// Collectors for the local persistence worker.
+///
+/// Each worker counter increments exactly one series here at the same point the
+/// atomic worker snapshot is incremented, so the exported value is live rather
+/// than a copied snapshot and no event is counted twice.
+struct LocalPersistenceMetricFamilies {
+    rows_total: CounterVec,
+    rpc_attempts_total: CounterVec,
+    passes_total: Counter,
+    pages_total: Counter,
+    journal_page_failures_total: Counter,
+    publication_head_below_target_total: Counter,
+}
+
+impl LocalPersistenceMetricFamilies {
+    fn new(registry: &Registry) -> Result<Self, prometheus::Error> {
+        let rows_total = CounterVec::new(
+            opts!(
+                "local_persistence_rows_total",
+                "Rows observed by the local persistence worker, by bounded outcome"
+            ),
+            &["outcome"],
+        )?;
+        registry.register(Box::new(rows_total.clone()))?;
+
+        let rpc_attempts_total = CounterVec::new(
+            opts!(
+                "local_persistence_rpc_attempts_total",
+                "External RPC and journal operations attempted by the local persistence worker"
+            ),
+            &["operation"],
+        )?;
+        registry.register(Box::new(rpc_attempts_total.clone()))?;
+
+        let passes_total = Counter::new(
+            "local_persistence_passes_total",
+            "Bounded local persistence worker passes started",
+        )?;
+        registry.register(Box::new(passes_total.clone()))?;
+
+        let pages_total = Counter::new(
+            "local_persistence_pages_total",
+            "Local journal pages fetched successfully",
+        )?;
+        registry.register(Box::new(pages_total.clone()))?;
+
+        let journal_page_failures_total = Counter::new(
+            "local_persistence_journal_page_failures_total",
+            "Local journal page reads that failed retryably",
+        )?;
+        registry.register(Box::new(journal_page_failures_total.clone()))?;
+
+        let publication_head_below_target_total = Counter::new(
+            "local_persistence_publication_head_below_target_total",
+            "Publication responses whose remote head was below the target stream sequence",
+        )?;
+        registry.register(Box::new(publication_head_below_target_total.clone()))?;
+
+        Ok(Self {
+            rows_total,
+            rpc_attempts_total,
+            passes_total,
+            pages_total,
+            journal_page_failures_total,
+            publication_head_below_target_total,
+        })
+    }
+
+    fn row(&self, outcome: LocalPersistenceOutcome) {
+        self.rows_total
+            .with_label_values(&[outcome.as_str()])
+            .inc();
+    }
+
+    fn rpc_attempt(&self, operation: LocalPersistenceOperation) {
+        self.rpc_attempts_total
+            .with_label_values(&[operation.as_str()])
+            .inc();
+    }
+}
+
+static LOCAL_PERSISTENCE_METRICS: LazyLock<LocalPersistenceMetricFamilies> = LazyLock::new(|| {
+    LocalPersistenceMetricFamilies::new(prometheus::default_registry())
+        .expect("local persistence metrics must register once")
+});
+
 pub async fn metrics_middleware(req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().to_string();
@@ -694,6 +841,38 @@ impl Metrics {
         latency: Option<std::time::Duration>,
     ) {
         IDENTITY_METRICS.identity_claim(kind, outcome, latency);
+    }
+
+    // --- Local persistence worker ---
+
+    /// Records one row outcome. Also exposed as `local_persistence_rows_total`.
+    pub fn local_persistence_row(outcome: LocalPersistenceOutcome) {
+        LOCAL_PERSISTENCE_METRICS.row(outcome);
+    }
+
+    /// Records one mirror, write, mark, publish, or confirmation attempt.
+    pub fn local_persistence_rpc_attempt(operation: LocalPersistenceOperation) {
+        LOCAL_PERSISTENCE_METRICS.rpc_attempt(operation);
+    }
+
+    pub fn local_persistence_pass() {
+        LOCAL_PERSISTENCE_METRICS.passes_total.inc();
+    }
+
+    pub fn local_persistence_page() {
+        LOCAL_PERSISTENCE_METRICS.pages_total.inc();
+    }
+
+    pub fn local_persistence_journal_page_failure() {
+        LOCAL_PERSISTENCE_METRICS
+            .journal_page_failures_total
+            .inc();
+    }
+
+    pub fn local_persistence_publication_head_below_target() {
+        LOCAL_PERSISTENCE_METRICS
+            .publication_head_below_target_total
+            .inc();
     }
 }
 
