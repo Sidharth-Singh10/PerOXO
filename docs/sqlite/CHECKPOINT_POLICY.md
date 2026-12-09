@@ -73,6 +73,25 @@ and never triggers. Hard/TRUNCATE and admission `WalPressure` use logical WAL by
 thresholds**, not file-size triggers. A retained file high-water below logical hard must not reject
 admission. No numeric threshold changed; baseline aborted; post-patch validation pending.
 
+**Revision 9 (2026-12-09, reset-progress handoff; no numeric change).** A periodic RESTART now asks
+the local writer for one gap between write transactions before attempting the reset
+(`ResetHandoff`), and attempts with the busy handler disabled when the writer has parked. Without a
+park it falls back to the existing configured busy budget. Both waits are bounded by the writer's
+existing `writer_busy_timeout_ms`, condition-variable based (no polling and no fixed sleep), and
+closed on shutdown, so the checkpoint thread cannot delay shutdown and the writer cannot be stranded.
+An external reader or writer still produces an honest Busy, and settlement/reclaim never wait on the
+handoff, so completion and reclamation remain permitted and keep the completion reserve. Reset
+bookkeeping now records the frame count the successful RESTART actually covered together with a
+generation sampled while the writer is parked; a mark with an unknown or older generation never
+suppresses. Same-generation appends rearm the attempt, and TRUNCATE success clears the watermark.
+Emergency and pressure decisions use the freshest post-attempt observation rather than the stale
+pre-reset PASSIVE sample; PASSIVE accounting is unchanged. Measured focused regression:
+`physical_wal_reset_stabilizes_size_under_load` reaches a 6.9–7.3 MB WAL peak with 137/137
+successful resets, zero starved attempts, zero TRUNCATE and zero WAL-pressure rejects, where the
+same policy previously reached 48.6 MB with 11 starved attempts. This is not acceptance evidence:
+no sustained run and no crash campaign were performed, no gate or numeric threshold changed, and
+`frames_appended` is observational and a lower bound, not M-18 certification.
+
 This policy replaces the draft defaults (250 ms PASSIVE, physical soft 16 MiB, physical hard
 128 MiB, RESTART at soft). Those defaults were wrong for three reasons: they used **physical WAL
 file size** as a backlog signal even though SQLite reuses the file; they issued **RESTART on every
