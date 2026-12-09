@@ -14,6 +14,7 @@ mod conversation_isolation;
 mod errors;
 mod grpc_auth;
 mod queries;
+mod sync_projection;
 use crate::chat_service::chat_service_server::ChatServiceServer;
 use crate::migrations::migration::run_database_migrations;
 pub mod chat_service {
@@ -123,6 +124,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let queries = prepare_queries(&session_arc).await?;
 
     let chat_service = ChatServiceImpl::new(Arc::clone(&session_arc), Arc::clone(&queries));
+
+    // The direct P2 projection is part of the same explicitly provisioned
+    // authority namespace as the supplied-canonical mirror. A disabled mirror
+    // starts without running projection CQL or preparing its statements.
+    let sync_projection = if chat_service.sync_projection_configured() {
+        crate::sync_projection::run_sync_projection_migration(&session_arc).await?;
+        Some(Arc::new(
+            crate::sync_projection::SyncProjection::new(Arc::clone(&session_arc)).await?,
+        ))
+    } else {
+        None
+    };
+    let chat_service = chat_service.with_sync_projection(sync_projection);
 
     // Every business RPC must present the shared service secret. Health checks
     // stay unauthenticated so the container probe keeps working.

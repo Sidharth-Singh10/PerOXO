@@ -25,6 +25,8 @@ service ChatService {
   rpc GetPaginatedRoomMessages(GetPaginatedRoomMessagesRequest)
   returns (GetPaginatedRoomMessagesResponse);
 
+  // Legacy chronological TimeUUID sync. Local-epoch clients must use
+  // ReadDirectSync; this RPC is not a fallback for the P2 projection.
   rpc SyncMessages(SyncMessagesRequest)
   returns (SyncMessagesResponse);
 
@@ -71,6 +73,26 @@ service ChatService {
   // global distributed fence.
   rpc CheckMirrorAuthority(CheckMirrorAuthorityRequest)
   returns (CheckMirrorAuthorityResponse);
+
+  // Private authority-only publication of the direct P2 sync projection.
+  //
+  // The caller presents the same dedicated `x-authority-credential` and the
+  // configured authority project. The batch carries dense stream positions
+  // and canonical identities only; the server resolves the exact conversation
+  // mapping and reads each already-persisted `direct_messages` row itself.
+  // Content is never accepted from the caller and no local proof is trusted.
+  rpc PublishDirectSync(PublishDirectSyncRequest)
+  returns (PublishDirectSyncResponse);
+
+  // Private gateway read of the direct P2 sync projection.
+  //
+  // The gateway has already authenticated the caller from its session and
+  // resolved the peer. This service requires the same dedicated authority
+  // credential, re-derives the exact stream from (caller, peer), and rejects a
+  // cursor bound to another epoch or stream. A missing/inconsistent projection
+  // fails closed; there is no fallback to the legacy TimeUUID sync path.
+  rpc ReadDirectSync(ReadDirectSyncRequest)
+  returns (ReadDirectSyncResponse);
 
 }
 
@@ -379,4 +401,56 @@ message CheckMirrorAuthorityResponse {
   // after the credential and exact-project checks pass; every failure is a gRPC
   // status and never echoes a project this instance is not configured for.
   string project_id = 1;
+}
+
+// One dense direct-stream position and the canonical identity the publisher
+// asserts for it. Message text and timestamps are deliberately absent: the
+// server reads them from the persisted canonical row.
+message DirectSyncBatchEntry {
+  int64  stream_seq   = 1;
+  string sender_id    = 2;
+  string recipient_id = 3;
+  // RFC 4122 v1 (time) UUID of the already-persisted direct message.
+  string message_id   = 4;
+}
+
+message PublishDirectSyncRequest {
+  string project_id    = 1;
+  // Dataset epoch; part of the projection stream identity.
+  int64  dataset_epoch = 2;
+  // Bounded contiguous batch for exactly one canonical participant pair,
+  // starting at the caller's durable local published head + 1. Covered retries
+  // are accepted only for verification.
+  repeated DirectSyncBatchEntry batch = 3;
+}
+
+message PublishDirectSyncResponse {
+  // The stream's published head after this call. A retry whose rows are
+  // already covered returns the current remote head; the caller must not
+  // advance its durable local head beyond the effects-complete range it has
+  // actually verified.
+  int64 published_through_seq = 1;
+}
+
+message ReadDirectSyncRequest {
+  string project_id     = 1;
+  int64  dataset_epoch  = 2;
+  // Authenticated caller from the gateway session; never client-asserted.
+  string caller_user_id = 3;
+  // Peer resolved by the gateway from the authenticated session.
+  string peer_user_id   = 4;
+  // Opaque, versioned, exact-stream-bound cursor. Empty starts at position 0.
+  bytes  cursor         = 5;
+  // Maximum rows to return. 0 selects the server's bounded default.
+  int32  limit          = 6;
+}
+
+message ReadDirectSyncResponse {
+  // Ordered by dense stream position. The cursor advances only through the
+  // rows actually delivered in this response.
+  repeated DirectMessage messages   = 1;
+  // Cursor bound to the same dataset epoch and exact stream.
+  bytes                  next_cursor = 2;
+  // True while more published rows exist beyond next_cursor.
+  bool                   has_more    = 3;
 }

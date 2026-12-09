@@ -166,6 +166,47 @@ pub async fn fetch_conversation_history(
     Ok(messages)
 }
 
+/// Reads one already-persisted canonical direct message by exact id.
+///
+/// The P2 publisher uses this as its only source of projection content: a
+/// batch entry supplies a position and an identity, never message text or a
+/// timestamp. Missing, foreign, or mismatched rows are handled by the caller
+/// (the canonical row must already exist before it can be projected).
+pub async fn fetch_direct_message_by_id(
+    session: &Session,
+    project_id: &str,
+    conversation_id: &str,
+    message_id: Uuid,
+) -> Result<Option<DirectMessage>, Box<dyn std::error::Error + Send + Sync>> {
+    let result = session
+        .query_unpaged(
+            "SELECT sender_id, recipient_id, message_text, created_at, client_message_id \
+             FROM affinity.direct_messages \
+             WHERE project_id = ? AND conversation_id = ? AND message_id = ?",
+            (project_id, conversation_id, CqlTimeuuid::from(message_id)),
+        )
+        .await?;
+
+    let rows_result = result.into_rows_result()?;
+    let mut rows = rows_result.rows::<(String, String, String, CqlTimestamp, Option<Uuid>)>()?;
+
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+
+    let (sender_id, recipient_id, message_text, created_at, client_message_id) = row?;
+    Ok(Some(DirectMessage {
+        project_id: project_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        message_id,
+        sender_id,
+        recipient_id,
+        message_text,
+        created_at,
+        client_message_id,
+    }))
+}
+
 pub async fn fetch_paginated_messages(
     session: &Session,
     project_id: &str,

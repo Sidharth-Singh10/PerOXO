@@ -1610,6 +1610,20 @@ mod tests {
         ) -> Result<Response<crate::CheckMirrorAuthorityResponse>, Status> {
             Err(Status::unimplemented("fake"))
         }
+
+        async fn publish_direct_sync(
+            &self,
+            _request: Request<crate::PublishDirectSyncRequest>,
+        ) -> Result<Response<crate::PublishDirectSyncResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+
+        async fn read_direct_sync(
+            &self,
+            _request: Request<crate::ReadDirectSyncRequest>,
+        ) -> Result<Response<crate::ReadDirectSyncResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
     }
 
     /// A v1 id whose embedded time is `millis` (+ `extra_100ns`), so ordering

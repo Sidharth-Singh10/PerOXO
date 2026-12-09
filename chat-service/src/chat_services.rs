@@ -18,7 +18,11 @@ use crate::chat_service::MarkConversationReadResponse;
 use crate::chat_service::MessageKind;
 use crate::chat_service::MirrorClaimIdentityRequest;
 use crate::chat_service::MirrorClaimIdentityResponse;
+use crate::chat_service::PublishDirectSyncRequest;
+use crate::chat_service::PublishDirectSyncResponse;
 use crate::chat_service::ReadCursor as ProtoReadCursor;
+use crate::chat_service::ReadDirectSyncRequest;
+use crate::chat_service::ReadDirectSyncResponse;
 use crate::chat_service::RoomMessage;
 use crate::chat_service::SyncMessagesRequest;
 use crate::chat_service::SyncMessagesResponse;
@@ -33,6 +37,8 @@ use crate::queries::ReadCursor as StoredReadCursor;
 use crate::queries::ReadReceiptTarget;
 use crate::queries::advance_read_cursor;
 use crate::queries::conversation_membership_pair;
+use crate::queries::fetch_direct_message_by_id;
+use crate::queries::fetch_dm_lookup_for_pair;
 use crate::queries::fetch_messages_after;
 use crate::queries::fetch_paginated_room_messages;
 use crate::queries::fetch_read_cursors;
@@ -49,6 +55,10 @@ use crate::queries::{
     payload_fingerprint,
 };
 use crate::queries::{MirrorClaimError, SuppliedIdentity};
+use crate::sync_projection::{
+    MAX_BUCKETS_PER_PAGE, MAX_PAGE_ROWS, MAX_PUBLISH_BATCH_ROWS, ProjectedMessage, ProjectionError,
+    StreamKey, decode_sync_cursor, encode_sync_cursor,
+};
 use crate::utils::{DbMessage, DbRoomMessage, DbRoomMessageEx};
 use crate::{
     chat_service::{
@@ -134,6 +144,7 @@ pub struct ChatServiceImpl {
     session: Arc<Session>,
     queries: Arc<crate::Queries>,
     mirror_authority: MirrorAuthorityConfig,
+    sync_projection: Option<Arc<crate::sync_projection::SyncProjection>>,
 }
 
 impl ChatServiceImpl {
@@ -142,7 +153,34 @@ impl ChatServiceImpl {
             session,
             queries,
             mirror_authority: MirrorAuthorityConfig::from_env(),
+            sync_projection: None,
         }
+    }
+
+    /// Installs the optional P2 projection store.
+    ///
+    /// Startup builds it only when the dedicated authority credential is
+    /// configured, so a disabled mirror does not run the projection CQL or
+    /// prepare its statements. The RPCs independently require that credential.
+    pub(crate) fn with_sync_projection(
+        mut self,
+        projection: Option<Arc<crate::sync_projection::SyncProjection>>,
+    ) -> Self {
+        self.sync_projection = projection;
+        self
+    }
+
+    /// Whether the same authority enrolment that guards the mirror RPCs is
+    /// present. Used by startup to decide whether to create/prepare the
+    /// projection store.
+    pub(crate) fn sync_projection_configured(&self) -> bool {
+        self.mirror_authority.credential().is_some()
+    }
+
+    fn sync_projection(&self) -> Result<&crate::sync_projection::SyncProjection, Status> {
+        self.sync_projection
+            .as_deref()
+            .ok_or_else(|| Status::unavailable("direct sync projection is not enabled"))
     }
 
     /// Validates the dedicated authority credential for the mirror RPC.
@@ -156,7 +194,7 @@ impl ChatServiceImpl {
     ) -> Result<&MirrorAuthorityConfig, Status> {
         let Some(expected) = self.mirror_authority.credential() else {
             return Err(Status::permission_denied(
-                "mirror claim identity is not enabled on this service",
+                "authority operations are not enabled on this service",
             ));
         };
 
@@ -193,6 +231,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// service secret must not be able to write unbounded rows either.
 const MAX_ID_LEN: usize = 128;
 const MAX_CONTENT_CHARS: usize = 4_000;
+/// A stream key is bounded by two ids plus framing; 4 KiB leaves ample room
+/// while rejecting a hostile oversized cursor before decoding.
+const MAX_SYNC_CURSOR_BYTES: usize = 4_096;
 
 fn within_id_bound(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_ID_LEN
@@ -594,6 +635,56 @@ fn room_message_to_proto(message: DbRoomMessage) -> RoomMessage {
         content: message.content,
         created_at: message.created_at.0,
         client_message_id: proto_client_message_id(message.client_message_id),
+    }
+}
+
+fn projected_message_to_proto(message: ProjectedMessage) -> crate::chat_service::DirectMessage {
+    crate::chat_service::DirectMessage {
+        conversation_id: message.conversation_id,
+        message_id: message.message_id.to_string(),
+        sender_id: message.sender_id,
+        recipient_id: message.recipient_id,
+        message_text: message.message_text,
+        created_at: message.created_at.0,
+        client_message_id: proto_client_message_id(message.client_message_id),
+    }
+}
+
+/// Maps a publication failure onto the private RPC's status surface.
+///
+/// Conflicts and missing dense positions are permanent for this batch; an
+/// indeterminate LWT outcome is retryable. Backend errors keep the repository's
+/// transient/permanent classification.
+fn publish_projection_status(context: &str, error: ProjectionError) -> Status {
+    match error {
+        ProjectionError::Backend(error) => backend_status(context, &*error),
+        ProjectionError::InvalidStream(detail) | ProjectionError::InvalidBatch(detail) => {
+            tracing::warn!(detail = %detail, "{context}");
+            Status::invalid_argument("direct sync batch is not valid")
+        }
+        ProjectionError::Indeterminate(detail) => {
+            tracing::warn!(detail = %detail, "{context}");
+            Status::unavailable("direct sync projection is indeterminate; retry")
+        }
+        other => {
+            tracing::error!(error = ?other, "{context}");
+            Status::failed_precondition("direct sync projection is inconsistent")
+        }
+    }
+}
+
+/// Maps a projection read failure. Every integrity failure is fail-closed.
+fn read_projection_status(context: &str, error: ProjectionError) -> Status {
+    match error {
+        ProjectionError::Backend(error) => backend_status(context, &*error),
+        ProjectionError::Indeterminate(detail) => {
+            tracing::warn!(detail = %detail, "{context}");
+            Status::unavailable("direct sync projection is indeterminate; retry")
+        }
+        other => {
+            tracing::error!(error = ?other, "{context}");
+            Status::failed_precondition("direct sync projection is unavailable or inconsistent")
+        }
     }
 }
 
@@ -1885,6 +1976,361 @@ impl ChatService for ChatServiceImpl {
 
         Ok(Response::new(CheckMirrorAuthorityResponse {
             project_id: req.project_id,
+        }))
+    }
+
+    async fn publish_direct_sync(
+        &self,
+        request: Request<PublishDirectSyncRequest>,
+    ) -> Result<Response<PublishDirectSyncResponse>, Status> {
+        // The dedicated authority credential and exact configured project are
+        // both required. The generic service secret cannot grant this RPC.
+        let authority = self.authorize_authority(&request)?;
+        let projection = self.sync_projection()?;
+        let req = request.into_inner();
+
+        if !authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "project is not the enrolled authority scope",
+            ));
+        }
+        if !within_id_bound(&req.project_id) {
+            return Err(Status::invalid_argument("project_id is required"));
+        }
+        if req.dataset_epoch < 0 {
+            return Err(Status::invalid_argument(
+                "dataset_epoch must be non-negative",
+            ));
+        }
+        if req.batch.is_empty() {
+            return Err(Status::invalid_argument("batch must not be empty"));
+        }
+        if req.batch.len() > MAX_PUBLISH_BATCH_ROWS {
+            return Err(Status::invalid_argument(format!(
+                "batch exceeds the maximum of {MAX_PUBLISH_BATCH_ROWS} rows"
+            )));
+        }
+
+        let first = &req.batch[0];
+        if !within_id_bound(&first.sender_id) || !within_id_bound(&first.recipient_id) {
+            return Err(Status::invalid_argument(
+                "sender_id and recipient_id are required",
+            ));
+        }
+        if first.sender_id == first.recipient_id {
+            return Err(Status::invalid_argument(
+                "sender_id and recipient_id must differ",
+            ));
+        }
+
+        // One canonical pair per request. The server re-derives the exact
+        // mapping; the caller's order is never used as identity.
+        let (pair_a, pair_b) = canonical_pair(&first.sender_id, &first.recipient_id);
+
+        let mut entries = Vec::with_capacity(req.batch.len());
+        let mut seen_message_ids = std::collections::HashSet::with_capacity(req.batch.len());
+        let mut previous_seq: Option<i64> = None;
+        for entry in &req.batch {
+            if !within_id_bound(&entry.sender_id) || !within_id_bound(&entry.recipient_id) {
+                return Err(Status::invalid_argument(
+                    "sender_id and recipient_id are required",
+                ));
+            }
+
+            let (entry_a, entry_b) = canonical_pair(&entry.sender_id, &entry.recipient_id);
+            if entry_a != pair_a || entry_b != pair_b {
+                return Err(Status::invalid_argument(
+                    "batch must contain exactly one canonical participant pair",
+                ));
+            }
+
+            if entry.stream_seq <= 0 {
+                return Err(Status::invalid_argument(
+                    "stream_seq must be a positive dense position",
+                ));
+            }
+            if let Some(previous) = previous_seq {
+                let expected = previous.checked_add(1).ok_or_else(|| {
+                    Status::invalid_argument("stream_seq is at the sequence ceiling")
+                })?;
+                if entry.stream_seq != expected {
+                    return Err(Status::invalid_argument(
+                        "batch stream_seq values must be contiguous and increasing",
+                    ));
+                }
+            }
+
+            let message_id = if !within_id_bound(&entry.message_id) {
+                return Err(Status::invalid_argument("message_id is required"));
+            } else {
+                Uuid::parse_str(&entry.message_id)
+                    .map_err(|_| Status::invalid_argument("message_id must be a UUID"))?
+            };
+            if !is_timeuuid(message_id) {
+                return Err(Status::invalid_argument(
+                    "message_id must be an RFC 4122 v1 (time) UUID",
+                ));
+            }
+            if !seen_message_ids.insert(message_id) {
+                return Err(Status::invalid_argument(
+                    "batch must not repeat a canonical message id",
+                ));
+            }
+
+            previous_seq = Some(entry.stream_seq);
+            entries.push((entry.stream_seq, message_id));
+        }
+
+        // Existing authorized exact-mapping path. No minting here: a stream
+        // must already have a conversation mapping and exactly two members.
+        let stored_pair = fetch_dm_lookup_for_pair(&self.session, &req.project_id, pair_a, pair_b)
+            .await
+            .map_err(|e| backend_status("direct sync mapping lookup failed", &*e))?
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    "no canonical conversation mapping exists for the supplied pair",
+                )
+            })?;
+        if stored_pair.user_id_1.as_str() != pair_a || stored_pair.user_id_2.as_str() != pair_b {
+            tracing::error!(
+                project_id = %req.project_id,
+                pair_a,
+                pair_b,
+                stored_user_1 = %stored_pair.user_id_1,
+                stored_user_2 = %stored_pair.user_id_2,
+                "refusing direct sync publish: stored mapping does not match the pair"
+            );
+            return Err(Status::failed_precondition(
+                "stored canonical mapping does not match the requested pair",
+            ));
+        }
+        let conversation_id = stored_pair.conversation_id;
+        if conversation_id.is_empty() {
+            return Err(Status::failed_precondition(
+                "canonical conversation mapping is empty",
+            ));
+        }
+
+        match verify_conversation_pair(&self.session, &req.project_id, &conversation_id, pair_a)
+            .await
+        {
+            Ok((verdict, Some(other))) if verdict.is_exact() && other.as_str() == pair_b => {}
+            Ok((verdict, other)) => {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    conversation_id,
+                    pair_a,
+                    pair_b,
+                    ?verdict,
+                    ?other,
+                    "refusing direct sync publish: conversation pair is not exact"
+                );
+                return Err(Status::failed_precondition(
+                    "conversation pair mapping is not exact",
+                ));
+            }
+            Err(e) => {
+                return Err(backend_status("conversation pair verification failed", &*e));
+            }
+        }
+
+        // Read every already-persisted canonical row. The batch supplies only
+        // the position and identity; content/timestamp come from Scylla.
+        let mut batch = Vec::with_capacity(entries.len());
+        for (stream_seq, message_id) in entries {
+            let stored = fetch_direct_message_by_id(
+                &self.session,
+                &req.project_id,
+                &conversation_id,
+                message_id,
+            )
+            .await
+            .map_err(|e| backend_status("canonical direct message lookup failed", &*e))?
+            .ok_or_else(|| Status::unavailable("canonical direct message is not visible yet"))?;
+
+            let (row_a, row_b) = canonical_pair(&stored.sender_id, &stored.recipient_id);
+            if stored.message_id != message_id || row_a != pair_a || row_b != pair_b {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    conversation_id,
+                    stream_seq,
+                    message_id = %message_id,
+                    stored_sender = %stored.sender_id,
+                    stored_recipient = %stored.recipient_id,
+                    "refusing direct sync publish: canonical row does not match the pair/id"
+                );
+                return Err(Status::failed_precondition(
+                    "stored canonical row does not match the requested pair and id",
+                ));
+            }
+
+            batch.push(ProjectedMessage {
+                seq: stream_seq,
+                conversation_id: stored.conversation_id,
+                message_id: stored.message_id,
+                sender_id: stored.sender_id,
+                recipient_id: stored.recipient_id,
+                message_text: stored.message_text,
+                created_at: stored.created_at,
+                client_message_id: stored.client_message_id,
+            });
+        }
+
+        let stream = StreamKey::direct(req.dataset_epoch, &req.project_id, pair_a, pair_b)
+            .map_err(|e| publish_projection_status("invalid direct sync stream", e))?;
+
+        // A new stream starts at zero. An already-existing head is adopted by
+        // publish_interval only through its exact-row verification and CAS; a
+        // concurrent creator that advanced it is left to the normal conflict
+        // path.
+        match projection.read_head(&stream).await {
+            Ok(None) => match projection.create_zero_head(&stream, 0).await {
+                Ok(_) | Err(ProjectionError::HeadConflict { .. }) => {}
+                Err(error) => {
+                    return Err(publish_projection_status(
+                        "could not create direct sync head",
+                        error,
+                    ));
+                }
+            },
+            Ok(Some(_)) => {}
+            Err(error) => {
+                return Err(publish_projection_status(
+                    "could not read direct sync head",
+                    error,
+                ));
+            }
+        }
+
+        let published = projection
+            .publish_interval(&stream, &batch)
+            .await
+            .map_err(|e| publish_projection_status("publish direct sync projection failed", e))?;
+
+        Ok(Response::new(PublishDirectSyncResponse {
+            published_through_seq: published.published_seq,
+        }))
+    }
+
+    async fn read_direct_sync(
+        &self,
+        request: Request<ReadDirectSyncRequest>,
+    ) -> Result<Response<ReadDirectSyncResponse>, Status> {
+        let authority = self.authorize_authority(&request)?;
+        let projection = self.sync_projection()?;
+        let req = request.into_inner();
+
+        if !authority.is_authority_project(&req.project_id) {
+            return Err(Status::permission_denied(
+                "project is not the enrolled authority scope",
+            ));
+        }
+        if !within_id_bound(&req.project_id)
+            || !within_id_bound(&req.caller_user_id)
+            || !within_id_bound(&req.peer_user_id)
+        {
+            return Err(Status::invalid_argument(
+                "project_id, caller_user_id and peer_user_id are required",
+            ));
+        }
+        if req.caller_user_id == req.peer_user_id {
+            return Err(Status::invalid_argument(
+                "caller_user_id and peer_user_id must differ",
+            ));
+        }
+        if req.dataset_epoch < 0 {
+            return Err(Status::invalid_argument(
+                "dataset_epoch must be non-negative",
+            ));
+        }
+
+        // The gateway supplies the authenticated caller and the peer it
+        // resolved from that session. This service derives the exact stream
+        // itself; it never accepts a client-asserted conversation or peer.
+        let stream = StreamKey::direct(
+            req.dataset_epoch,
+            &req.project_id,
+            &req.caller_user_id,
+            &req.peer_user_id,
+        )
+        .map_err(|e| read_projection_status("invalid direct sync stream", e))?;
+
+        let start_seq = if req.cursor.is_empty() {
+            0
+        } else {
+            if req.cursor.len() > MAX_SYNC_CURSOR_BYTES {
+                return Err(Status::failed_precondition(
+                    "sync cursor is too large for this stream",
+                ));
+            }
+            let cursor = decode_sync_cursor(&req.cursor)
+                .map_err(|e| read_projection_status("invalid direct sync cursor", e))?;
+
+            // Re-validate the embedded key against the canonical v1 framing,
+            // then require it to be exactly the stream derived from the
+            // authenticated caller/peer and the requested epoch.
+            let cursor_stream = StreamKey::decode(cursor.epoch, &cursor.stream_key)
+                .map_err(|e| read_projection_status("invalid direct sync cursor stream", e))?;
+
+            if cursor.epoch != req.dataset_epoch
+                || cursor.stream_kind != stream.kind()
+                || cursor_stream != stream
+            {
+                return Err(Status::failed_precondition(
+                    "sync cursor does not belong to this dataset epoch and exact stream",
+                ));
+            }
+            cursor.seq
+        };
+
+        let row_limit = if req.limit <= 0 {
+            MAX_PAGE_ROWS
+        } else {
+            (req.limit as usize).min(MAX_PAGE_ROWS)
+        };
+
+        let page = projection
+            .read_page(&stream, start_seq, row_limit, MAX_BUCKETS_PER_PAGE)
+            .await
+            .map_err(|e| read_projection_status("read direct sync projection failed", e))?;
+
+        // Defence in depth: the partition key already binds the exact pair,
+        // but a corrupt projected row must not leak a foreign participant.
+        let (expected_a, expected_b) = canonical_pair(&req.caller_user_id, &req.peer_user_id);
+        for row in &page.rows {
+            let (row_a, row_b) = canonical_pair(&row.sender_id, &row.recipient_id);
+            if row.conversation_id.is_empty() || row_a != expected_a || row_b != expected_b {
+                tracing::error!(
+                    project_id = %req.project_id,
+                    caller_user_id = %req.caller_user_id,
+                    peer_user_id = %req.peer_user_id,
+                    stream_seq = row.seq,
+                    conversation_id = %row.conversation_id,
+                    sender_id = %row.sender_id,
+                    recipient_id = %row.recipient_id,
+                    "refusing direct sync read: projected row is outside the exact pair"
+                );
+                return Err(Status::failed_precondition(
+                    "direct sync projection contains a row outside the exact pair",
+                ));
+            }
+        }
+
+        let messages: Vec<crate::chat_service::DirectMessage> = page
+            .rows
+            .into_iter()
+            .map(projected_message_to_proto)
+            .collect();
+
+        // The returned cursor advances only through the rows delivered (or the
+        // unchanged starting position when the page is empty).
+        let next_cursor = encode_sync_cursor(&stream, page.next_seq)
+            .map_err(|e| read_projection_status("encode direct sync cursor failed", e))?;
+
+        Ok(Response::new(ReadDirectSyncResponse {
+            messages,
+            next_cursor,
+            has_more: page.has_more,
         }))
     }
 }
