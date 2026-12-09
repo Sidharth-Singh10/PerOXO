@@ -645,9 +645,7 @@ impl WorkerCounters {
             write_attempts: self.write_attempts.load(Ordering::Relaxed),
             mark_attempts: self.mark_attempts.load(Ordering::Relaxed),
             publish_attempts: self.publish_attempts.load(Ordering::Relaxed),
-            publication_confirm_attempts: self
-                .publication_confirm_attempts
-                .load(Ordering::Relaxed),
+            publication_confirm_attempts: self.publication_confirm_attempts.load(Ordering::Relaxed),
             publication_head_below_target: self
                 .publication_head_below_target
                 .load(Ordering::Relaxed),
@@ -700,8 +698,7 @@ impl WorkerCounters {
     }
 
     fn record_page_failure(&self) {
-        self.journal_page_failures
-            .fetch_add(1, Ordering::Relaxed);
+        self.journal_page_failures.fetch_add(1, Ordering::Relaxed);
         Metrics::local_persistence_journal_page_failure();
     }
 
@@ -864,11 +861,19 @@ enum MarkCallResult {
 enum RowOutcome {
     Persisted,
     Published,
-    Unresolved { retryable: bool, reason: String },
+    Unresolved {
+        retryable: bool,
+        reason: String,
+    },
     /// A DIRECT or ROOM publication row remained state 2. This is isolated to
     /// the stream/row; persistence and other streams continue.
-    PublicationRetained { retryable: bool, reason: String },
-    Fenced { diagnostic: &'static str },
+    PublicationRetained {
+        retryable: bool,
+        reason: String,
+    },
+    Fenced {
+        diagnostic: &'static str,
+    },
     Fatal(LocalPersistenceFatal),
     Shutdown,
 }
@@ -987,8 +992,7 @@ impl WorkerInner {
                 }
 
                 scanned += 1;
-                self.counters
-                    .record_row(LocalPersistenceOutcome::Scanned);
+                self.counters.record_row(LocalPersistenceOutcome::Scanned);
                 last_scanned = Some(row.admission_seq);
 
                 // State 1 needs external persistence. Persisted DIRECT and
@@ -1031,8 +1035,7 @@ impl WorkerInner {
                 match outcome {
                     RowOutcome::Persisted => {
                         persisted_any = true;
-                        self.counters
-                            .record_row(LocalPersistenceOutcome::Persisted);
+                        self.counters.record_row(LocalPersistenceOutcome::Persisted);
                         debug!(
                             admission_seq = row.admission_seq,
                             kind = row.kind,
@@ -1041,8 +1044,7 @@ impl WorkerInner {
                     }
                     RowOutcome::Published => {
                         published_any = true;
-                        self.counters
-                            .record_row(LocalPersistenceOutcome::Published);
+                        self.counters.record_row(LocalPersistenceOutcome::Published);
                         debug!(
                             admission_seq = row.admission_seq,
                             stream_seq = row.stream_seq,
@@ -1212,8 +1214,7 @@ impl WorkerInner {
         let content = match std::str::from_utf8(envelope) {
             Ok(content) => content.to_string(),
             Err(_) => {
-                self.counters
-                    .record_row(LocalPersistenceOutcome::Invalid);
+                self.counters.record_row(LocalPersistenceOutcome::Invalid);
                 // Admission validates UTF-8. A failure here is local
                 // corruption, not a retryable business outcome.
                 return RowOutcome::Fenced {
@@ -1353,8 +1354,7 @@ impl WorkerInner {
             };
 
             attempts = attempts.saturating_add(1);
-            self.counters
-                .record_rpc(LocalPersistenceOperation::Publish);
+            self.counters.record_rpc(LocalPersistenceOperation::Publish);
             let remaining = deadline.saturating_duration_since(Instant::now());
             let rpc_timeout = self.config.rpc_timeout.min(remaining);
             let outcome = if rpc_timeout.is_zero() {
@@ -1451,10 +1451,7 @@ impl WorkerInner {
                 reason: "pending row is outside the configured local authority project".to_string(),
             };
         }
-        if row.party_a.is_empty()
-            || !row.party_b.is_empty()
-            || row.party_a != row.destination_id
-        {
+        if row.party_a.is_empty() || !row.party_b.is_empty() || row.party_a != row.destination_id {
             return RowOutcome::Fenced {
                 diagnostic: DIAGNOSTIC_JOURNAL_CORRUPT,
             };
@@ -1630,7 +1627,8 @@ impl WorkerInner {
             if Instant::now() >= deadline {
                 return RowOutcome::PublicationRetained {
                     retryable: true,
-                    reason: "row deadline elapsed before local publication confirmation".to_string(),
+                    reason: "row deadline elapsed before local publication confirmation"
+                        .to_string(),
                 };
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1638,7 +1636,8 @@ impl WorkerInner {
             if wait.is_zero() {
                 return RowOutcome::PublicationRetained {
                     retryable: true,
-                    reason: "row deadline elapsed before local publication confirmation".to_string(),
+                    reason: "row deadline elapsed before local publication confirmation"
+                        .to_string(),
                 };
             }
 
@@ -1662,11 +1661,9 @@ impl WorkerInner {
                         if self.journal.is_shutdown_requested() {
                             return RowOutcome::Shutdown;
                         }
-                        return RowOutcome::Fatal(
-                            LocalPersistenceFatal::JournalUnavailable {
-                                message: "local journal writer is unavailable".to_string(),
-                            },
-                        );
+                        return RowOutcome::Fatal(LocalPersistenceFatal::JournalUnavailable {
+                            message: "local journal writer is unavailable".to_string(),
+                        });
                     }
                     if publication_confirmation_fences(&error) {
                         return RowOutcome::Fenced {
@@ -1674,11 +1671,9 @@ impl WorkerInner {
                         };
                     }
                     if mark_error_is_fatal(&error) {
-                        return RowOutcome::Fatal(
-                            LocalPersistenceFatal::JournalRejected {
-                                message: error.to_string(),
-                            },
-                        );
+                        return RowOutcome::Fatal(LocalPersistenceFatal::JournalRejected {
+                            message: error.to_string(),
+                        });
                     }
                     if !error.is_retryable() {
                         // Isolated stream proof conflicts (gap, binding
@@ -2104,9 +2099,7 @@ impl PublishSyncError {
 impl fmt::Display for PublishSyncError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Authorization => {
-                formatter.write_str("sync authority authorization failed")
-            }
+            Self::Authorization => formatter.write_str("sync authority authorization failed"),
             Self::Retryable(message) | Self::Permanent(message) => {
                 formatter.write_str(message.as_str())
             }

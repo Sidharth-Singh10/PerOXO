@@ -614,9 +614,7 @@ impl LocalPersistenceMetricFamilies {
     }
 
     fn row(&self, outcome: LocalPersistenceOutcome) {
-        self.rows_total
-            .with_label_values(&[outcome.as_str()])
-            .inc();
+        self.rows_total.with_label_values(&[outcome.as_str()]).inc();
     }
 
     fn rpc_attempt(&self, operation: LocalPersistenceOperation) {
@@ -864,9 +862,7 @@ impl Metrics {
     }
 
     pub fn local_persistence_journal_page_failure() {
-        LOCAL_PERSISTENCE_METRICS
-            .journal_page_failures_total
-            .inc();
+        LOCAL_PERSISTENCE_METRICS.journal_page_failures_total.inc();
     }
 
     pub fn local_persistence_publication_head_below_target() {
