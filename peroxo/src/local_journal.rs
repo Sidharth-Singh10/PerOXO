@@ -14,7 +14,9 @@
 //! This module deliberately exposes no synthetic publication, reclamation,
 //! maintenance or LWT operation. External persistence reports completion
 //! through [`LocalJournalHandle::mark_persisted`] with the exact admission
-//! binding.
+//! binding. Remote publication is confirmed only through
+//! [`LocalJournalHandle::confirm_remote_publication`] with a caller-supplied
+//! trusted P2 contract.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -28,7 +30,8 @@ use tokio::time::timeout;
 pub use sqlite_journal::config::JournalConfig;
 pub use sqlite_journal::journal::{
     AdmissionRequest, AdmitOutcome, CloseReport, JournalError, JournalStats, Lookup,
-    PendingEnvelope, PendingPage, SettleBinding, SettlementReport,
+    PendingEnvelope, PendingPage, PublicationReport, RemotePublicationConfirmation, SettleBinding,
+    SettlementReport, StreamPublication,
 };
 
 use sqlite_journal::journal::{
@@ -139,6 +142,10 @@ enum Command {
     MarkPersisted {
         targets: Vec<SettleBinding>,
         reply: Reply<SettlementReport>,
+    },
+    ConfirmRemotePublication {
+        confirmation: RemotePublicationConfirmation,
+        reply: Reply<PublicationReport>,
     },
     LookupAdmission {
         admission_seq: i64,
@@ -323,6 +330,26 @@ impl LocalJournalHandle {
         await_reply(reply).await
     }
 
+    /// Confirm remote publication for one exact admission binding.
+    ///
+    /// Construct [`RemotePublicationConfirmation`] only after a trusted
+    /// chat-service P2 RPC has verified the contiguous remote projection head
+    /// for the exact typed stream. The adapter submits the confirmation to the
+    /// writer thread; it never treats local admission or persistence as remote
+    /// proof and exposes no simulation path. The core confirms only the exact
+    /// row's stream position; the verified head must cover it but is never used
+    /// as the local watermark.
+    pub async fn confirm_remote_publication(
+        &self,
+        confirmation: RemotePublicationConfirmation,
+    ) -> Result<PublicationReport, LocalJournalError> {
+        let reply = self.submit(|reply| Command::ConfirmRemotePublication {
+            confirmation,
+            reply,
+        })?;
+        await_reply(reply).await
+    }
+
     /// Resolve the exact-key result of an earlier admission.
     pub async fn lookup_admission(
         &self,
@@ -484,6 +511,12 @@ fn handle(journal: &mut Journal, command: Command) {
         }
         Command::MarkPersisted { targets, reply } => {
             let _ = reply.send(journal.mark_persisted(&targets));
+        }
+        Command::ConfirmRemotePublication {
+            confirmation,
+            reply,
+        } => {
+            let _ = reply.send(journal.confirm_remote_publication(&confirmation));
         }
         Command::LookupAdmission {
             admission_seq,

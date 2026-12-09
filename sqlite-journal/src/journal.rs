@@ -187,6 +187,31 @@ pub struct StreamPublication {
     pub through_stream_seq: i64,
 }
 
+/// Caller-supplied proof that a trusted chat-service P2 RPC verified the
+/// contiguous remote projection head for one exact typed stream.
+///
+/// The journal does not perform or re-verify the remote RPC. The caller must
+/// construct this only from a successful authenticated publication/read-back
+/// whose returned head is `remote_stream.through_stream_seq` for exactly
+/// `remote_stream`'s typed key. Local admission or persistence alone is **not**
+/// remote proof and must never be supplied here.
+///
+/// The MVP contract is one exact admission binding, the P2 dataset epoch, and
+/// one typed stream/head per operation. The core verifies the binding, the
+/// epoch and typed stream match, and that the verified head covers the binding.
+/// The head is corroborating evidence only: the exact row's `stream_seq` is
+/// the sole local watermark advance, and it must be the next unpublished local
+/// position or already covered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePublicationConfirmation {
+    /// Exact local binding: `(admission_seq, server_message_id, payload_fingerprint)`.
+    pub binding: SettleBinding,
+    /// Dataset epoch presented to and verified by the P2 RPC.
+    pub dataset_epoch: u64,
+    /// Exact typed stream and the remote-verified contiguous head.
+    pub remote_stream: StreamPublication,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PublicationReport {
     pub streams: usize,
@@ -194,12 +219,7 @@ pub struct PublicationReport {
     pub identity_status_ns: u128,
 }
 
-/// A stream-local publication proof for the evaluation simulator.
-///
-/// Production publication proof is deliberately not implemented here. This
-/// call is the only evaluation path that advances a stream watermark, and it
-/// requires every frame in the prefix to be persisted before any payload can be
-/// reclaimed.
+/// Result of an explicit persistence or quarantine settlement transition.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettlementReport {
     pub transitioned: usize,
@@ -578,6 +598,20 @@ pub struct Journal {
 enum OpenMode {
     Initialize,
     Existing,
+}
+
+/// Which supplied evidence authorizes a publication interval.
+///
+/// `Bindings` is the evaluation harness path and derives the watermark from
+/// the listed rows. `Remote` carries a caller-verified remote head and typed
+/// stream; the journal still re-checks the exact local binding and confirms
+/// only the exact row's position, never the remote head as a local watermark.
+enum PublicationProof {
+    Bindings,
+    Remote {
+        dataset_epoch: u64,
+        stream: StreamPublication,
+    },
 }
 
 impl Journal {
@@ -1253,7 +1287,8 @@ impl Journal {
     }
 
     /// Evaluation-only publication proof: advance each named stream to a
-    /// contiguous persisted prefix. Production publication proof is deferred.
+    /// contiguous persisted prefix. Production confirmation requires the
+    /// caller-supplied remote contract in `confirm_remote_publication`.
     ///
     /// The lower bound is the previously committed stream watermark, which is
     /// immutable under this module's committed APIs. A journal restored or
@@ -1334,12 +1369,54 @@ impl Journal {
         })
     }
 
+    /// Production remote publication confirmation for one exact admission.
+    ///
+    /// The caller supplies the result of a trusted chat-service P2 RPC that
+    /// verified the contiguous remote projection head for `remote_stream`.
+    /// This core does not perform or re-check that RPC; it verifies the exact
+    /// local binding, the dataset epoch and typed stream match, and that the
+    /// verified head covers the binding. It then applies the existing
+    /// single-transaction interval validation, counters and idempotency.
+    ///
+    /// Only the exact verified row is confirmed. Its `stream_seq` must be the
+    /// next local unpublished position for the typed stream, or already
+    /// covered by the local watermark (idempotent replay). The verified remote
+    /// head must cover the row but is never used as the local watermark, so
+    /// intervening local rows are never implicitly published from one binding.
+    ///
+    /// Local admission or persistence alone is never remote proof; the caller's
+    /// RPC result is the trust boundary. This is not a production sync cursor.
+    pub fn confirm_remote_publication(
+        &mut self,
+        confirmation: &RemotePublicationConfirmation,
+    ) -> Result<PublicationReport, JournalError> {
+        self.publish_exact_bindings(
+            std::slice::from_ref(&confirmation.binding),
+            PublicationProof::Remote {
+                dataset_epoch: confirmation.dataset_epoch,
+                stream: confirmation.remote_stream.clone(),
+            },
+        )
+    }
+
     /// Evaluation-only publication proof derived from exact pending bindings.
     /// The whole contiguous prefix per stream is published, not just the listed
     /// rows.
+    ///
+    /// This is a harness operation, not production remote proof. Use
+    /// [`Self::confirm_remote_publication`] only after a trusted P2 RPC has
+    /// verified the remote head and typed stream.
     pub fn simulate_publish_admissions(
         &mut self,
         targets: &[SettleBinding],
+    ) -> Result<PublicationReport, JournalError> {
+        self.publish_exact_bindings(targets, PublicationProof::Bindings)
+    }
+
+    fn publish_exact_bindings(
+        &mut self,
+        targets: &[SettleBinding],
+        proof: PublicationProof,
     ) -> Result<PublicationReport, JournalError> {
         self.ensure_schema_unchanged()?;
         let unique = validate_targets(targets)?;
@@ -1386,6 +1463,91 @@ impl Journal {
             let entry = through.entry(key).or_insert(0);
             *entry = (*entry).max(row.stream_seq);
         }
+
+        if let PublicationProof::Remote {
+            dataset_epoch,
+            stream: remote_stream,
+        } = proof
+        {
+            // The remote stream identity includes the dataset epoch. A head
+            // from another epoch never names this journal's typed stream.
+            if dataset_epoch != self.config.dataset_epoch {
+                return Err(JournalError::DatasetMismatch);
+            }
+            // MVP: one exact admission binding and one typed stream/head per
+            // operation. The caller has already crossed the remote trust
+            // boundary; this block only enforces that the supplied proof names
+            // the same local row, stream and a head that actually covers it.
+            if unique.len() != 1 || through.len() != 1 {
+                return Err(JournalError::InvalidInput(
+                    "remote confirmation requires one admission binding and stream",
+                ));
+            }
+            let Some((&admission_seq, _)) = unique.iter().next() else {
+                return Err(JournalError::InvalidInput(
+                    "remote confirmation requires one admission binding",
+                ));
+            };
+            let StreamPublication {
+                project_id,
+                kind,
+                party_a,
+                party_b,
+                through_stream_seq,
+            } = remote_stream;
+            let remote_key = StreamKey {
+                project_id,
+                kind,
+                party_a,
+                party_b,
+            };
+            let Some((local_key, &local_seq)) = through.iter().next() else {
+                return Err(JournalError::Corrupt(
+                    "remote confirmation derived no stream".into(),
+                ));
+            };
+            if local_key != &remote_key {
+                return Err(JournalError::BindingMismatch { admission_seq });
+            }
+            if through_stream_seq < local_seq {
+                return Err(JournalError::NotPublished {
+                    admission_seq,
+                    reason: "verified remote head does not cover the admission binding".into(),
+                });
+            }
+            let published: i64 = transaction
+                .query_row(
+                    "SELECT published_through_seq FROM streams
+                     WHERE project_id = ?1 AND kind = ?2 AND party_a = ?3 AND party_b = ?4",
+                    params![
+                        &remote_key.project_id,
+                        remote_key.kind as i64,
+                        &remote_key.party_a,
+                        &remote_key.party_b
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    JournalError::Corrupt("remote confirmation names an unknown stream".into())
+                })?;
+            if local_seq > published && published.checked_add(1) != Some(local_seq) {
+                return Err(JournalError::NotPublished {
+                    admission_seq,
+                    reason: format!(
+                        "verified binding at stream position {local_seq} is not the next \
+                         unpublished position after {published}"
+                    ),
+                });
+            }
+            // Confirm only the exact verified row. The remote head is
+            // corroborating evidence that covers this row, never the local
+            // watermark: advancing to it could publish intervening local rows
+            // that no supplied binding verifies.
+            through.clear();
+            through.insert(remote_key, local_seq);
+        }
+
         let mut published_rows = 0usize;
         let mut released_charge = 0u64;
         let mut released_records = 0usize;
