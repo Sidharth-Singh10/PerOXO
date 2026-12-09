@@ -12,8 +12,12 @@
 //! * one admission transaction atomically arbitrates the exact scoped identity,
 //!   allocates global/dense/stream/clock positions, and stores the immutable
 //!   envelope;
-//! * only a successful `COMMIT` returns acceptance;
-//! * an ambiguous commit is resolved by reading the exact identity key;
+//! * only a successful `COMMIT` returns acceptance; a commit-time I/O error is
+//!   ambiguous, because SQLite WAL NORMAL can append the commit frame before
+//!   failing to publish it to the shared WAL index;
+//! * an ambiguous commit is classified by reading the exact identity key; the
+//!   read is never an acceptance acknowledgement, and `None` on the same
+//!   connection is not proof that the commit rolled back;
 //! * completion transitions are explicit and monotonic;
 //! * payload reclamation requires a stream-local contiguous publication proof;
 //! * storage pressure fails closed and rejects new admissions without
@@ -1053,13 +1057,19 @@ impl Journal {
                     JournalError::AmbiguousCommit(_) => {}
                     other => return Err(other),
                 }
-                // Only an unclassified commit outcome is ambiguous. Resolve by
-                // reading the exact identity row, but never authorize local
-                // acceptance from that read; the caller retries the exact
-                // scope and gets a stable Duplicate on a successful read.
-                // Resource counters are only updated after a successful commit;
-                // the ambiguous read-back never adjusts them, so a retry cannot
-                // double-decrement retained or unsettled counters.
+                // A commit outcome that does not definitively reject the frame
+                // (chiefly SQLITE_IOERR) is ambiguous. Resolve by reading the
+                // exact identity row, but never authorize local acceptance from
+                // that read: neither `Some` nor `None` is an acknowledgement.
+                // The `None` case is observed on this same connection after the
+                // failed commit, so it is not proof that the frame was rolled
+                // back; an independent durable read is required for that. The
+                // caller retries the exact scope, and only a later successful
+                // commit/read returns a stable Duplicate. The advisory in-memory
+                // `meta` counters and `stats.admits` are updated only after a
+                // successful commit; this read-back never applies a counter
+                // delta, so a retry cannot double-adjust retained or unsettled
+                // counters.
                 self.stats.ambiguous_commits += 1;
                 return match self.resolve_commit(&scope, &fingerprint) {
                     Ok(Some(_)) => Err(JournalError::AmbiguousCommit(
@@ -1100,6 +1110,11 @@ impl Journal {
         }))
     }
 
+    /// Classify an ambiguous commit by exact scope. The returned row is used
+    /// only to distinguish a duplicate from a conflicting payload; it is never
+    /// an acceptance acknowledgement. `Ok(None)` means this same connection
+    /// could not see the identity after the failed commit, which is not proof
+    /// of rollback and still yields `AmbiguousCommit` to the caller.
     fn resolve_commit(
         &self,
         scope: &Scope,
@@ -2170,6 +2185,17 @@ fn map_busy(error: rusqlite::Error) -> JournalError {
     JournalError::from(error)
 }
 
+/// Classify a failed `COMMIT`.
+///
+/// Only a definitive outcome may be reported as a non-acceptance. BUSY/LOCKED,
+/// FULL, corruption and constraint failures are decided by the commit path.
+/// SQLITE_IOERR is not: in WAL mode (and with `synchronous=NORMAL`) SQLite can
+/// append the commit frame and make it durable before failing in `xShmMap` /
+/// `walIndexAppend` while publishing the frame to the shared WAL index. The
+/// frame may therefore survive even though this call returned an error, so
+/// every primary and extended IOERR is reported as `AmbiguousCommit`. Ordinary
+/// statement and transaction-start I/O errors still map to `StorageIo` through
+/// `From<rusqlite::Error>`.
 fn map_commit_error(error: rusqlite::Error) -> JournalError {
     match &error {
         rusqlite::Error::SqliteFailure(code, _)
@@ -2186,7 +2212,7 @@ fn map_commit_error(error: rusqlite::Error) -> JournalError {
         rusqlite::Error::SqliteFailure(code, _)
             if matches!(code.code, ErrorCode::SystemIoFailure) =>
         {
-            JournalError::StorageIo(error.to_string())
+            JournalError::AmbiguousCommit(error.to_string())
         }
         rusqlite::Error::SqliteFailure(code, _)
             if matches!(
@@ -2878,4 +2904,107 @@ fn acquire_lock(path: &Path) -> Result<File, JournalError> {
     let _ = file.set_len(0);
     let _ = writeln!(file, "{}", std::process::id());
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sqlite_failure(extended_code: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(extended_code),
+            Some(format!("injected sqlite error {extended_code}")),
+        )
+    }
+
+    #[test]
+    fn commit_ioerr_is_ambiguous_for_primary_and_extended_codes() {
+        for extended in [
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_IOERR_WRITE,
+            rusqlite::ffi::SQLITE_IOERR_FSYNC,
+            rusqlite::ffi::SQLITE_IOERR_SHMOPEN,
+            rusqlite::ffi::SQLITE_IOERR_SHMMAP,
+        ] {
+            let mapped = map_commit_error(sqlite_failure(extended));
+            assert!(
+                matches!(mapped, JournalError::AmbiguousCommit(_)),
+                "commit IOERR {extended} mapped to {mapped:?}"
+            );
+            assert!(mapped.is_retryable(), "{mapped:?}");
+        }
+    }
+
+    #[test]
+    fn commit_full_busy_and_locked_keep_typed_outcomes() {
+        let full = map_commit_error(sqlite_failure(rusqlite::ffi::SQLITE_FULL));
+        assert!(matches!(full, JournalError::DiskFull(_)), "{full:?}");
+        assert!(full.is_capacity(), "{full:?}");
+
+        for busy in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_BUSY_SNAPSHOT,
+        ] {
+            let mapped = map_commit_error(sqlite_failure(busy));
+            assert!(
+                matches!(mapped, JournalError::Busy),
+                "commit BUSY {busy} mapped to {mapped:?}"
+            );
+        }
+        for locked in [
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_LOCKED_SHAREDCACHE,
+        ] {
+            let mapped = map_commit_error(sqlite_failure(locked));
+            assert!(
+                matches!(mapped, JournalError::Busy),
+                "commit LOCKED {locked} mapped to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_corruption_and_constraint_keep_typed_outcomes() {
+        for code in [
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_NOTADB,
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+        ] {
+            let mapped = map_commit_error(sqlite_failure(code));
+            assert!(
+                matches!(mapped, JournalError::Corrupt(_)),
+                "commit code {code} mapped to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_ioerr_remains_storage_io() {
+        for extended in [
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_IOERR_WRITE,
+            rusqlite::ffi::SQLITE_IOERR_SHMOPEN,
+            rusqlite::ffi::SQLITE_IOERR_SHMMAP,
+        ] {
+            let mapped = JournalError::from(sqlite_failure(extended));
+            assert!(
+                matches!(mapped, JournalError::StorageIo(_)),
+                "statement IOERR {extended} mapped to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_statement_errors_keep_existing_classification() {
+        assert!(matches!(
+            JournalError::from(sqlite_failure(rusqlite::ffi::SQLITE_FULL)),
+            JournalError::DiskFull(_)
+        ));
+        assert!(matches!(
+            JournalError::from(sqlite_failure(rusqlite::ffi::SQLITE_BUSY)),
+            JournalError::Busy
+        ));
+        let ordinary = JournalError::from(rusqlite::Error::ExecuteReturnedResults);
+        assert!(matches!(ordinary, JournalError::Io(_)), "{ordinary:?}");
+    }
 }
