@@ -41,10 +41,12 @@ pub struct DirectMessage {
 /// against the exact pair before its timestamp is exposed.
 pub struct ConversationProjection {
     pub conversation_id: String,
+    #[cfg(test)]
     pub frozen_last_message: Option<CqlTimestamp>,
     pub last_message_id: Option<Uuid>,
 }
 
+#[cfg(test)]
 pub async fn fetch_user_conversations(
     session: &Session,
     project_id: &str,
@@ -80,10 +82,11 @@ pub async fn fetch_user_conversation_page(
 
     let mut conversations = Vec::new();
     for row_result in typed_rows {
-        let (conversation_id, frozen_last_message, last_message_id) = row_result?;
+        let (conversation_id, _frozen_last_message, last_message_id) = row_result?;
         conversations.push(ConversationProjection {
             conversation_id,
-            frozen_last_message,
+            #[cfg(test)]
+            frozen_last_message: _frozen_last_message,
             last_message_id: last_message_id.map(Uuid::from),
         });
     }
@@ -91,9 +94,10 @@ pub async fn fetch_user_conversation_page(
     Ok(conversations)
 }
 
-/// Storage-helper view used by existing tests and non-RPC readers. It keeps
+/// Storage-helper view used by the tests. It keeps
 /// the historical `max(frozen, id)` behaviour; the RPC deliberately does not
 /// expose an unvalidated projection.
+#[cfg(test)]
 pub async fn fetch_user_conversations_after(
     session: &Session,
     project_id: &str,
@@ -687,6 +691,7 @@ pub fn event_time_within_bounds(message_id: Uuid, now_ms: i64) -> bool {
 /// until a message's event time passes it. This function does not "repair" it
 /// and must not be read as claiming the newest real message; repair is a
 /// deliberate data fix, not a read-time invention.
+#[cfg(test)]
 pub fn effective_last_message(
     last_message: Option<CqlTimestamp>,
     last_message_id: Option<Uuid>,
@@ -1190,6 +1195,7 @@ pub async fn conversation_membership_pair(
 }
 
 /// Classification-only wrapper for callers that do not need the peer id.
+#[cfg(test)]
 pub async fn conversation_membership(
     session: &Session,
     project_id: &str,

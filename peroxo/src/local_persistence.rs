@@ -553,7 +553,7 @@ pub enum LocalPersistenceFatal {
 impl fmt::Display for LocalPersistenceFatal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AuthorityFenced { diagnostic } => formatter.write_str(*diagnostic),
+            Self::AuthorityFenced { diagnostic } => formatter.write_str(diagnostic),
             Self::JournalUnavailable { message } | Self::JournalRejected { message } => {
                 formatter.write_str(message.as_str())
             }

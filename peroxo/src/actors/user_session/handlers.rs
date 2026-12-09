@@ -255,7 +255,6 @@ pub async fn handle_local_direct_message(
                 crate::chat::MessageStatus::Persisted,
                 deduplicated,
                 false,
-                None,
             ),
             LocalSettleOutcome::Quarantined => ChatMessage::failed_message_ack(
                 client_message_id,
@@ -425,7 +424,6 @@ pub async fn handle_local_room_message(
                 crate::chat::MessageStatus::Persisted,
                 deduplicated,
                 false,
-                None,
             ),
             LocalSettleOutcome::Quarantined => ChatMessage::failed_message_ack(
                 client_message_id,
@@ -614,7 +612,6 @@ pub async fn handle_direct_message(
                     ack_response.status,
                     deduplicated,
                     retryable,
-                    None,
                 );
 
                 if let Err(e) = ack_sender.send(ack_message).await {
@@ -904,7 +901,6 @@ pub async fn handle_room_message(
                     ack_response.status,
                     deduplicated,
                     retryable,
-                    None,
                 );
                 let _ = ack_sender.send(ack_msg).await;
             }

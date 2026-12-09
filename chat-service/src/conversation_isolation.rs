@@ -1240,7 +1240,6 @@ fn parse_inventory_snapshot_with_limits(
 /// without a bound, which is not an acceptable inventory tool. Until a
 /// genuinely paged CQL reader exists, the supported input is the bounded,
 /// offline JSON export parsed by [`parse_inventory_snapshot`].
-#[allow(dead_code)]
 pub mod inventory_queries {
     pub const DM_LOOKUP: &str = "SELECT project_id, user_id_1, user_id_2, conversation_id \
                                  FROM affinity.dm_lookup";

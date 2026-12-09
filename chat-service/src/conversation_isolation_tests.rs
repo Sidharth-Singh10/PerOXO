@@ -177,8 +177,7 @@ async fn insert_message(
     project: &str,
     conversation: &str,
     message_id: Uuid,
-    sender: &str,
-    recipient: &str,
+    (sender, recipient): (&str, &str),
     text: &str,
     created_at_ms: i64,
 ) {
@@ -515,8 +514,7 @@ async fn read_receipt_rejects_a_cursor_message_outside_the_pair() {
         &project,
         &conversation,
         foreign_message,
-        "alice",
-        "eve",
+        ("alice", "eve"),
         "foreign",
         1_700_000_700_000,
     )
@@ -565,8 +563,7 @@ async fn mark_read_withholds_a_foreign_stored_cursor() {
         &project,
         &conversation,
         own,
-        "alice",
-        "bob",
+        ("alice", "bob"),
         "own",
         1_700_001_000_000,
     )
@@ -576,8 +573,7 @@ async fn mark_read_withholds_a_foreign_stored_cursor() {
         &project,
         &conversation,
         foreign,
-        "carol",
-        "dave",
+        ("carol", "dave"),
         "foreign",
         1_700_001_000_500,
     )
@@ -812,8 +808,7 @@ async fn interrupted_backfill_merged_legacy_id_is_denied_at_every_rpc() {
         &project,
         &merged,
         own_message,
-        "a",
-        "b|c",
+        ("a", "b|c"),
         "own",
         1_700_000_100_000,
     )
@@ -823,8 +818,7 @@ async fn interrupted_backfill_merged_legacy_id_is_denied_at_every_rpc() {
         &project,
         &merged,
         foreign_message,
-        "a|b",
-        "c",
+        ("a|b", "c"),
         "foreign",
         1_700_000_100_500,
     )
@@ -982,8 +976,7 @@ async fn legitimate_unique_legacy_conversation_still_verifies_and_reads() {
         &project,
         &unique,
         message_id,
-        "carol",
-        "dave",
+        ("carol", "dave"),
         "hello",
         1_700_000_200_000,
     )
@@ -1037,8 +1030,7 @@ async fn canonical_v2_conversation_reads_succeed() {
         &project,
         &conversation,
         message_id,
-        "v2|a",
-        "v2b",
+        ("v2|a", "v2b"),
         "canonical",
         1_700_000_300_000,
     )
@@ -1335,8 +1327,7 @@ async fn getsert_does_not_rekey_a_pre_index_legacy_conversation() {
         &project,
         &legacy,
         message_id,
-        "old",
-        "pair",
+        ("old", "pair"),
         "pre-index",
         1_700_000_600_000,
     )
@@ -1384,8 +1375,7 @@ async fn pagination_and_sync_fail_closed_on_a_foreign_row() {
         &project,
         &conversation,
         own_message,
-        "alice",
-        "bob",
+        ("alice", "bob"),
         "own",
         1_700_000_400_000,
     )
@@ -1395,8 +1385,7 @@ async fn pagination_and_sync_fail_closed_on_a_foreign_row() {
         &project,
         &conversation,
         foreign_message,
-        "mallory",
-        "alice",
+        ("mallory", "alice"),
         "foreign",
         1_700_000_400_500,
     )
@@ -1462,8 +1451,7 @@ async fn read_state_excludes_a_foreign_reader() {
         &project,
         &conversation,
         message_id,
-        "alice",
-        "bob",
+        ("alice", "bob"),
         "hello",
         1_700_000_500_000,
     )
@@ -1518,8 +1506,7 @@ async fn historical_cursor_to_a_foreign_message_is_withheld() {
         &project,
         &conversation,
         foreign_id,
-        "carol",
-        "dave",
+        ("carol", "dave"),
         "foreign",
         foreign_created_at,
     )
@@ -1533,8 +1520,7 @@ async fn historical_cursor_to_a_foreign_message_is_withheld() {
             &project,
             &conversation,
             v1_at(created_at, 0),
-            "alice",
-            "bob",
+            ("alice", "bob"),
             "own",
             created_at,
         )
@@ -1629,8 +1615,7 @@ async fn list_omits_a_foreign_or_unprovable_last_message_projection() {
         &project,
         &corrupted,
         foreign_id,
-        "carol",
-        "dave",
+        ("carol", "dave"),
         "foreign projection",
         1_700_000_900_500,
     )

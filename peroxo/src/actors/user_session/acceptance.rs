@@ -59,7 +59,6 @@ impl SessionCapabilities {
         status: MessageStatus,
         deduplicated: bool,
         retryable: bool,
-        conflict: Option<String>,
     ) -> ChatMessage {
         // Capability gates additive events only. The legacy frame is valid
         // under both values.
@@ -72,7 +71,7 @@ impl SessionCapabilities {
             status,
             deduplicated,
             retryable,
-            conflict,
+            conflict: None,
         }
     }
 

@@ -1,4 +1,5 @@
 use crate::chat_services::ChatServiceImpl;
+use ::chat_service::conversation_isolation;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::client::{execution_profile::ExecutionProfile, session::Session};
 use scylla::policies::retry::FallthroughRetryPolicy;
@@ -10,7 +11,6 @@ use std::sync::Arc;
 use tonic::transport::Server;
 use tonic_health::server::health_reporter;
 mod chat_services;
-mod conversation_isolation;
 mod errors;
 mod grpc_auth;
 mod queries;

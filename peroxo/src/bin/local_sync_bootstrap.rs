@@ -739,7 +739,7 @@ fn load_manifest(path: &Path, bounds: &Bounds) -> Result<Manifest> {
                 index + 1
             )));
         }
-        if !MANIFEST_KEYS.iter().any(|expected| *expected == key) {
+        if !MANIFEST_KEYS.contains(&key) {
             return Err(BootstrapError::Contract(format!(
                 "manifest contains unknown key {key}"
             )));
@@ -821,7 +821,7 @@ fn load_manifest(path: &Path, bounds: &Bounds) -> Result<Manifest> {
     })
 }
 
-fn manifest_value<'a, 'b>(fields: &'a BTreeMap<&'b str, &'b str>, key: &str) -> Result<&'b str> {
+fn manifest_value<'a>(fields: &BTreeMap<&'a str, &'a str>, key: &str) -> Result<&'a str> {
     for (candidate, value) in fields.iter() {
         if *candidate == key {
             return Ok(*value);
@@ -832,11 +832,7 @@ fn manifest_value<'a, 'b>(fields: &'a BTreeMap<&'b str, &'b str>, key: &str) -> 
     )))
 }
 
-fn require_manifest_value<'a, 'b>(
-    fields: &'a BTreeMap<&'b str, &'b str>,
-    key: &str,
-    expected: &str,
-) -> Result<()> {
+fn require_manifest_value(fields: &BTreeMap<&str, &str>, key: &str, expected: &str) -> Result<()> {
     if manifest_value(fields, key)? != expected {
         return Err(BootstrapError::Contract(format!(
             "manifest {key} must be {expected}"
@@ -1303,8 +1299,7 @@ async fn run_publish(args: Args) -> Result<()> {
         data_path.as_path(),
         &bounds,
         batch_size,
-        &credential,
-        shared_secret.as_ref(),
+        (&credential, shared_secret.as_ref()),
         &mut progress,
     )
     .await
@@ -1371,8 +1366,7 @@ async fn publish_pass(
     data_path: &Path,
     bounds: &Bounds,
     batch_size: usize,
-    credential: &MetadataValue<Ascii>,
-    shared_secret: Option<&MetadataValue<Ascii>>,
+    (credential, shared_secret): (&MetadataValue<Ascii>, Option<&MetadataValue<Ascii>>),
     progress: &mut PublishProgress,
 ) -> Result<ScanSummary> {
     let mut reader = ExportReader::open(data_path, &manifest.project_id, bounds)?;
@@ -1748,27 +1742,28 @@ fn decode_lower_hex(
     if value.is_empty() {
         return Err(BootstrapError::Contract(format!("{field} is empty")));
     }
-    if value.len() % 2 != 0 {
+    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(BootstrapError::Contract(format!(
             "{field} must have an even number of hex characters"
         )));
     }
-    let byte_len = value.len() / 2;
+    let byte_len = pairs.len();
     if byte_len > max_bytes {
         return Err(BootstrapError::Contract(format!(
             "{field} exceeds {max_bytes} bytes"
         )));
     }
-    if let Some(exact) = exact_bytes {
-        if byte_len != exact {
-            return Err(BootstrapError::Contract(format!(
-                "{field} must be exactly {exact} bytes"
-            )));
-        }
+    if let Some(exact) = exact_bytes
+        && byte_len != exact
+    {
+        return Err(BootstrapError::Contract(format!(
+            "{field} must be exactly {exact} bytes"
+        )));
     }
 
     let mut bytes = Vec::with_capacity(byte_len);
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in pairs {
         let high = hex_nibble(pair[0])
             .ok_or_else(|| BootstrapError::Contract(format!("{field} must be lowercase hex")))?;
         let low = hex_nibble(pair[1])

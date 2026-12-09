@@ -181,13 +181,13 @@ impl PerOxoState {
     /// persistence drain and the redrive shutdown have completed. Unresolved
     /// rows remain retained on disk.
     pub async fn shutdown_local_authority(&self) {
-        if let Some(local_authority) = &self.local_authority {
-            if let Err(error) = local_authority.shutdown().await {
-                tracing::error!(
-                    reason = error.as_str(),
-                    "local authority journal shutdown failed"
-                );
-            }
+        if let Some(local_authority) = &self.local_authority
+            && let Err(error) = local_authority.shutdown().await
+        {
+            tracing::error!(
+                reason = error.as_str(),
+                "local authority journal shutdown failed"
+            );
         }
     }
 }
@@ -329,17 +329,15 @@ impl PerOxoStateBuilder {
                 let worker_shutdown = shutdown_tx.clone();
                 let handle = tokio::spawn(async move {
                     let result = worker.run(shutdown_rx).await;
-                    if !*worker_shutdown.borrow() {
-                        if let Err(fatal) = &result {
-                            let diagnostic = match fatal {
-                                LocalPersistenceFatal::AuthorityFenced { diagnostic } => {
-                                    *diagnostic
-                                }
-                                _ => "local persistence worker terminated",
-                            };
-                            worker_authority.fail_closed(diagnostic);
-                            tracing::error!(diagnostic, "local persistence worker stopped");
-                        }
+                    if !*worker_shutdown.borrow()
+                        && let Err(fatal) = &result
+                    {
+                        let diagnostic = match fatal {
+                            LocalPersistenceFatal::AuthorityFenced { diagnostic } => *diagnostic,
+                            _ => "local persistence worker terminated",
+                        };
+                        worker_authority.fail_closed(diagnostic);
+                        tracing::error!(diagnostic, "local persistence worker stopped");
                     }
                     // The guard also covers a panic: any worker exit before a
                     // requested shutdown fences further local admissions.
