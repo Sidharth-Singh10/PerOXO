@@ -46,6 +46,7 @@ use sqlite_journal::config::{CheckpointPolicy, JournalConfig};
 use sqlite_journal::journal::{
     Admission, AdmissionRequest, AdmitOutcome, Journal, JournalError, SettleBinding, sleep_retry,
 };
+use sqlite_journal::schema::{STATE_PERSISTED, STATE_PUBLISHED};
 use sqlite_journal::workload::{
     SizeMode, WorkloadConfig, fixture_manifest, intended_offset_ns, request_for_with,
 };
@@ -200,7 +201,14 @@ struct Args {
     baseline_s: u64,
     drain_timeout_s: u64,
     busy_retries: u32,
+    /// Maximum completion settle retries after the first attempt. Preserves
+    /// the original `--settle-retries` meaning; total attempts are this value
+    /// plus one, bounded again by the deadline.
     settle_retries: u32,
+    /// Explicit total completion settle attempts. Mutually exclusive with
+    /// `--settle-retries`; when set, the first attempt is included.
+    settle_attempts: Option<u32>,
+    settle_retry_deadline_ms: u64,
     vacuum_after: Option<u64>,
     prereg: Option<PathBuf>,
     acceptance: bool,
@@ -268,7 +276,9 @@ impl Default for Args {
             baseline_s: 1,
             drain_timeout_s: 60,
             busy_retries: 2,
-            settle_retries: 3,
+            settle_retries: 15,
+            settle_attempts: None,
+            settle_retry_deadline_ms: 2_000,
             vacuum_after: None,
             prereg: None,
             acceptance: false,
@@ -284,6 +294,8 @@ impl Default for Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args::default();
     let mut iter = std::env::args().skip(1);
+    let mut settle_retries_seen = false;
+    let mut settle_attempts_seen = false;
     while let Some(flag) = iter.next() {
         let mut value = || iter.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -448,7 +460,17 @@ fn parse_args() -> Result<Args, String> {
                 args.busy_retries = value()?.parse().map_err(|_| "bad --busy-retries")?
             }
             "--settle-retries" => {
+                settle_retries_seen = true;
                 args.settle_retries = value()?.parse().map_err(|_| "bad --settle-retries")?
+            }
+            "--settle-attempts" => {
+                settle_attempts_seen = true;
+                args.settle_attempts = Some(value()?.parse().map_err(|_| "bad --settle-attempts")?)
+            }
+            "--settle-retry-deadline-ms" => {
+                args.settle_retry_deadline_ms = value()?
+                    .parse()
+                    .map_err(|_| "bad --settle-retry-deadline-ms")?
             }
             "--vacuum-after" => {
                 args.vacuum_after = Some(value()?.parse().map_err(|_| "bad --vacuum-after")?)
@@ -464,6 +486,9 @@ fn parse_args() -> Result<Args, String> {
             "--recover-only" => args.recover_only = true,
             other => return Err(format!("unknown flag {other}")),
         }
+    }
+    if settle_retries_seen && settle_attempts_seen {
+        return Err("--settle-retries and --settle-attempts are mutually exclusive".into());
     }
     if args.completion_delay_ms.unwrap_or(0) > 0 && args.completion_mode == CompletionMode::None {
         args.completion_mode = CompletionMode::Backlog;
@@ -1192,6 +1217,9 @@ struct CompletionState {
     max_batches: usize,
     max_outstanding: u64,
     outstanding: u64,
+    /// Set when settlement has failed permanently. The batch stays queued so
+    /// its SQLite rows remain discoverable, but it is never replayed.
+    permanent_failure: Option<String>,
 }
 
 impl CompletionState {
@@ -1206,6 +1234,7 @@ impl CompletionState {
             max_batches,
             max_outstanding: args.max_outstanding_targets.max(1),
             outstanding: 0,
+            permanent_failure: None,
         }
     }
 
@@ -1275,24 +1304,131 @@ impl CompletionState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SettleRetryPolicy {
+    /// Maximum attempts, including the first. Zero is treated as one attempt.
+    max_attempts: u32,
+    /// Hard elapsed-time bound for one batch. The deadline gates starting
+    /// another attempt or backoff sleep; an attempt already inside synchronous
+    /// SQLite may overrun by its busy timeout and statement execution, and the
+    /// post-failure reconciliation lookup is allowed to finish.
+    deadline: Duration,
+}
+
+impl SettleRetryPolicy {
+    fn from_args(args: &Args) -> Self {
+        let max_attempts = match args.settle_attempts {
+            Some(attempts) => attempts.max(1),
+            None => args.settle_retries.saturating_add(1).max(1),
+        };
+        Self {
+            max_attempts,
+            deadline: Duration::from_millis(args.settle_retry_deadline_ms.max(1)),
+        }
+    }
+}
+
+/// Completion settlement can safely replay only writer-contention or
+/// commit-ambiguity errors: the batch transactions are atomic and the target
+/// state is monotonic, with a lookup reconciliation after exhaustion.
+/// Capacity, storage-pressure, and administrative errors are reported
+/// immediately instead of being retried merely because the core admission
+/// classifier treats them as retryable.
+fn completion_retryable(error: &JournalError) -> bool {
+    matches!(error, JournalError::Busy | JournalError::AmbiguousCommit(_))
+}
+
+/// Quarantine (4) is numerically above completion states but is not
+/// completion. Reconciliation must only accept the exact phase or a later
+/// valid completion state.
+fn completion_status_satisfies(status: i64, phase: u8) -> bool {
+    match phase {
+        2 => matches!(status, STATE_PERSISTED | STATE_PUBLISHED),
+        3 => status == STATE_PUBLISHED,
+        _ => false,
+    }
+}
+
+/// Bounded exponential backoff for the completion scheduler. The first delay
+/// is 1 ms and the cap is 100 ms, so a retry window never becomes a spin.
+fn completion_retry_backoff(attempt: u32) -> Duration {
+    let millis = 1u64 << attempt.saturating_sub(1).min(7);
+    Duration::from_millis(millis.min(100))
+}
+
+fn append_fatal(counters: &mut RunCounters, message: String) {
+    match counters.fatal.take() {
+        None => counters.fatal = Some(message),
+        Some(existing) => {
+            if existing.split("; ").any(|part| part == message.as_str()) {
+                counters.fatal = Some(existing);
+            } else {
+                counters.fatal = Some(format!("{existing}; {message}"));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SettleFailure {
+    message: String,
+    retryable: bool,
+    attempts: u32,
+}
+
 struct CompletionOutcome {
     batch_ns: u64,
     batch_len: usize,
-    error: Option<String>,
+    error: Option<SettleFailure>,
     reconciled: bool,
+    attempts: u32,
 }
 
 fn settle_targets(
     journal: &mut Journal,
     targets: &[ScheduledTarget],
     phase: u8,
-    retries: u32,
+    policy: SettleRetryPolicy,
+) -> CompletionOutcome {
+    let deadline = Instant::now() + policy.deadline;
+    settle_targets_until(journal, targets, phase, policy.max_attempts, deadline)
+}
+
+/// Reconcile only outcomes that are uncertain/retryable. The exact binding and
+/// a valid completion state for the phase must both match; a permanent error is
+/// never masked by a status lookup.
+fn reconcile_targets(journal: &Journal, targets: &[ScheduledTarget], phase: u8) -> bool {
+    targets.iter().all(
+        |scheduled| match journal.lookup_admission(scheduled.target.0) {
+            Ok(Some(lookup)) => {
+                lookup.server_message_id == scheduled.target.1
+                    && lookup.payload_fingerprint == scheduled.target.2
+                    && completion_status_satisfies(lookup.status, phase)
+            }
+            _ => false,
+        },
+    )
+}
+
+fn settle_targets_until(
+    journal: &mut Journal,
+    targets: &[ScheduledTarget],
+    phase: u8,
+    max_attempts: u32,
+    deadline: Instant,
 ) -> CompletionOutcome {
     let started = Instant::now();
     let bindings: Vec<(i64, [u8; 16], [u8; 32])> =
         targets.iter().map(|target| target.target).collect();
-    let mut last_error = None;
-    for attempt in 0..=retries {
+    let mut attempts = 0u32;
+    let mut last_failure: Option<(String, bool)> = None;
+    let (last_error, last_retryable) = loop {
+        if Instant::now() >= deadline
+            && let Some(failure) = last_failure.take()
+        {
+            break failure;
+        }
+        attempts = attempts.saturating_add(1);
         let result = if phase == 2 {
             journal.mark_persisted(&bindings).map(|_| ())
         } else {
@@ -1305,36 +1441,43 @@ fn settle_targets(
                     batch_len: targets.len(),
                     error: None,
                     reconciled: false,
+                    attempts,
                 };
             }
             Err(error) => {
-                last_error = Some(format!("{error:?}"));
-                if attempt < retries {
-                    sleep_retry(attempt + 1);
+                let retryable = completion_retryable(&error);
+                let message = format!("{error:?}");
+                if !retryable || attempts >= max_attempts || Instant::now() >= deadline {
+                    break (message, retryable);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break (message, retryable);
+                }
+                last_failure = Some((message, retryable));
+                let backoff = completion_retry_backoff(attempts).min(remaining);
+                if !backoff.is_zero() {
+                    std::thread::sleep(backoff);
                 }
             }
         }
-    }
+    };
 
-    // Reconciliation is a proof, not a silent clear: every target must already
-    // be at least at the requested state. Anything else keeps the work
-    // outstanding and fails the run.
-    let mut all_done = true;
-    for scheduled in targets {
-        match journal.lookup_admission(scheduled.target.0) {
-            Ok(Some(lookup)) if lookup.status >= phase as i64 => {}
-            _ => all_done = false,
-        }
-    }
+    // Reconciliation is a proof, not a silent clear: only a retryable/unknown
+    // outcome may be masked, and every target must match its exact binding and
+    // be in a valid at-or-after completion state for the phase. Quarantine is
+    // never completion. Permanent errors are reported without this lookup.
+    let reconciled = last_retryable && reconcile_targets(journal, targets, phase);
     CompletionOutcome {
         batch_ns: started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
         batch_len: targets.len(),
-        error: if all_done {
-            last_error
-        } else {
-            Some(last_error.unwrap_or_else(|| "settle failed without a typed error".into()))
-        },
-        reconciled: all_done,
+        error: Some(SettleFailure {
+            message: last_error,
+            retryable: last_retryable,
+            attempts,
+        }),
+        reconciled,
+        attempts,
     }
 }
 
@@ -1385,14 +1528,31 @@ fn service_completions(
     sink: &Arc<BoundedQueue<SinkRecord>>,
     start: Instant,
     force: bool,
-    settle_retries: u32,
+    policy: SettleRetryPolicy,
+    drain: bool,
+    outer_deadline: Option<Instant>,
     counters: &mut RunCounters,
 ) -> bool {
     if !state.enabled() {
         return true;
     }
-    let now = Instant::now();
+    if state.permanent_failure.is_some() {
+        // A known permanent batch is never replayed. Its rows remain in
+        // SQLite and in the queue for discovery.
+        return false;
+    }
     for _ in 0..state.max_batches.max(1) {
+        let now = Instant::now();
+        let batch_deadline = match outer_deadline {
+            Some(outer) => (now + policy.deadline).min(outer),
+            None => now + policy.deadline,
+        };
+        if batch_deadline <= now {
+            // Do not start a fresh batch after the outer drain deadline. A
+            // batch already inside SQLite may finish and its reconciliation
+            // may overrun by its own bounded work.
+            break;
+        }
         // Prefer the queue whose head became eligible first. This keeps a
         // publication queue from starving behind a persistent queue.
         let phase_index = match (state.queues[0].front(), state.queues[1].front()) {
@@ -1418,6 +1578,9 @@ fn service_completions(
             }
             continue;
         }
+        if Instant::now() >= batch_deadline {
+            break;
+        }
         let mut batch = Vec::with_capacity(state.batch);
         {
             let queue = &mut state.queues[phase_index];
@@ -1442,7 +1605,15 @@ fn service_completions(
             break;
         }
         let phase = if phase_index == 0 { 2 } else { 3 };
-        let outcome = settle_targets(journal, &batch, phase, settle_retries);
+        let outcome =
+            settle_targets_until(journal, &batch, phase, policy.max_attempts, batch_deadline);
+        counters.completion_settle_attempts = counters
+            .completion_settle_attempts
+            .saturating_add(outcome.attempts as u64);
+        if outcome.reconciled && outcome.attempts > 1 {
+            counters.completion_retry_recoveries =
+                counters.completion_retry_recoveries.saturating_add(1);
+        }
         let done = Instant::now();
         let done_offset = done
             .checked_duration_since(start)
@@ -1482,22 +1653,48 @@ fn service_completions(
                 batch_len: outcome.batch_len as u64,
             };
             if sink.push(SinkRecord::Completion(record)).is_err() {
-                counters.fatal = Some("sample sink closed during completion record".into());
+                append_fatal(
+                    counters,
+                    "sample sink closed during completion record".into(),
+                );
                 return false;
             }
         }
-        if outcome.error.is_some() && !outcome.reconciled {
+        if let Some(failure) = &outcome.error
+            && !outcome.reconciled
+        {
             counters.settle_errors += 1;
-            counters.fatal = Some(format!(
-                "completion phase {phase} failed for {} targets: {}",
-                batch.len(),
-                outcome.error.unwrap_or_default()
-            ));
             // Preserve the work: put it back at the front of its queue.
             for target in batch.into_iter().rev() {
                 state.queues[phase_index].push_front(target);
             }
+            if failure.retryable {
+                counters.completion_retry_exhaustions =
+                    counters.completion_retry_exhaustions.saturating_add(1);
+                if drain {
+                    // The drain caller owns the deadline; a transient Busy
+                    // is retried there instead of aborting on one window.
+                    return true;
+                }
+                counters.fatal = Some(format!(
+                    "completion phase {phase} retry budget exhausted for {} targets after {} attempts: {}",
+                    outcome.batch_len, failure.attempts, failure.message
+                ));
+            } else {
+                counters.completion_permanent_errors =
+                    counters.completion_permanent_errors.saturating_add(1);
+                let message = format!(
+                    "completion phase {phase} failed permanently for {} targets after {} attempts: {}",
+                    outcome.batch_len, failure.attempts, failure.message
+                );
+                state.permanent_failure = Some(message.clone());
+                append_fatal(counters, message);
+            }
             return false;
+        }
+        if outcome.error.is_none() && outcome.attempts > 1 {
+            counters.completion_retry_recoveries =
+                counters.completion_retry_recoveries.saturating_add(1);
         }
         state.outstanding = state.outstanding.saturating_sub(batch.len() as u64);
         if phase == 2 {
@@ -1517,6 +1714,108 @@ fn service_completions(
         }
     }
     true
+}
+
+fn drain_completions(
+    journal: &mut Journal,
+    completion: &mut CompletionState,
+    sink: &Arc<BoundedQueue<SinkRecord>>,
+    start: Instant,
+    args: &Args,
+    counters: &mut RunCounters,
+) {
+    if !completion.enabled() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(args.drain_timeout_s);
+    let mut timed_out = false;
+    loop {
+        if completion.permanent_failure.is_some() {
+            // Do not replay a known permanent batch. Its rows remain in SQLite
+            // for discovery; stopping the drain here is not a deadline expiry.
+            break;
+        }
+        let pending_now = match journal.pending_incomplete() {
+            Ok(pending) => pending,
+            Err(error) => {
+                append_fatal(
+                    counters,
+                    format!("completion drain pending_incomplete query failed: {error:?}"),
+                );
+                break;
+            }
+        };
+        if completion.outstanding() == 0 && pending_now > 0 {
+            match redrive_from_pending(journal, completion, args) {
+                Ok(redriven) => {
+                    counters.redriven_targets += redriven;
+                    if redriven == 0 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    append_fatal(counters, format!("completion redrive: {error}"));
+                    break;
+                }
+            }
+        }
+        if completion.outstanding() == 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        let before = completion.outstanding();
+        let ok = service_completions(
+            journal,
+            completion,
+            sink,
+            start,
+            true,
+            SettleRetryPolicy::from_args(args),
+            true,
+            Some(deadline),
+            counters,
+        );
+        if !ok {
+            // A permanent failure (or a closed sample sink) is final. A
+            // pre-existing run fatal must not cut the drain short: the drain
+            // exists to settle accepted work left by that failure.
+            break;
+        }
+        if completion.outstanding() == before {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
+    }
+    if let Some(reason) = &completion.permanent_failure
+        && counters.fatal.is_none()
+    {
+        counters.fatal = Some(reason.clone());
+    }
+    if timed_out && completion.outstanding() > 0 {
+        counters.completion_drain_timeouts += 1;
+        append_fatal(
+            counters,
+            format!(
+                "{} completion targets were not settled before the drain deadline",
+                completion.outstanding()
+            ),
+        );
+    }
+    if args.reclaim && counters.fatal.is_none() {
+        for _ in 0..8 {
+            match journal.reclaim() {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,6 +2195,10 @@ struct RunCounters {
     maintenance_admission_overlap_events: u64,
     maintenance_errors: u64,
     settle_errors: u64,
+    completion_settle_attempts: u64,
+    completion_retry_exhaustions: u64,
+    completion_retry_recoveries: u64,
+    completion_permanent_errors: u64,
     completion_drain_timeouts: u64,
     completion_backpressure_events: u64,
     redriven_targets: u64,
@@ -2246,7 +2549,9 @@ fn run_measured(args: Args) -> i32 {
                 &samples_queue,
                 start,
                 false,
-                args.settle_retries,
+                SettleRetryPolicy::from_args(&args),
+                false,
+                None,
                 &mut counters,
             ) {
                 producer_stop.store(true, Ordering::SeqCst);
@@ -2309,67 +2614,28 @@ fn run_measured(args: Args) -> i32 {
     }
 
     // Drain completions with a bound. A timeout is reported, not hidden.
-    if completion_enabled {
-        let deadline = Instant::now() + Duration::from_secs(args.drain_timeout_s);
-        loop {
-            let pending_now = journal.pending_incomplete().unwrap_or(0);
-            if completion.outstanding() == 0 && pending_now > 0 {
-                match redrive_from_pending(&mut journal, &mut completion, &args) {
-                    Ok(redriven) => {
-                        counters.redriven_targets += redriven;
-                        if redriven == 0 {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        counters.fatal = Some(format!("completion redrive: {error}"));
-                        break;
-                    }
-                }
-            }
-            if completion.outstanding() == 0 || Instant::now() >= deadline {
-                break;
-            }
-            let before = completion.outstanding();
-            let ok = service_completions(
-                &mut journal,
-                &mut completion,
-                &samples_queue,
-                start,
-                true,
-                args.settle_retries,
-                &mut counters,
-            );
-            if !ok || completion.outstanding() == before {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            if counters.fatal.is_some() {
-                break;
-            }
-        }
-        if completion.outstanding() > 0 {
-            counters.completion_drain_timeouts += 1;
-            if counters.fatal.is_none() {
-                counters.fatal = Some(format!(
-                    "{} completion targets were not settled before the drain deadline",
-                    completion.outstanding()
-                ));
-            }
-        }
-        if args.reclaim && counters.fatal.is_none() {
-            for _ in 0..8 {
-                match journal.reclaim() {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        }
-    }
+    drain_completions(
+        &mut journal,
+        &mut completion,
+        &samples_queue,
+        start,
+        &args,
+        &mut counters,
+    );
     let completion_backlog = completion.outstanding();
     let late_drain_s = Instant::now()
         .saturating_duration_since(measurement_end)
         .as_secs_f64();
-    let pending_incomplete_end = journal.pending_incomplete().unwrap_or(-1);
+    let pending_incomplete_end = match journal.pending_incomplete() {
+        Ok(pending) => pending,
+        Err(error) => {
+            append_fatal(
+                &mut counters,
+                format!("pending_incomplete at close query failed: {error:?}"),
+            );
+            -1
+        }
+    };
 
     reader_stop.store(true, Ordering::SeqCst);
     for reader in reader_handles {
@@ -4223,6 +4489,26 @@ fn summary_json(input: &SummaryInput) -> String {
     kv_num(&mut out, "settle_errors", input.counters.settle_errors);
     kv_num(
         &mut out,
+        "completion_settle_attempts",
+        input.counters.completion_settle_attempts,
+    );
+    kv_num(
+        &mut out,
+        "completion_retry_exhaustions",
+        input.counters.completion_retry_exhaustions,
+    );
+    kv_num(
+        &mut out,
+        "completion_retry_recoveries",
+        input.counters.completion_retry_recoveries,
+    );
+    kv_num(
+        &mut out,
+        "completion_permanent_errors",
+        input.counters.completion_permanent_errors,
+    );
+    kv_num(
+        &mut out,
         "completion_drain_timeouts",
         input.counters.completion_drain_timeouts,
     );
@@ -5174,6 +5460,7 @@ fn source_manifest_digest(hashes: &BTreeMap<String, String>) -> String {
 }
 
 fn configuration_bundle_digest(args: &Args) -> String {
+    let settle = SettleRetryPolicy::from_args(args);
     let canonical = format!(
         "campaign={}\nrate={}\nwarmup_s={}\nduration_s={}\n\
          backlog_interval_ms={}\nidle_interval_ms={}\nsoft_backlog_mb={}\nhard_backlog_mb={}\n\
@@ -5183,7 +5470,8 @@ fn configuration_bundle_digest(args: &Args) -> String {
          disk_reserve_mb={}\nmax_storage_mb={}\nmax_identities={}\nmax_outstanding_targets={}\nreclaim_batch={}\n\
          queues={}/{}\nbusy_retries={}\nsize_mode={}\nduplicate_per_mille={}\n\
          duplicate_lag={}\ncompletion_mode={}\ncompletion_batch={}\ncompletion_delay_ms={}\n\
-         completion_max_batches={}\ntwo_phase={}\nreaders={}\nreader_hold_ms={}\n",
+         completion_max_batches={}\ntwo_phase={}\nreaders={}\nreader_hold_ms={}\n\
+         settle_max_attempts={}\nsettle_retry_deadline_ms={}\n",
         args.campaign_id,
         args.rate,
         args.warmup_s,
@@ -5219,6 +5507,8 @@ fn configuration_bundle_digest(args: &Args) -> String {
         args.two_phase,
         args.readers,
         args.reader_hold_ms,
+        settle.max_attempts,
+        settle.deadline.as_millis(),
     );
     sha256_bytes(canonical.as_bytes())
 }
@@ -5966,6 +6256,8 @@ fn args_clone(args: &Args) -> Args {
         drain_timeout_s: args.drain_timeout_s,
         busy_retries: args.busy_retries,
         settle_retries: args.settle_retries,
+        settle_attempts: args.settle_attempts,
+        settle_retry_deadline_ms: args.settle_retry_deadline_ms,
         vacuum_after: args.vacuum_after,
         prereg: args.prereg.clone(),
         acceptance: args.acceptance,
@@ -6019,3 +6311,546 @@ struct _Unused(
     HashSet<u8>,
     JoinHandle<()>,
 );
+
+#[cfg(test)]
+mod completion_retry_tests {
+    use super::*;
+    use sqlite_journal::journal::{
+        AdmitOutcome, GREGORIAN_OFFSET_100NS, KIND_DIRECT, payload_fingerprint,
+    };
+
+    fn test_directory(name: &str) -> PathBuf {
+        let base = std::env::var("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let path = base.join(format!("bench-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn test_journal(name: &str) -> (PathBuf, Journal) {
+        let directory = test_directory(name);
+        let mut config = JournalConfig::new(directory.join("journal.db"), [7; 16], 3);
+        config.start_checkpoint = false;
+        config.disk_reserve_bytes = 0;
+        config.admission_overshoot_bytes = 0;
+        config.max_storage_bytes = 16 * 1024 * 1024 * 1024;
+        config.max_identities = 10_000;
+        config.storage_check_interval = 1;
+        config.writer_busy_timeout_ms = 2;
+        config.vacuum_after_reclaimed = 0;
+        let journal = Journal::initialize(config).unwrap();
+        (directory, journal)
+    }
+
+    fn admit(journal: &mut Journal, index: u64) -> Admission {
+        let client = [(index as u8) + 1; 16];
+        let content = format!("completion-retry-{index}").into_bytes();
+        let fingerprint = payload_fingerprint("p", "alice", KIND_DIRECT, "bob", &client, &content);
+        let request = AdmissionRequest {
+            project_id: "p".to_string(),
+            sender_id: "alice".to_string(),
+            destination_id: "bob".to_string(),
+            kind: KIND_DIRECT,
+            client_message_id: client,
+            tick_100ns: GREGORIAN_OFFSET_100NS + index * 10_000,
+            received_at_ms: 0,
+            content,
+            payload_fingerprint: Some(fingerprint),
+        };
+        match journal.admit(request).unwrap() {
+            AdmitOutcome::Accepted(admission) | AdmitOutcome::Duplicate(admission) => admission,
+        }
+    }
+
+    fn targets(admissions: &[Admission]) -> Vec<ScheduledTarget> {
+        let now = Instant::now();
+        admissions
+            .iter()
+            .map(|admission| ScheduledTarget {
+                target: (
+                    admission.admission_seq,
+                    admission.server_message_id,
+                    admission.payload_fingerprint,
+                ),
+                eligible: now,
+                admitted: now,
+                category: 0,
+            })
+            .collect()
+    }
+
+    struct WriteLock {
+        connection: Connection,
+    }
+
+    impl WriteLock {
+        fn acquire(database: &Path) -> Self {
+            let connection =
+                Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+            connection
+                .pragma_update(None, "busy_timeout", 0i64)
+                .unwrap();
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            Self { connection }
+        }
+    }
+
+    impl Drop for WriteLock {
+        fn drop(&mut self) {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+    }
+
+    fn short_policy() -> SettleRetryPolicy {
+        SettleRetryPolicy {
+            max_attempts: 12,
+            deadline: Duration::from_millis(40),
+        }
+    }
+
+    fn generous_policy() -> SettleRetryPolicy {
+        SettleRetryPolicy {
+            max_attempts: 12,
+            deadline: Duration::from_secs(1),
+        }
+    }
+
+    fn completion_statuses(sink: &BoundedQueue<SinkRecord>) -> Vec<u8> {
+        let mut statuses = Vec::new();
+        while let Some(record) = sink.pop(Duration::ZERO) {
+            if let SinkRecord::Completion(sample) = record {
+                statuses.push(sample.status);
+            }
+        }
+        statuses
+    }
+
+    #[test]
+    fn completion_reconciliation_reports_quarantine_as_permanent_failure() {
+        let (_directory, mut journal) = test_journal("quarantine-permanent");
+        let admissions: Vec<_> = (0..1).map(|index| admit(&mut journal, index)).collect();
+        let targets = targets(&admissions);
+        let bindings: Vec<SettleBinding> = targets.iter().map(|target| target.target).collect();
+        journal.quarantine_batch(&bindings).unwrap();
+
+        let outcome = settle_targets(&mut journal, &targets, 2, generous_policy());
+        let failure = outcome.error.as_ref().expect("quarantine must be reported");
+        assert!(!failure.retryable, "{failure:?}");
+        assert_eq!(failure.attempts, 1, "{failure:?}");
+        assert!(failure.message.contains("Quarantined"), "{failure:?}");
+        assert!(!outcome.reconciled);
+        let lookup = journal
+            .lookup_admission(admissions[0].admission_seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lookup.status, 4);
+    }
+
+    #[test]
+    fn completion_retry_classifier_excludes_capacity_and_io_errors() {
+        assert!(completion_retryable(&JournalError::Busy));
+        assert!(completion_retryable(&JournalError::AmbiguousCommit(
+            "unknown commit outcome".into()
+        )));
+        assert!(!completion_retryable(&JournalError::DiskFull(
+            "disk full".into()
+        )));
+        assert!(!completion_retryable(&JournalError::StorageIo(
+            "io failure".into()
+        )));
+    }
+
+    #[test]
+    fn settle_retry_policy_preserves_retry_count_semantics() {
+        let mut args = Args::default();
+        // Original meaning: 15 retries after the first = 16 total attempts.
+        assert_eq!(SettleRetryPolicy::from_args(&args).max_attempts, 16);
+        args.settle_retries = 3;
+        assert_eq!(SettleRetryPolicy::from_args(&args).max_attempts, 4);
+        args.settle_attempts = Some(3);
+        assert_eq!(SettleRetryPolicy::from_args(&args).max_attempts, 3);
+    }
+
+    #[test]
+    fn completion_service_does_not_start_batch_after_outer_deadline() {
+        let (_directory, mut journal) = test_journal("outer-deadline");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut state = scheduled_state(&admissions);
+        let sink = BoundedQueue::new(64);
+        let mut counters = RunCounters::default();
+
+        let ok = service_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            Instant::now(),
+            true,
+            generous_policy(),
+            true,
+            Some(Instant::now()),
+            &mut counters,
+        );
+
+        assert!(ok);
+        assert_eq!(counters.completion_settle_attempts, 0);
+        assert_eq!(state.outstanding(), 4);
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+        assert!(completion_statuses(&sink).is_empty());
+    }
+
+    #[test]
+    fn completion_retry_stops_at_outer_deadline() {
+        let (directory, mut journal) = test_journal("outer-retry-deadline");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut state = scheduled_state(&admissions);
+        let sink = BoundedQueue::new(256);
+        let mut counters = RunCounters::default();
+        let lock = WriteLock::acquire(&directory.join("journal.db"));
+        let start = Instant::now();
+        let outer_deadline = start + Duration::from_millis(80);
+        let policy = SettleRetryPolicy {
+            max_attempts: 40,
+            deadline: Duration::from_secs(10),
+        };
+
+        let ok = service_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            start,
+            true,
+            policy,
+            true,
+            Some(outer_deadline),
+            &mut counters,
+        );
+
+        assert!(ok);
+        assert!(counters.fatal.is_none(), "{:?}", counters.fatal);
+        assert!(counters.completion_settle_attempts > 1);
+        assert!(
+            counters.completion_settle_attempts < 40,
+            "per-batch deadline was not capped by the outer drain deadline"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "outer deadline was not respected: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(state.outstanding(), 4);
+        drop(lock);
+    }
+
+    #[test]
+    fn completion_retry_settles_after_contention_release() {
+        let (directory, mut journal) = test_journal("retry-release");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let targets = targets(&admissions);
+        let lock = WriteLock::acquire(&directory.join("journal.db"));
+
+        let started = Instant::now();
+        let exhausted = settle_targets(&mut journal, &targets, 2, short_policy());
+        let failure = exhausted.error.as_ref().expect("busy must be reported");
+        assert!(failure.retryable, "{failure:?}");
+        assert!(failure.attempts > 1, "{failure:?}");
+        assert!(!exhausted.reconciled);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "retry window was not bounded: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+
+        drop(lock);
+        let recovered = settle_targets(&mut journal, &targets, 2, generous_policy());
+        assert!(recovered.error.is_none(), "{:?}", recovered.error);
+        for admission in &admissions {
+            let lookup = journal.lookup_admission(admission.admission_seq).unwrap();
+            assert_eq!(lookup.unwrap().status, 2);
+        }
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+    }
+
+    #[test]
+    fn completion_retry_does_not_retry_permanent_errors() {
+        let (_directory, mut journal) = test_journal("retry-permanent");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut targets = targets(&admissions);
+        targets[0].target.1 = [0xAA; 16];
+
+        let started = Instant::now();
+        let outcome = settle_targets(&mut journal, &targets, 2, generous_policy());
+        let failure = outcome.error.as_ref().expect("mismatch must be reported");
+        assert!(!failure.retryable, "{failure:?}");
+        assert_eq!(failure.attempts, 1, "{failure:?}");
+        assert!(failure.message.contains("BindingMismatch"), "{failure:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "permanent error was retried for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+    }
+
+    #[test]
+    fn completion_reconciliation_requires_exact_binding_and_phase() {
+        let (_directory, mut journal) = test_journal("reconcile-exact");
+        let admissions: Vec<_> = (0..1).map(|index| admit(&mut journal, index)).collect();
+        let scheduled = targets(&admissions);
+        let bindings: Vec<SettleBinding> = scheduled.iter().map(|target| target.target).collect();
+        journal.mark_persisted(&bindings).unwrap();
+
+        assert!(reconcile_targets(&journal, &scheduled, 2));
+        assert!(!reconcile_targets(&journal, &scheduled, 3));
+
+        let mut wrong_server = scheduled.clone();
+        wrong_server[0].target.1 = [0xAA; 16];
+        assert!(!reconcile_targets(&journal, &wrong_server, 2));
+
+        let mut wrong_fingerprint = scheduled.clone();
+        wrong_fingerprint[0].target.2 = [0xBB; 32];
+        assert!(!reconcile_targets(&journal, &wrong_fingerprint, 2));
+    }
+
+    #[test]
+    fn completion_permanent_run_failure_is_not_replayed_by_drain() {
+        let (_directory, mut journal) = test_journal("permanent-no-replay");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut scheduled = targets(&admissions);
+        scheduled[0].target.1 = [0xAA; 16];
+        let mut state = scheduled_state_from_targets(&scheduled);
+        let sink = BoundedQueue::new(64);
+        let mut counters = RunCounters::default();
+
+        let ok = service_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            Instant::now(),
+            true,
+            generous_policy(),
+            false,
+            None,
+            &mut counters,
+        );
+
+        assert!(!ok);
+        assert!(state.permanent_failure.is_some());
+        assert!(
+            counters
+                .fatal
+                .as_deref()
+                .unwrap_or_default()
+                .contains("failed permanently")
+        );
+        assert_eq!(counters.completion_settle_attempts, 1);
+        assert_eq!(counters.completion_permanent_errors, 1);
+        assert_eq!(state.outstanding(), 4);
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+        let failures_before = completion_statuses(&sink);
+        assert_eq!(
+            failures_before
+                .iter()
+                .filter(|status| **status == 3)
+                .count(),
+            4
+        );
+
+        let args = Args {
+            reclaim: false,
+            drain_timeout_s: 1,
+            ..Args::default()
+        };
+        drain_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            Instant::now(),
+            &args,
+            &mut counters,
+        );
+
+        assert_eq!(counters.completion_settle_attempts, 1);
+        assert_eq!(counters.completion_drain_timeouts, 0);
+        assert_eq!(state.outstanding(), 4);
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+        assert!(completion_statuses(&sink).is_empty());
+        assert!(
+            counters
+                .fatal
+                .as_deref()
+                .unwrap_or_default()
+                .contains("failed permanently")
+        );
+    }
+
+    fn scheduled_state(admissions: &[Admission]) -> CompletionState {
+        let now = Instant::now();
+        let mut state = CompletionState {
+            queues: [VecDeque::new(), VecDeque::new()],
+            batch: 4,
+            delay: Duration::ZERO,
+            publish_delay: Duration::ZERO,
+            partial_after: Duration::ZERO,
+            max_batches: 2,
+            max_outstanding: 64,
+            outstanding: 0,
+            permanent_failure: None,
+        };
+        for admission in admissions {
+            state.schedule(admission, now, 0);
+        }
+        state
+    }
+
+    fn scheduled_state_from_targets(targets: &[ScheduledTarget]) -> CompletionState {
+        let now = Instant::now();
+        let mut state = CompletionState {
+            queues: [VecDeque::new(), VecDeque::new()],
+            batch: targets.len().max(1),
+            delay: Duration::ZERO,
+            publish_delay: Duration::ZERO,
+            partial_after: Duration::ZERO,
+            max_batches: 2,
+            max_outstanding: 64,
+            outstanding: 0,
+            permanent_failure: None,
+        };
+        for target in targets {
+            state.queues[0].push_back(ScheduledTarget {
+                eligible: now,
+                admitted: now,
+                category: 0,
+                target: target.target,
+            });
+            state.outstanding += 1;
+        }
+        state
+    }
+
+    #[test]
+    fn completion_run_exhaustion_is_fatal_and_preserves_work() {
+        let (directory, mut journal) = test_journal("run-exhaustion");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut state = scheduled_state(&admissions);
+        let sink = BoundedQueue::new(64);
+        let mut counters = RunCounters::default();
+        let lock = WriteLock::acquire(&directory.join("journal.db"));
+
+        let ok = service_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            Instant::now(),
+            true,
+            short_policy(),
+            false,
+            None,
+            &mut counters,
+        );
+
+        assert!(!ok);
+        let fatal = counters.fatal.as_deref().unwrap_or_default();
+        assert!(fatal.contains("retry budget exhausted"), "{fatal}");
+        assert_eq!(counters.completion_retry_exhaustions, 1);
+        assert_eq!(counters.completion_permanent_errors, 0);
+        assert_eq!(state.outstanding(), 4);
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+        assert_eq!(journal.pending_unsettled_page(0, 16).unwrap().rows.len(), 4);
+        drop(lock);
+    }
+
+    #[test]
+    fn completion_drain_continues_after_run_fatal() {
+        let (_directory, mut journal) = test_journal("drain-after-fatal");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut state = scheduled_state(&admissions);
+        // One phase per service call, so the test fails if the drain stops
+        // after the first call because a run fatal is already present.
+        state.max_batches = 1;
+        let sink = BoundedQueue::new(64);
+        let mut counters = RunCounters {
+            fatal: Some("simulated run fatal".into()),
+            ..RunCounters::default()
+        };
+        let args = Args {
+            reclaim: false,
+            drain_timeout_s: 1,
+            ..Args::default()
+        };
+
+        drain_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            Instant::now(),
+            &args,
+            &mut counters,
+        );
+
+        assert_eq!(counters.fatal.as_deref(), Some("simulated run fatal"));
+        assert_eq!(counters.completion_drain_timeouts, 0);
+        assert_eq!(state.outstanding(), 0);
+        assert_eq!(journal.pending_incomplete().unwrap(), 0);
+        assert_eq!(journal.pending_unsettled_page(0, 16).unwrap().rows.len(), 0);
+    }
+
+    #[test]
+    fn completion_drain_retries_busy_and_recovers_after_release() {
+        let (directory, mut journal) = test_journal("drain-release");
+        let admissions: Vec<_> = (0..4).map(|index| admit(&mut journal, index)).collect();
+        let mut state = scheduled_state(&admissions);
+        let sink = BoundedQueue::new(64);
+        let mut counters = RunCounters::default();
+        let start = Instant::now();
+        let outer_deadline = start + Duration::from_secs(1);
+        let lock = WriteLock::acquire(&directory.join("journal.db"));
+
+        let ok = service_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            start,
+            true,
+            short_policy(),
+            true,
+            Some(outer_deadline),
+            &mut counters,
+        );
+        assert!(ok);
+        assert!(counters.fatal.is_none(), "{:?}", counters.fatal);
+        assert!(counters.completion_retry_exhaustions >= 1);
+        assert!(counters.completion_settle_attempts > 1);
+        assert!(counters.settle_errors >= 1);
+        assert_eq!(state.outstanding(), 4);
+        assert_eq!(journal.pending_incomplete().unwrap(), 4);
+        assert_eq!(journal.pending_unsettled_page(0, 16).unwrap().rows.len(), 4);
+
+        drop(lock);
+        let ok = service_completions(
+            &mut journal,
+            &mut state,
+            &sink,
+            start,
+            true,
+            generous_policy(),
+            true,
+            Some(outer_deadline),
+            &mut counters,
+        );
+        assert!(ok);
+        assert!(counters.fatal.is_none(), "{:?}", counters.fatal);
+        assert_eq!(state.outstanding(), 0);
+        assert_eq!(journal.pending_incomplete().unwrap(), 0);
+        assert_eq!(journal.pending_unsettled_page(0, 16).unwrap().rows.len(), 0);
+
+        let statuses = completion_statuses(&sink);
+        assert!(
+            statuses.contains(&3),
+            "exhausted failure samples must remain visible after recovery: {statuses:?}"
+        );
+        assert!(statuses.contains(&1), "{statuses:?}");
+    }
+}
